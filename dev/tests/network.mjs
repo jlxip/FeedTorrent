@@ -86,13 +86,15 @@ async function scenarios() {
       );
     const decoded = bencode.decode(Buffer.from(ref.bytes));
     decoded.info.private = 1;
+    delete decoded.announce;
+    delete decoded["announce-list"];
     await rejects(
       () =>
         app.command({
           type: "add_torrent",
           data: Array.from(bencode.encode(decoded)),
         }),
-      /Private/,
+      /Private.*tracker/,
     );
     const v2 = bencode.encode({
       info: {
@@ -106,7 +108,7 @@ async function scenarios() {
       () => app.command({ type: "add_torrent", data: Array.from(v2) }),
       /v1|v2/,
     );
-    check("Open duplicates preserve one pinned transfer; private/v2/post/invalid formats rejected");
+    check("Open duplicates preserve one pinned transfer; trackerless private/v2/post/invalid formats rejected");
     const other = spawn(app.child.spawnfile, app.child.spawnargs.slice(1), {
       stdio: ["ignore", "pipe", "pipe"],
     });

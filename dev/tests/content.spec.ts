@@ -61,7 +61,10 @@ test('a catalog reference previews without registration, then Download stays in 
     expect((await app.api()).transfers.map(t=>({id:t.id,active:t.active}))).toEqual(before);
     await expect(app.command({type:'read_content',id:'f'.repeat(40),parent:parent.id,offset:0})).rejects.toThrow('not available from this catalog');
     await page.goto(app.url+'/#/library/'+parent.id);await expect(page.locator('#library-reader .reader-body')).toContainText('A catalog page.');
+    const linked=page.locator('#library-reader').getByRole('button',{name:'Linked torrent',exact:true});await expect(linked).toHaveCount(1);
+    await linked.click();await expect(page.locator('#action-tooltip')).toBeVisible();await expect(page.locator('#action-tooltip')).toHaveText('Linked torrent');expect((await app.api()).transfers).toHaveLength(1);
     await page.getByRole('link',{name:'Model files',exact:true}).click();
+    await expect(page.locator('#action-tooltip')).toBeHidden();await expect(page.locator('#library-reader').getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
     await expect(page.locator('#torrent-heading')).toHaveText('Model files');await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Download');
     expect(await page.locator('#torrent-toggle').evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);expect((await app.api()).transfers).toHaveLength(1);await page.reload();await expect(page.locator('#torrent-heading')).toHaveText('Model files');expect((await app.api()).transfers).toHaveLength(1);
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Pause');
@@ -176,5 +179,40 @@ test('Markdown resolves original file indices after padding, including a verifie
         expect(unpin.deleting).not.toContain(child.id);
       }
     }
+  }finally{await cleanup(root,app);}
+});
+
+test('private torrent information works directly and through a catalog reference',async({page},info)=>{
+  const root=await temporary();let app;
+  function privateTorrent(name:string){
+    const t=torrent(name,[{path:['notes.txt'],data:Buffer.from('private fixture')}]);
+    const m=bencode.decode(t.bytes);m.info.private=1;m.announce=Buffer.from('http://127.0.0.1:9/announce?passkey=fixture');
+    t.bytes=Buffer.from(bencode.encode(m));t.id=sha(bencode.encode(m.info)).toString('hex');return t;
+  }
+  try{
+    app=await startApp(join(root,'app'));
+    const direct=privateTorrent('Private files'),child=privateTorrent('Private reference');
+    const parent=torrent('Private links',[{path:['child.torrent'],data:child.bytes}],true);
+    await preload(root,app,direct);await preload(root,app,parent);
+    expect((await app.api()).transfers.find(t=>t.id===direct.id).is_private).toBe(true);
+    const preview=await app.command({type:'read_content',id:child.id,parent:parent.id,offset:0});expect(preview.is_private).toBe(true);expect(preview.error).toBe('');
+    await page.goto(app.url+'/#/library/'+direct.id);
+    const control=page.locator('#library-reader .content-identity .help-control'),help=page.locator('#library-reader .content-identity .field-tooltip:not(.publication-tooltip)');
+    await expect(control).toBeVisible();await control.focus();await expect(help).toContainText('Private torrent');await page.keyboard.press('Escape');await expect(help).toBeHidden();
+    for(const width of [1280,320])for(const theme of ['light','dark'] as const){
+      await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});
+      await control.click();await expect(help).toBeVisible();await expect(help).toContainText('Private torrent');
+      const box=await help.boundingBox();expect(box!.x).toBeGreaterThanOrEqual(0);expect(box!.x+box!.width).toBeLessThanOrEqual(width);
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+      await page.screenshot({path:info.outputPath(`private-${width}-${theme}.png`),animations:'disabled'});await page.keyboard.press('Escape');
+    }
+    await page.goto(app.url+'/#/library/'+parent.id);await expect(page.getByRole('link',{name:child.name,exact:true})).toBeVisible();
+    await page.getByRole('link',{name:child.name,exact:true}).click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Download');
+    await control.hover();await expect(help).toContainText('Private torrent');await page.locator('#torrent-heading').click();
+    expect((await app.api()).transfers.some(t=>t.id===child.id)).toBe(false);
+    await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Pause');
+    expect((await app.api()).transfers.find(t=>t.id===child.id).is_private).toBe(true);
+    await page.reload();await expect(page.locator('#torrent-heading')).toHaveText(child.name);await control.hover();await expect(help).toContainText('Private torrent');
+    await page.goto(app.url+'/#/library/'+parent.id);await control.hover();await expect(help).not.toContainText('Private torrent');
   }finally{await cleanup(root,app);}
 });

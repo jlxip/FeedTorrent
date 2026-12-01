@@ -20,6 +20,7 @@ pub struct LibtorrentBackend {
     session: cxx::UniquePtr<ffi::Session>,
     dht: dht::DhtState,
     isolated: bool,
+    private_ids: std::collections::HashSet<String>,
 }
 fn error(e: impl std::fmt::Display) -> BackendError {
     BackendError::new(e.to_string())
@@ -40,6 +41,10 @@ pub struct Peer {
     pub up: u64,
 }
 impl LibtorrentBackend {
+    /// Metadata-confirmed private transfers, cached outside the frozen backend contract.
+    pub fn is_private(&self, id: &str) -> bool {
+        self.private_ids.contains(id)
+    }
     /// Authorize only the application's fully verified flat catalog manifests.
     pub fn replica_scopes(&mut self, scopes: &[(String, Vec<String>)]) -> Result<()> {
         let scopes: Vec<_> = scopes
@@ -114,6 +119,7 @@ impl LibtorrentBackend {
                 .map_err(error)?,
             dht: dht::DhtState::default(),
             isolated,
+            private_ids: Default::default(),
         })
     }
 }
@@ -150,6 +156,12 @@ impl TorrentBackend for LibtorrentBackend {
     }
     fn snapshot(&mut self) -> Result<BackendSnapshot> {
         let s = self.session.pin_mut().snapshot().map_err(error)?;
+        self.private_ids = s
+            .transfers
+            .iter()
+            .filter(|t| t.is_private)
+            .map(|t| t.id.clone())
+            .collect();
         Ok(BackendSnapshot {
             dht_nodes: s.dht_nodes,
             listen_port: s.listen_port,

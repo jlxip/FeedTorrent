@@ -17,6 +17,7 @@ pub mod ffi {
         padding: bool,
     }
     struct NativeDescription {
+        is_private: bool,
         has_creation_date: bool,
         creation_date: i64,
         id: String,
@@ -27,6 +28,7 @@ pub mod ffi {
         error: String,
     }
     struct NativeTransfer {
+        is_private: bool,
         id: String,
         name: String,
         state: String,

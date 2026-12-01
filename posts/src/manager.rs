@@ -1043,10 +1043,6 @@ impl PostManager {
                         row.error = d.error;
                     }
                 }
-                if t.is_private() {
-                    row.kind = "unsupported".into();
-                    row.error = "Private torrents are not supported".into();
-                }
                 if t.is_feed() {
                     match Feed::from_metainfo(&data) {
                         Ok(nested) => {
@@ -1378,6 +1374,37 @@ impl PostManager {
             count,
             indexed: v.reads.values().filter(|done| **done).count(),
         }
+    }
+    /// Resolve a reading selection from retained, verified signed root records only.
+    pub fn read_post_version(
+        &self,
+        post: &str,
+        catalog: &str,
+        sequence: Option<&str>,
+    ) -> Result<Option<String>> {
+        let target = hash(catalog)?;
+        let subscription = self
+            .state
+            .posts
+            .get(post)
+            .filter(|s| s.followed)
+            .ok_or_else(|| err("Post unavailable"))?;
+        let key = identity(&subscription.magnet)?;
+        let mut found = BTreeSet::new();
+        for stored in &subscription.records {
+            let record = stored.verify(&key)?;
+            if bep46::decode_payload(record.value()).ok() == Some(target) {
+                let value = record.sequence().to_string();
+                if sequence.is_none_or(|selected| selected == value) {
+                    found.insert(value);
+                }
+            }
+        }
+        Ok(if found.len() == 1 {
+            found.into_iter().next()
+        } else {
+            None
+        })
     }
     pub fn page(&self, post: &str, catalog: &str, offset: usize) -> Result<Page> {
         let v = self

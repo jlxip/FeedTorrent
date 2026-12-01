@@ -1,3 +1,4 @@
+import {ReadingVersion,routeParts,routeQuery,withQuery} from './post-version.js';
 import type {Command, Snapshot, Transfer, LibraryPost} from './types.js';
 import {ContentReader, ContentPage, torrentRoute, type ContentHost} from './content.js';
 import {ReaderHistory,canRestoreFocus} from './reader.js';
@@ -48,11 +49,13 @@ export class LibraryUI {
   private reader=new ContentReader($('library-reader'),'library-reader',undefined,'torrent');
   private position=new ReaderHistory($('library-detail'),'torrentReader',$('torrent-heading'));
   private content:ContentPage;
+  private version:ReadingVersion;
   private tooltipId:string|null=null;
   private tooltipTrigger:HTMLButtonElement|null=null;
   private leaving:ReturnType<typeof setTimeout>|undefined;
   constructor(private host:Host) {
     this.content=new ContentPage(this.reader,host);
+    this.version=new ReadingVersion(c=>this.host.call(c,false),()=>this.drawDetail());
     $('library-back').onclick=e=>{
       if(e.button===0&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&history.state?.libraryFrom){e.preventDefault();history.back();}
     };
@@ -92,7 +95,7 @@ export class LibraryUI {
   removed(id:string) {
     if(this.currentId()===id){this.awaitingRemoval=id;this.render(this.state,this.connected);}
   }
-  private currentId() {const parts=location.hash.split('/');return parts[1]==='library'?(torrentRoute()?.id||parts[2]||''):'';}
+  private currentId() {const parts=routeParts();return parts[1]==='library'?(torrentRoute()?.id||parts[2]||''):'';}
   private current() {return this.state?.transfers.find(t=>t.id===this.currentId());}
   private save(chosen?:string) {
     if(this.route!=='#/library'||location.hash!=='#/library'||this.restoring)return;
@@ -116,7 +119,7 @@ export class LibraryUI {
       this.pendingOrigin=null;
     }
     $('library-catalog').hidden=!catalog;$('library-detail').hidden=!active||catalog;
-    if(!active){this.content.leave();this.position.leave();return;}
+    if(!active){this.version.update(null,connected);this.content.leave();this.position.leave();return;}
     const transfers=state?.transfers||[];
     const groups=state?.library_posts||[],emitted=new Set<string>(),items:Item[]=[];
     for(const t of transfers){
@@ -131,7 +134,7 @@ export class LibraryUI {
     $('count').textContent=`${items.length} item${items.length===1?'':'s'}`;
     $('empty').hidden=!!items.length||!state?.ready;
     this.drawCards();
-    if(!catalog){this.position.enter();this.drawDetail();}else{this.content.leave();this.position.leave();}
+    if(!catalog){this.position.enter();this.drawDetail();}else{this.version.update(null,connected);this.content.leave();this.position.leave();}
     this.drawTooltip();
     if(this.restoring&&state){
       this.restoring='';if(!catalog)return;const saved:Position|undefined=catalog?history.state?.library:undefined;
@@ -177,14 +180,15 @@ export class LibraryUI {
     }
   }
   private drawDetail() {
+    const parts=routeParts(),query=routeQuery(),post=query.get('post');
+    this.version.update(post?{post,catalog:parts[2]||'',sequence:query.has('seq')?query.get('seq'):undefined}:null,this.connected);
     const nested=torrentRoute(),id=this.currentId(),crumbs=[];
     $('library-back').hidden=!!nested;
     if(nested){
       crumbs.push({name:'Library',href:'#/library'});
-      const parts=location.hash.split('/');
-      for(let i=2;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i]))crumbs.push({name:this.state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:parts.slice(0,i+1).join('/')});
+      for(let i=2;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i]))crumbs.push({name:this.state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:this.version.href(withQuery(parts.slice(0,i+1).join('/'),query))});
     }
-    this.content.render({id,parent:nested?.parent,state:this.state,connected:this.connected,crumbs,position:this.position,source:'Library'});
+    this.content.render({id,parent:nested?.parent,state:this.state,connected:this.connected,crumbs,position:this.position,source:'Library',info:this.version.text,link:href=>this.version.href(href),historyLink:post?id=>withQuery('#/library/'+id,new URLSearchParams({post})):undefined});
   }
   private showTooltip(trigger:HTMLButtonElement) {
     clearTimeout(this.leaving);

@@ -32,8 +32,129 @@ async function followed(page){
    await route.fulfill({json:{ok:true}});
   }
  });
- return {root,app,snapshot,f,commands,publish:()=>page.evaluate(s=>(window as any).__readerEvents.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)})),snapshot)};
+ return {root,app,snapshot,f,entries,commands,publish:()=>page.evaluate(s=>(window as any).__readerEvents.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)})),snapshot)};
 }
+
+test('linked torrents and nested catalogs are distinct from included and unidentified files',async({page},info)=>{
+ const x=await followed(page);
+ try{
+  x.f.catalogs[0].total=80*1024;
+  Object.assign(x.entries[1],{name:'disk.my98',total:1024**3});
+  Object.assign(x.entries[3],{name:'ordinary.torrent',source_name:'ordinary.torrent'});
+  Object.assign(x.entries[4],{name:'unknown.torrent',source_name:'unknown.torrent',kind:'pending'});
+  Object.assign(x.entries[5],{name:'Other post',kind:'external_post',post_magnet:'magnet:?xs=urn:btpk:'+'c'.repeat(64)});
+  await page.goto(x.app.url+'/#/posts/'+x.f.id);
+  const reader=page.locator('#post-reader'),row=(index:number)=>reader.locator(`[data-entry="${index}"]`),help=row(1).getByRole('button',{name:'Linked torrent',exact:true}),tip=page.locator('#action-tooltip');
+  await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(2);
+  await expect(row(1)).toContainText('1.0 GiB');await expect(help).toHaveText('');
+  for(const i of[2,3,4,5])await expect(row(i).getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
+  await expect(row(5).getByRole('button',{name:'Follow post',exact:true})).toBeVisible();
+  await help.hover();await expect(tip).toBeVisible();await expect(tip).toHaveText('Linked torrent');
+  await help.focus();await expect(help).toBeFocused();await page.keyboard.press('Escape');await expect(tip).toBeHidden();await expect(help).toBeFocused();
+  const before=x.commands.filter(c=>['download_entry','add_torrent','reveal_entry'].includes(c.type));
+  await help.click();await expect(tip).toBeVisible();await expect(page).toHaveURL(new RegExp('#/posts/'+x.f.id+'$'));
+  // WebKit does not focus buttons on mouse click; establish keyboard focus before the snapshot.
+  await help.focus();await expect(help).toBeFocused();
+  await page.evaluate(()=>{(window as any).__linkedIcon=document.getElementById('post-linked-1')});
+  await x.publish();expect(await help.evaluate(e=>e===(window as any).__linkedIcon)).toBe(true);await expect(help).toBeFocused();await expect(tip).toBeVisible();
+  expect(x.commands.filter(c=>['download_entry','add_torrent','reveal_entry'].includes(c.type))).toEqual(before);
+  await page.locator('#post-title').click();await expect(tip).toBeHidden();
+  for(const width of[1280,320])for(const theme of['light','dark'] as const){
+   await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});
+   await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');
+   await help.click();await expect(tip).toBeVisible();
+   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+   const boxes=await row(1).locator('.reader-icon>button,.reader-name,.reader-size,.reader-action').evaluateAll(nodes=>nodes.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom}}));
+   for(let i=0;i<boxes.length;i++){const a=boxes[i];expect(a.x).toBeGreaterThanOrEqual(0);expect(a.right).toBeLessThanOrEqual(width);for(const b of boxes.slice(i+1))expect(a.right<=b.x||b.right<=a.x||a.bottom<=b.y||b.bottom<=a.y).toBe(true);}
+   await page.screenshot({path:info.outputPath(`linked-torrent-${width}-${theme}.png`),animations:'disabled'});
+  }
+  await row(0).getByRole('link',{name:'Wiring notes',exact:true}).click();await expect(reader.locator('.reader-body')).toContainText('Child page');await expect(tip).toBeHidden();
+  await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
+  await page.goBack();await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(2);
+  await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id+'/'+hash(9));await expect(reader.locator('.reader-body')).toContainText('New text');await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
+ }finally{await cleanup(x.root,x.app);}
+});
+
+async function postClipboard(page){
+ await page.addInitScript(()=>{
+  const state:any={values:[],mode:'ok'};(window as any).__postClipboard=state;
+  state.clipboard={writeText:async(value:string)=>{
+   state.values.push(value);
+   if(state.mode==='reject')throw Error('Permission denied');
+   if(state.mode==='pending')await new Promise<void>((resolve,reject)=>{state.resolve=resolve;state.reject=reject});
+  }};
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:state.clipboard});
+ });
+}
+
+test('followed post magnet stays exact across pages, history, nested content and offline reading',async({page,context},info)=>{
+ const x=await followed(page);await postClipboard(page);
+ try{
+  x.f.magnet+='&dn=Field%20notes';
+  const second={...x.f,id:hash(101),name:'Resolving post',magnet:'magnet:?xs=urn:btpk:'+'c'.repeat(64),available:null,head:null,catalogs:[]};x.snapshot.posts.push(second);
+  await page.goto(x.app.url+'/#/posts/'+x.f.id);
+  const copy=page.locator('#post-copy'),status=page.locator('#post-copy-status');let count=0;
+  const copied=async(magnet=x.f.magnet)=>{await copy.click();await expect.poll(()=>page.evaluate(()=>(window as any).__postClipboard.values)).toHaveLength(++count);expect(await page.evaluate(()=>(window as any).__postClipboard.values.at(-1))).toBe(magnet);await expect(status).toHaveText('Post magnet copied');};
+  await expect(copy).toHaveAccessibleName('Copy post magnet');await expect(copy).toHaveText('');await expect(copy.locator('svg')).toHaveCount(1);
+  expect(await copy.evaluate(e=>e.nextElementSibling?.id)).toBe('post-history');
+  await page.locator('#post-settings').click();await expect(page.locator('#reader-post-magnet')).toHaveValue(x.f.magnet);await expect(page.locator('#reader-post-magnet')).toHaveAttribute('readonly','');await page.locator('#reader-settings-dialog [data-close]').click();
+  await copy.hover();await expect(page.locator('#action-tooltip')).toHaveText('Copy post magnet');await copied();
+  await page.evaluate(()=>{(window as any).__copyNode=document.getElementById('post-copy');(window as any).__copyIcon=document.querySelector('#post-copy svg')});
+  await x.publish();await expect(status).toHaveText('Post magnet copied');
+  expect(await page.evaluate(()=>(window as any).__copyNode===document.getElementById('post-copy')&&(window as any).__copyIcon===document.querySelector('#post-copy svg'))).toBe(true);
+  await page.locator('#catalog-next').click();await expect(page.locator('#catalog-range')).toHaveText('101–105 / 105');await copied();
+  await page.locator('#catalog-previous').click();await page.locator('#post-reader').getByRole('link',{name:'Wiring notes',exact:true}).click();
+  await expect(page.locator('#post-reader .reader-body')).toContainText('Child page');await copied();
+  await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id+'/'+hash(9));await expect(page.locator('#post-reader .reader-body')).toContainText('New text');await copied();
+  x.f.name='Long title '+'unbroken'.repeat(30);await x.publish();
+  for(const width of[1280,320])for(const theme of['light','dark'] as const){
+   await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});
+   await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');
+   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+   const boxes=await page.locator('.post-heading-actions>button,.post-heading-actions>details:not([hidden])').evaluateAll(nodes=>nodes.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom}}));
+   for(let i=0;i<boxes.length;i++){const a=boxes[i];expect(a.x).toBeGreaterThanOrEqual(0);expect(a.right).toBeLessThanOrEqual(width);for(const b of boxes.slice(i+1))expect(a.right<=b.x||b.right<=a.x||a.bottom<=b.y||b.bottom<=a.y).toBe(true)}
+   await page.screenshot({path:info.outputPath(`post-copy-${width}-${theme}.png`),animations:'disabled'});
+  }
+  await page.evaluate(route=>{location.hash=route},'#/posts/'+second.id);await expect(page.locator('#catalog-status')).toHaveText('Resolving post…');await copied(second.magnet);
+  await context.setOffline(true);await page.evaluate(()=>(window as any).__readerEvents.onerror());await expect(page.locator('#post-refresh')).toBeDisabled();await expect(copy).toBeEnabled();await copied(second.magnet);
+ }finally{await context.setOffline(false);await cleanup(x.root,x.app)}
+});
+
+test('post magnet copy errors survive snapshots, allow retry and handle unavailable magnets or clipboard',async({page})=>{
+ const x=await followed(page);await postClipboard(page);
+ try{
+  await page.goto(x.app.url+'/#/posts/'+x.f.id);
+  const copy=page.locator('#post-copy'),error=page.locator('#post-copy-error'),status=page.locator('#post-copy-status');
+  await page.evaluate(()=>(window as any).__postClipboard.mode='reject');await copy.click();await expect(error).toContainText('Permission denied');await expect(error).toBeVisible();await expect(copy).toBeEnabled();await expect(status).toBeEmpty();
+  await x.publish();await expect(error).toBeVisible();await expect(error).toContainText('Permission denied');
+  await page.evaluate(()=>(window as any).__postClipboard.mode='ok');await copy.click();await expect(error).toBeHidden();await expect(status).toHaveText('Post magnet copied');
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined}));await copy.click();await expect(error).toContainText('Clipboard is not available');await expect(copy).toBeEnabled();
+  x.f.magnet='';await x.publish();await expect(copy).toBeDisabled();await expect(error).toBeHidden();await expect(status).toBeEmpty();
+  x.f.magnet='magnet:?xs=urn:btpk:'+'b'.repeat(64);await x.publish();await expect(copy).toBeEnabled();
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:(window as any).__postClipboard.clipboard}));await copy.click();await expect(status).toHaveText('Post magnet copied');
+  await page.evaluate(()=>{location.hash='#/posts/missing'});await expect(copy).toBeDisabled();await expect(status).toBeEmpty();await expect(error).toBeHidden();
+ }finally{await cleanup(x.root,x.app)}
+});
+
+test('late clipboard success and failure cannot affect another route or a return to the original post',async({page})=>{
+ const x=await followed(page);await postClipboard(page);
+ try{
+  const second={...x.f,id:hash(101),name:'Second post',magnet:'magnet:?xs=urn:btpk:'+'c'.repeat(64)};x.snapshot.posts.push(second);
+  await page.goto(x.app.url+'/#/posts/'+x.f.id);
+  const copy=page.locator('#post-copy'),status=page.locator('#post-copy-status'),error=page.locator('#post-copy-error');
+  for(const outcome of['resolve','reject']){
+   await page.evaluate(()=>(window as any).__postClipboard.mode='pending');await copy.click();await expect(copy).toBeDisabled();await x.publish();await expect(copy).toBeDisabled();
+   await page.evaluate(route=>{location.hash=route},'#/posts/'+second.id);await expect(page.locator('#post-title')).toHaveText(second.name);await expect(copy).toBeEnabled();
+   await page.evaluate(method=>(window as any).__postClipboard[method](Error('Late clipboard failure')),outcome);await expect(status).toBeEmpty();await expect(error).toBeHidden();
+   await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id);await expect(page.locator('#post-title')).toHaveText(x.f.name);
+   await copy.click();await expect(copy).toBeDisabled();
+   await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id+'/'+hash(9));await expect(page.locator('#post-reader .reader-body')).toContainText('New text');await expect(copy).toBeEnabled();
+   await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id);await expect(page.locator('#post-reader .reader-body')).toContainText('Workshop notes');
+   await page.evaluate(method=>(window as any).__postClipboard[method](Error('Late clipboard failure')),outcome);await expect(status).toBeEmpty();await expect(error).toBeHidden();await expect(copy).toBeEnabled();
+  }
+  await page.evaluate(()=>(window as any).__postClipboard.mode='ok');await copy.click();await expect(status).toHaveText('Post magnet copied');
+ }finally{await cleanup(x.root,x.app)}
+});
 
 test('followed reader keeps reading, resolves original names across pages and pins versions',async({page},info)=>{
  const x=await followed(page),errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
@@ -137,6 +258,8 @@ test('own reader derives exact IDs without writes, supports deep pages and never
   let adds=0;page.on('request',r=>{if(r.url().endsWith('/api/commands')&&r.postDataJSON()?.type==='add_torrent')adds++;});
   await page.goto(app.url+'/#/own/'+id+'/read/2');await expect(page.locator('#own-preview')).toContainText('A nested page.');
   await page.locator('#own-preview .reader-breadcrumb a').click();await expect(page.locator('#own-preview strong')).toHaveText('Current draft');
+  await expect(page.locator('#own-preview').getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(2);
+  await page.locator('#own-preview').getByRole('button',{name:'Linked torrent',exact:true}).first().click();await expect(page.locator('#action-tooltip')).toHaveText('Linked torrent');
   await page.locator('#own-preview').getByRole('button',{name:'Download',exact:true}).click();
   await expect(page.locator('#own-preview').getByRole('link',{name:'models.torrent',exact:true})).toBeVisible();
   await expect(page.locator('#own-preview').getByRole('button',{name:'Download',exact:true})).toHaveCount(0);

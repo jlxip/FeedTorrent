@@ -1,4 +1,5 @@
-import {action as setAction} from './actions.js';
+import {sameReadingLocation} from './post-version.js';
+import {action as setAction,icon} from './actions.js';
 import type {Command,PostConfig,PostMode,Snapshot} from './types.js';
 import {markdown, type MarkdownNode} from './markdown.js';
 import {activeImages,ImagePanel,type ImageContext} from './images.js';
@@ -46,7 +47,7 @@ export class ReaderHistory {
     history.replaceState(state,'');this.origin=null;
     this.route=location.hash;this.pending=true;this.entryFocus=document.activeElement;this.data={...saved,route:this.route};
   }
-  back(href:string){if(history.state?.[this.key+'From']===href){history.back();return true;}return false;}
+  back(href:string){const from=history.state?.[this.key+'From'];if(typeof from==='string'&&sameReadingLocation(from,href)){history.back();return true;}return false;}
   patch(p:Partial<ReadingPosition>){this.data={...this.data,...p,route:this.route};this.store();}
   private active(){return this.route===location.hash&&!!this.root.getClientRects().length;}
   private store(){if(this.route===location.hash&&JSON.stringify(history.state?.[this.key])!==JSON.stringify(this.data))history.replaceState({...history.state,[this.key]:this.data},'');}
@@ -128,10 +129,11 @@ export class Reader {
       const glyph=row.querySelector<HTMLElement>('.reader-icon')!;
       if(glyph.dataset.kind!==e.kind){
         glyph.dataset.kind=e.kind;
-        const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
-        for(const [k,v] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'2','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true',focusable:'false'}))svg.setAttribute(k,v);
-        svg.innerHTML=e.kind==='external_post'?'<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>':'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>';
-        glyph.replaceChildren(svg);
+        if(e.kind==='torrent'||e.kind==='catalog'||e.kind==='page'){
+          const help=node('button','','btn');help.setAttribute('type','button');
+          help.id=`${this.prefix}-linked-${e.key}`;help.dataset.variant='ghost';help.dataset.size='icon-sm';
+          help.dataset.tooltipTap='';setAction(help,'link-2','Linked torrent');glyph.replaceChildren(help);
+        }else glyph.replaceChildren(icon(e.kind==='external_post'?'rss':'file'));
       }
       const name=row.querySelector<HTMLElement>('.reader-name')!;
       let title=name.firstElementChild as HTMLElement|null;

@@ -115,6 +115,7 @@ struct TorrentFile {
 }
 #[derive(Clone, Default, Debug, Serialize)]
 struct Transfer {
+    is_private: bool,
     id: String,
     name: String,
     state: String,
@@ -225,6 +226,11 @@ enum Command {
         #[serde(alias = "feed")]
         post: String,
         catalog: String,
+    },
+    ReadPostVersion {
+        post: String,
+        catalog: String,
+        sequence: Option<String>,
     },
     ReadPostHistory {
         post_kind: String,
@@ -719,6 +725,7 @@ impl Engine {
             | Command::NewsPage { .. }
             | Command::CatalogPage { .. }
             | Command::ReadPostHistory { .. }
+            | Command::ReadPostVersion { .. }
             | Command::ReadPeers { .. }
             | Command::ReadContent { .. }
             | Command::ReadCatalogBody { .. } => {
@@ -985,6 +992,7 @@ impl Engine {
                     ""
                 };
                 transfers.push(Transfer {
+                    is_private: self.native.is_private(&r.id),
                     id: r.id.clone(),
                     name: if n.name.is_empty() {
                         r.id.clone()
@@ -1430,6 +1438,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
             include_bytes!("../../web/dist/organization.js"),
         ),
         "posts.js" => ("text/javascript", include_bytes!("../../web/dist/posts.js")),
+        "post-version.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/post-version.js"),
+        ),
         "news.js" => ("text/javascript", include_bytes!("../../web/dist/news.js")),
         "library.js" => (
             "text/javascript",
@@ -1577,9 +1589,12 @@ async fn main() -> Result<()> {
                 Ok(job) => {
                     let read_only_peers = matches!(
                         &job.command,
-                        Command::ReadPeers { .. } | Command::ReadPostHistory { .. }
+                        Command::ReadPeers { .. }
+                            | Command::ReadPostHistory { .. }
+                            | Command::ReadPostVersion { .. }
                     );
                     let result = match job.command {
+                        Command::ReadPostVersion{post,catalog,sequence}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.read_post_version(&post,&catalog,sequence.as_deref()).map_err(Into::into)).map(|sequence|serde_json::json!({"sequence":sequence})),
                         Command::ReadPostHistory{post_kind,id}=>engine.read_post_history(&post_kind,&id),
                         Command::ReadPeers{id}=>peers::read(&engine.native, &id),
                         Command::ReadImage{id,path}=>engine.image_source(&id,&path),

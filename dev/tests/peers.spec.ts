@@ -23,6 +23,47 @@ async function fixture(page){
   return {root,app,snapshot,calls,peers,publish,fail:(v:boolean)=>failure=v,hold:()=>new Promise<void>(resolve=>{hold=resolve;}),release:()=>release?.()};
 }
 
+test('peer IP groups sum live rates and survive port changes, disconnects and removal',async({page},info)=>{
+  const f=await fixture(page),mib=1024**2,kib=1024;
+  try{
+    const first=f.peers[0],v6=f.peers[4];first.down=mib;first.up=2*kib;
+    const other={...first,port:5000,down:25*mib,up:3*kib};
+    f.peers.push(other,{...first,port:5001,connected:false,down:999*mib,up:999*mib},{...v6,port:6000,down:mib,up:2*kib},{...f.peers[22],port:6001});
+    await page.goto(f.app.url+'/#/library/'+f.snapshot.transfers[0].id);
+    const list=page.locator('#library-reader .peer-list'),rows=list.locator('tbody tr'),scroll=list.locator('.peer-scroll'),counter=page.locator('#library-reader .content-rates'),tip=list.getByRole('tooltip');
+    const row=(address:string)=>rows.filter({has:page.getByText(address,{exact:true})}),group=row(first.address),ipv6=row(v6.address);
+    await expect(rows).toHaveCount(23);await expect(group).toHaveCount(1);await expect(counter).toContainText('17 / 23 peers');
+    await expect(group.locator('td').nth(1)).toHaveText('26 MiB/s');await expect(group.locator('td').nth(2)).toHaveText('5.0 KiB/s');await expect(rows.first()).toContainText(first.address);
+    await expect(ipv6).toHaveCount(1);await expect(ipv6.locator('td').nth(1)).toHaveText('20 MiB/s');await expect(ipv6.locator('td').nth(2)).toHaveText('7.0 KiB/s');
+    await expect(row(f.peers[22].address).locator('td').nth(1)).toBeEmpty();await expect(row(f.peers[22].address).locator('td').nth(2)).toBeEmpty();
+    expect(await rows.locator('.peer-address').allTextContents()).toHaveLength(new Set(await rows.locator('.peer-address').allTextContents()).size);
+    for(const width of[1280,320])for(const theme of['light','dark'] as const){
+      await page.setViewportSize({width,height:800});await page.emulateMedia({colorScheme:theme});
+      await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(await list.evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);
+      await page.screenshot({path:info.outputPath(`grouped-peers-${width}-${theme}.png`),animations:'disabled'});
+    }
+    await page.setViewportSize({width:1280,height:800});
+    await group.evaluate(e=>{(window as any).__ipGroupRow=e;});await scroll.evaluate(e=>{e.scrollTop=120;});
+    other.port=5100;other.down=26*mib;f.peers.reverse();
+    await expect(group.locator('td').nth(1)).toHaveText('27 MiB/s');expect(await group.evaluate(e=>e===(window as any).__ipGroupRow)).toBe(true);expect(await scroll.evaluate(e=>e.scrollTop)).toBeGreaterThan(100);
+    await scroll.evaluate(e=>{e.scrollTop=0;});const country=group.getByRole('button');await country.focus();await expect(tip).toBeVisible();await expect(tip).toContainText('Germany');
+    first.connected=false;
+    await expect(group.locator('td').nth(1)).toHaveText('26 MiB/s');await expect(group.locator('td').nth(2)).toHaveText('3.0 KiB/s');await expect(counter).toContainText('17 / 23 peers');await expect(tip).toBeVisible();await expect(country).toBeFocused();
+    first.port=5200;f.peers.splice(f.peers.indexOf(first),1);other.port=5300;other.up=4*kib;
+    await expect(group.locator('td').nth(2)).toHaveText('4.0 KiB/s');expect(await group.evaluate(e=>e===(window as any).__ipGroupRow)).toBe(true);await expect(tip).toBeVisible();
+    other.connected=false;
+    await expect(counter).toContainText('16 / 23 peers');await expect(group.locator('td').nth(1)).toBeEmpty();await expect(group.locator('td').nth(2)).toBeEmpty();
+    other.connected=true;other.down=0;other.up=0;
+    await expect(counter).toContainText('17 / 23 peers');await expect(group.locator('td').nth(1)).toHaveText('0 B/s');await expect(group.locator('td').nth(2)).toHaveText('0 B/s');expect(await group.evaluate(e=>e===(window as any).__ipGroupRow)).toBe(true);
+    other.down=30*mib;await expect(rows.first()).toContainText(first.address);await country.click();await expect(tip).toBeVisible();
+    // Keep keyboard help open without hovering the next country after this row is removed.
+    await country.focus();await page.mouse.move(0,0);await expect(tip).toBeVisible();
+    for(let i=f.peers.length-1;i>=0;i--)if(f.peers[i].address===first.address)f.peers.splice(i,1);
+    await expect(group).toHaveCount(0);await expect(rows).toHaveCount(22);await expect(counter).toContainText('16 / 22 peers');await expect(tip).toBeHidden();
+  }finally{f.release();await cleanup(f.root,f.app);}
+});
+
 test('compact peers preserve rows and scroll, wrap IPv6, retain errors and show both directions',async({page,browser},info)=>{
   const f=await fixture(page),errors:string[]=[],outside:string[]=[];page.on('pageerror',e=>errors.push(e.message));page.on('request',r=>{if(!r.url().startsWith(f.app.url))outside.push(r.url());});
   try{

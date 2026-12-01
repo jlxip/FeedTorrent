@@ -10,6 +10,9 @@ make build test-deps
 case "$host" in
   Darwin)
     node dev/node_modules/playwright/cli.js install --with-deps chrome webkit
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      export FEEDTORRENT_CI_MACOS_MULTICAST=sudo
+    fi
     make check-native test-native
     make test-ui UI_ARGS='--project=webkit'
     make test-ui UI_ARGS='publication-live.spec.ts news.spec.ts --project=chrome'

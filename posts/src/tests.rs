@@ -401,87 +401,94 @@ fn duplicate_names_preserve_original_indices_and_page_bound() {
 }
 #[test]
 fn mirror_all_stages_exact_embedded_metainfo_without_authorizing_payload() {
-    let data = torrent();
-    let b = catalog(std::slice::from_ref(&data), Default::default());
-    let (mut m, id) = setup(Mode::MirrorAll, Some(1));
-    let w = stage(&mut m, &id, &b, 1);
-    metadata(&mut m, w, &b, true);
-    m.transfer(&hex(&b.feed.infohash()), "Seeding".into(), true);
-    m.tick(3);
-    let w = acts(&mut m)
-        .into_iter()
-        .find_map(|a| {
-            if let Action::Read { work, .. } = a {
-                Some(work)
-            } else {
-                None
-            }
-        })
+    for private in [false, true] {
+        let mut data = torrent();
+        if private {
+            data.truncate(data.len() - 2);
+            data.extend_from_slice(b"7:privatei1eee");
+        }
+        let b = catalog(std::slice::from_ref(&data), Default::default());
+        let (mut m, id) = setup(Mode::MirrorAll, Some(1));
+        let w = stage(&mut m, &id, &b, 1);
+        metadata(&mut m, w, &b, true);
+        m.transfer(&hex(&b.feed.infohash()), "Seeding".into(), true);
+        m.tick(3);
+        let w = acts(&mut m)
+            .into_iter()
+            .find_map(|a| {
+                if let Action::Read { work, .. } = a {
+                    Some(work)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let tid = if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
+            feedtorrent_bep::bep49::inspect_item(&data)
+        {
+            hex(&t.infohash())
+        } else {
+            panic!()
+        };
+        m.item(
+            w,
+            data.clone(),
+            Some(Description {
+                id: tid.clone(),
+                total: 3,
+                ..Default::default()
+            }),
+        )
         .unwrap();
-    let tid = if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
-        feedtorrent_bep::bep49::inspect_item(&data)
-    {
-        hex(&t.infohash())
-    } else {
-        panic!()
-    };
-    m.item(
-        w,
-        data.clone(),
-        Some(Description {
-            id: tid.clone(),
-            total: 3,
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    let actions = acts(&mut m);
-    let w = actions
-        .into_iter()
-        .find_map(|a| {
-            if let Action::Stage {
-                work,
-                source: Source::Torrent(bytes),
-                role: Role::Content,
-                ..
-            } = a
-            {
-                assert_eq!(bytes, data);
-                Some(work)
-            } else {
-                None
-            }
-        })
+        let actions = acts(&mut m);
+        let w = actions
+            .into_iter()
+            .find_map(|a| {
+                if let Action::Stage {
+                    work,
+                    source: Source::Torrent(bytes),
+                    role: Role::Content,
+                    ..
+                } = a
+                {
+                    assert_eq!(bytes, data);
+                    Some(work)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        m.metadata(
+            w,
+            Description {
+                id: tid.clone(),
+                total: 3,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )
         .unwrap();
-    m.metadata(
-        w,
-        Description {
-            id: tid.clone(),
-            total: 3,
-            ..Default::default()
-        },
-        vec![],
-        false,
-    )
-    .unwrap();
-    assert!(!acts(&mut m)
-        .iter()
-        .any(|a| matches!(a, Action::Approve { .. })));
-    m.transfer(&tid, "Awaiting approval".into(), false);
-    assert_eq!(m.views()[0].mirror_status, "Incomplete");
-    m.configure(
-        &id,
-        Config {
-            mode: Mode::CurrentCatalog,
-            automatic_limit: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(!acts(&mut m)
-        .iter()
-        .any(|a| matches!(a, Action::Approve { .. })));
+        assert!(!acts(&mut m)
+            .iter()
+            .any(|a| matches!(a, Action::Approve { .. })));
+        m.transfer(&tid, "Awaiting approval".into(), false);
+        assert_eq!(m.views()[0].mirror_status, "Incomplete");
+        m.configure(
+            &id,
+            Config {
+                mode: Mode::CurrentCatalog,
+                automatic_limit: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!acts(&mut m)
+            .iter()
+            .any(|a| matches!(a, Action::Approve { .. })));
+    }
 }
+
 #[test]
 fn large_opaque_reader_is_bounded_and_checks_auxiliary_hash() {
     let n = MAX_METAINFO as u64 + 123;
@@ -1064,3 +1071,89 @@ fn reading_is_cumulative_idempotent_filtered_before_paging_and_reversible_on_fai
 
 #[path = "latest_tests.rs"]
 mod latest_tests;
+
+#[test]
+fn reading_versions_require_a_unique_signed_root_or_matching_selection() {
+    let (mut manager, id) = setup(Mode::CurrentCatalog, None);
+    let old = [41; 20];
+    let current = [42; 20];
+    manager.receive_record(&id, record(old, 0), 1).unwrap();
+    manager
+        .receive_record(&id, record(current, 9_007_199_254_740_993), 2)
+        .unwrap();
+    assert_eq!(
+        manager
+            .read_post_version(&id, &hex(&old), None)
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        manager
+            .read_post_version(&id, &hex(&current), None)
+            .unwrap()
+            .as_deref(),
+        Some("9007199254740993")
+    );
+    manager
+        .receive_record(&id, record(current, i64::MAX), 3)
+        .unwrap();
+    assert_eq!(
+        manager
+            .read_post_version(&id, &hex(&current), None)
+            .unwrap(),
+        None
+    );
+    for sequence in ["9007199254740993", "9223372036854775807"] {
+        assert_eq!(
+            manager
+                .read_post_version(&id, &hex(&current), Some(sequence))
+                .unwrap()
+                .as_deref(),
+            Some(sequence)
+        );
+    }
+    for sequence in ["0", "1", "invalid", "9223372036854775808"] {
+        assert_eq!(
+            manager
+                .read_post_version(&id, &hex(&current), Some(sequence))
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        manager
+            .read_post_version(&id, &hex(&[43; 20]), None)
+            .unwrap(),
+        None
+    );
+    assert!(manager.read_post_version(&id, "invalid", None).is_err());
+    assert!(manager
+        .read_post_version(&hex(&[44; 20]), &hex(&old), None)
+        .is_err());
+    acts(&mut manager);
+    let before = manager.checkpoint().unwrap();
+    assert_eq!(
+        manager
+            .read_post_version(&id, &hex(&old), Some("0"))
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(manager.checkpoint().unwrap(), before);
+    assert!(!manager.dirty());
+    let restored = PostManager::restore(&before).unwrap();
+    assert_eq!(
+        restored
+            .read_post_version(&id, &hex(&old), None)
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        restored
+            .read_post_version(&id, &hex(&current), None)
+            .unwrap(),
+        None
+    );
+}

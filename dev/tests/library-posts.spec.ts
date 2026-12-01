@@ -77,7 +77,7 @@ test('followed History and old direct links survive Back and discard replies fro
  const f=await fixture(page);
  try{
   await page.goto(f.app.url+'/#/library');await page.locator(`[data-id="post-followed-${f.followed}"] a`).click();const history=page.locator('#post-history');
-  await history.locator('summary').click();await expect(history.locator('a')).toHaveCount(2);await history.locator(`a[href="#/library/${hash(3)}"]`).click();await expect(page).toHaveURL(new RegExp('#/library/'+hash(3)+'$'));
+  await history.locator('summary').click();await expect(history.locator('a')).toHaveCount(2);await history.locator(`a[href^="#/library/${hash(3)}?post="]`).click();await expect(page).toHaveURL(new RegExp('#/library/'+hash(3)+'\\?post='+f.followed+'$'));
   await page.goBack();await expect(page).toHaveURL(new RegExp('#/posts/'+f.followed+'$'));await history.locator('summary').click();await expect(history.locator('a')).toHaveCount(2);
   await page.goto(f.app.url+'/#/own/'+f.id+'/read');const own=page.locator('#own-local-history'),waiting=f.hold();await own.locator('summary').click();await waiting;
   await page.goto(f.app.url+'/#/posts/'+f.followed);f.release();await expect(own).toBeHidden();await history.locator('summary').click();await expect(history.locator('a')).toHaveCount(2);await expect(history).not.toContainText('150 B');

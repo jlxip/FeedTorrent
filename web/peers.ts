@@ -3,6 +3,7 @@ import type {Peer, PeersData} from './types.js';
 const node=(tag:string,text='',cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e;};
 let nextTooltip=0;
 type Row={root:HTMLTableRowElement;country:HTMLButtonElement;flag:HTMLElement;address:HTMLElement;down:HTMLElement;up:HTMLElement};
+type PeerGroup=Omit<Peer,'port'>;
 
 /** Connection details are fetched only for the visible torrent, outside snapshots. */
 export class PeerList {
@@ -64,7 +65,7 @@ export class PeerList {
   }
   setReader(read:(id:string)=>Promise<PeersData>){this.read=read;this.schedule(0);}
   setCounter(counter:HTMLElement){this.counter=counter;this.count(null);}
-  private count(peers:Peer[]|null){if(this.counter)this.counter.textContent=peers?`${peers.filter(p=>p.connected).length} / ${peers.length} peers`:'— peers';}
+  private count(peers:PeerGroup[]|null){if(this.counter)this.counter.textContent=peers?`${peers.filter(p=>p.connected).length} / ${peers.length} peers`:'— peers';}
   update(id:string|null,connected:boolean){
     const next=id||'',route=location.hash;
     if(next!==this.id||route!==this.route||connected!==this.connected){
@@ -98,13 +99,21 @@ export class PeerList {
       }
     }finally{this.pending=false;if(this.visible())this.schedule(1000);}
   }
-  private draw(peers:Peer[]){
+  private draw(endpoints:Peer[]){
+    // Native addresses are normalized; ports remain distinct in the backend.
+    const groups=new Map<string,PeerGroup>();
+    for(const peer of endpoints){
+      let group=groups.get(peer.address);
+      if(!group){group={address:peer.address,country:peer.country,connected:false,down:0,up:0};groups.set(peer.address,group);}
+      if(peer.connected){group.connected=true;group.down+=peer.down;group.up+=peer.up;}
+    }
+    const peers=[...groups.values()];
     this.count(peers);this.message(peers.length?'':'No known peers');
-    const ordered=[...peers].sort((a,b)=>Number(b.connected)-Number(a.connected)||(a.connected?(b.down-a.down||b.up-a.up):0)||a.address.localeCompare(b.address)||a.port-b.port);
-    const keys=new Set(ordered.map(p=>`${p.address}/${p.port}`)),top=this.scroll.scrollTop;
+    const ordered=peers.sort((a,b)=>Number(b.connected)-Number(a.connected)||(a.connected?(b.down-a.down||b.up-a.up):0)||a.address.localeCompare(b.address));
+    const keys=new Set(ordered.map(p=>p.address)),top=this.scroll.scrollTop;
     for(const [key,row] of this.rows)if(!keys.has(key)){if(this.anchor===row.country)this.hideCountry();row.root.remove();this.rows.delete(key);}
     ordered.forEach((p,index)=>{
-      const key=`${p.address}/${p.port}`;let row=this.rows.get(key);
+      const key=p.address;let row=this.rows.get(key);
       if(!row){
         const root=document.createElement('tr'),peer=document.createElement('td'),country=document.createElement('button'),flag=node('span'),address=node('span','','peer-address');
         country.type='button';country.className='peer-country';country.setAttribute('aria-describedby',this.tooltip.id);country.append(flag);

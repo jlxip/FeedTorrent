@@ -24,16 +24,12 @@ pub(super) fn preview(data: &[u8]) -> Result<Value> {
         bail!("Torrent reference unavailable")
     };
     let d = LibtorrentBackend::describe_torrent(data)?;
-    let error = if item.is_private() {
-        "Private torrents are not supported".into()
-    } else {
-        d.error
-    };
+    let error = d.error;
     let has_body = d.files.iter().any(|f| body_file(&f.name, &d.name));
     let files: Vec<_> = d.files.iter().enumerate().filter(|(_, f)| !(body_file(&f.name, &d.name) || item.is_feed() && dates_file(&f.name,&d.name)))
         .map(|(index,f)| json!({"index":index,"name":f.name,"length":f.length,"verified":0,"ready":false})).collect();
     Ok(
-        json!({"id":d.id,"name":d.name,"total":d.total,"kind":if item.is_feed(){"catalog"}else{"torrent"},
+        json!({"is_private":d.is_private,"id":d.id,"name":d.name,"total":d.total,"kind":if item.is_feed(){"catalog"}else{"torrent"},
         "created_at":if item.is_feed(){None}else{d.creation_date},"updated_at":null,"files":files,"entries":[],"count":0,"offset":0,"body":null,
         "body_state":if has_body{"pending"}else{"absent"},"body_error":"","error":error}),
     )
@@ -182,9 +178,6 @@ impl Engine {
                 }
                 Err(e) => row.error = e.to_string(),
             }
-            if item.is_private() {
-                row.error = "Private torrents are not supported".into();
-            }
             if !row.error.is_empty() {
                 row.kind = "unsupported".into();
             }
@@ -225,6 +218,7 @@ impl Engine {
         };
         self.record(id)?;
         value["name"] = json!(t.name);
+        value["is_private"] = json!(t.is_private);
         value["total"] = if t.files.is_empty() {
             Value::Null
         } else {

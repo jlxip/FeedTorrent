@@ -1,3 +1,4 @@
+import {routeParts,withQuery,torrentLink} from './post-version.js';
 import {action} from './actions.js';
 import {PeerList} from './peers.js';
 import {settingsButton} from './reader.js';
@@ -16,7 +17,7 @@ function glyph(kind:'pause'|'play'|'more'){
 type Menu=HTMLElement&{close:(focus?:boolean)=>void;refresh:()=>void};
 export interface ContentHost {openMagnet:(uri:string)=>Promise<void>;call:(command:Command,refresh?:boolean)=>Promise<any>;remove:(id:string)=>void;download?:(id:string,command:Command)=>Promise<unknown>;follow?:(magnet:string)=>void;pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;}
 export interface Summary {
-  title:string;id?:string;t?:Transfer;connected:boolean;total?:number|null;error?:string;warning?:string;info?:string;source?:string;
+  is_private?:boolean;title:string;id?:string;t?:Transfer;connected:boolean;total?:number|null;error?:string;warning?:string;info?:string;source?:string;
   download?:()=>Promise<unknown>;action?:(c:Command)=>Promise<unknown>;remove?:()=>void;noTorrent?:boolean;busy?:boolean;
   pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;protectedNames?:string[];
   approval?:{id:string;ready:boolean};
@@ -92,7 +93,7 @@ export class ContentHeader {
     const m=this.value,t=m.t,enabled=m.connected&&!m.busy&&!this.pending;
     this.root.hidden=false;const heading=this.identity.querySelector('h2');if(heading)heading.textContent=m.title;
     const info=this.identity.querySelector<HTMLButtonElement>('.help-control')||this.info,help=this.identity.querySelector<HTMLElement>('.field-tooltip:not(.publication-tooltip)')||this.help;
-    info.setAttribute('aria-label',`About ${m.title}`);help.textContent=[m.id,t?.save_path,m.source,m.info].filter(Boolean).join('\n');info.hidden=!help.textContent;
+    info.setAttribute('aria-label',`About ${m.title}`);help.textContent=[m.id,t?.save_path,m.source,m.info,(t?.is_private||m.is_private)?'Private torrent':''].filter(Boolean).join('\n');info.hidden=!help.textContent;
     this.sharing.hidden=!!m.noTorrent;
     this.peerList.update(m.noTorrent?null:t?.id||null,m.connected);
     const total=t?.files.length?t.approval_size??t.total:m.total;
@@ -153,6 +154,11 @@ export class PostHistory {
       if(data.id!==this.id||data.post_kind!==this.kind||!Array.isArray(data.versions))throw Error('History unavailable');
       const rows=data.versions.map(v=>{
         const link=node('a','','btn') as HTMLAnchorElement;link.dataset.variant='ghost';link.href=`#/library/${v.id}`;
+        if(this.kind==='followed'){
+          const query=new URLSearchParams({post:this.id}),saved=history.state?.followedVersion;
+          if(saved?.post===this.id&&saved.catalog===v.id&&typeof saved.sequence==='string')query.set('seq',saved.sequence);
+          link.href=withQuery(`#/library/${v.id}`,query);
+        }
         const stamp=v.updated_at??v.created_at,valid=typeof stamp==='number'&&Number.isSafeInteger(stamp)&&stamp>=0&&stamp<=253402300799;
         link.append(node('span',valid?new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(stamp*1000)):'Unknown date'),node('span',v.total===0&&!v.ready?'—':size(v.total)));
         if(v.pinned)link.append(node('span','Pin','badge'));if(v.error||!v.ready)link.append(node('span',v.error||v.state,'muted'));
@@ -164,12 +170,12 @@ export class PostHistory {
 }
 
 export const torrentRoute=()=>{
-  const parts=location.hash.split('/'),at=parts.lastIndexOf('torrent');
+  const parts=routeParts(),at=parts.lastIndexOf('torrent');
   if(at<0||at+2!==parts.length||!/^[0-9a-f]{40}$/.test(parts[at+1]))return null;
   return {id:parts[at+1],parent:parts.slice(0,at).reverse().find(p=>/^[0-9a-f]{40}$/.test(p)),base:parts.slice(0,at).join('/')};
 };
 export interface PageOptions {
-  id:string;parent?:string;post?:string;state:Snapshot|null;connected:boolean;crumbs:Crumb[];position?:ReaderHistory;
+  id:string;parent?:string;post?:string;state:Snapshot|null;connected:boolean;crumbs:Crumb[];position?:ReaderHistory;info?:string;link?:(href:string)=>string;historyLink?:(id:string)=>string;
   load?:(offset:number)=>Promise<ContentData>;download?:(data:ContentData)=>Promise<unknown>;signature?:string;source?:string;shown?:(data:ContentData)=>Promise<unknown>;entryDownload?:(entry:PostEntry)=>Promise<unknown>;
 }
 export class ContentPage {
@@ -203,14 +209,14 @@ export class ContentPage {
     const o=this.options;if(!o)return;const registered=o.state?.transfers.find(t=>t.id===o.id),missing=!registered&&!o.parent&&!o.load&&!!o.state?.ready;
     const d=missing?null:this.data,t=o.parent&&!d?undefined:registered,title=missing||this.error&&!d?'Torrent unavailable':d?.name||t?.name||'Loading…';
     const download=d&&(!d.error)&&(o.download||d.source||d.source_uri)?()=>o.download?o.download(d):this.download(o.id,d.source?{type:'add_torrent',data:d.source}:{type:'add_magnet',uri:d.source_uri!},o.parent||o.id):undefined;
-    this.reader.header.update({title,id:o.id,t,connected:o.connected,total:d?.total,error:this.error||d?.error,source:o.source,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
-    this.reader.breadcrumbs([...o.crumbs,{name:title,href:location.hash}],href=>o.position?.back(href));
+    this.reader.header.update({is_private:d?.is_private,title,id:o.id,t,connected:o.connected,total:d?.total,error:this.error||d?.error,source:o.source,info:o.info,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
+    this.reader.breadcrumbs([...o.crumbs,{name:title,href:o.link?.(location.hash)||location.hash}],href=>o.position?.back(href));
     this.reader.dates(d);
     this.reader.content(`${o.id}/${d?.body_state}`,d?.body||null,target=>()=>void this.relative(target),torrentImages(o.id,o.post,o.state));
     this.status.hidden=false;this.status.textContent=this.loading&&!d?'Loading…':!o.connected?'Server disconnected':d?.body_state==='metadata'?'Waiting for metadata.':d?.body_state==='pending'?'Markdown is not downloaded and verified.':'';this.status.hidden=!this.status.textContent;
     const entries:ReaderEntry[]=d?.kind==='catalog'&&t?(d.entries||[]).map(e=>{
       const entry:ReaderEntry={key:String(e.index),name:e.name,kind:e.kind,size:e.total??(e.kind==='file'?e.length:null),error:e.error};
-      if(e.kind==='torrent'||e.kind==='catalog'){entry.href=location.hash+'/torrent/'+e.infohash;entry.disabled=!e.infohash;
+      if(e.kind==='torrent'||e.kind==='catalog'){entry.href=o.link?.(torrentLink(e.infohash!))||torrentLink(e.infohash!);entry.disabled=!e.infohash;
         if(e.infohash&&!o.state?.transfers.some(t=>t.id===e.infohash)&&!e.error){entry.label='Download';entry.actionDisabled=!o.connected||this.adding.has(e.infohash);entry.action=()=>void this.downloadEntry(e);}
       }
       else if(e.post_magnet){entry.label='Follow post';entry.disabled=!o.connected;entry.action=()=>this.host.follow?.(e.post_magnet!);}
@@ -222,7 +228,7 @@ export class ContentPage {
     this.previous.disabled=!o.connected||this.loading||!this.offset;this.next.disabled=!o.connected||this.loading||!d||this.offset+(d.entries?.length||0)>=d.count;
     const historySignature=JSON.stringify([this.key,d?.previous,d?.archive]);
     if(this.history.dataset.signature!==historySignature){this.history.dataset.signature=historySignature;this.historyLinks.replaceChildren();
-      for(const [label,id] of [['Previous version',d?.previous],['Archive',d?.archive]] as const)if(id){const a=document.createElement('a');a.href=this.key+'/torrent/'+id;a.textContent=label;a.className='btn';a.dataset.variant='ghost';this.historyLinks.append(a);}
+      for(const [label,id] of [['Previous version',d?.previous],['Archive',d?.archive]] as const)if(id){const a=document.createElement('a');a.href=o.historyLink?.(id)||torrentLink(id,this.key);a.textContent=label;a.className='btn';a.dataset.variant='ghost';this.historyLinks.append(a);}
     }
     this.history.hidden=!this.historyLinks.children.length;
     if(d){o.position?.patch({offset:this.offset});o.position?.restore();}
@@ -246,7 +252,7 @@ export class ContentPage {
       let entry=d.entries.find(e=>e.source_name===name);
       for(let offset=0;!entry&&offset<d.count;offset+=100){const page=await this.host.call({type:'read_content',id:o.id,parent:o.parent,offset},false) as ContentData;if(location.hash!==route)return;entry=page.entries.find(e=>e.source_name===name);}
       if(entry?.infohash&&(entry.kind==='catalog'||entry.kind==='torrent')){
-        if(entry.kind==='torrent'&&!this.options?.state?.transfers.some(t=>t.id===entry!.infohash))await this.downloadEntry(entry);else location.hash=route+'/torrent/'+entry.infohash;return;
+        if(entry.kind==='torrent'&&!this.options?.state?.transfers.some(t=>t.id===entry!.infohash))await this.downloadEntry(entry);else location.hash=o.link?.(torrentLink(entry.infohash,route))||torrentLink(entry.infohash,route);return;
       }
       if(entry?.post_magnet){this.host.follow?.(entry.post_magnet);return;}
       if(entry?.kind==='file'){await this.run({type:'reveal_entry',catalog:o.id,index:entry.index});return;}

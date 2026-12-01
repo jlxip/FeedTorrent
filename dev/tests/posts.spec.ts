@@ -145,7 +145,7 @@ test(
         await page.reload();
         await expect(page.locator('#post-view')).toBeVisible();
         await page.locator('.catalog-row').first().getByRole('link').click();
-        await expect(page).toHaveURL(new RegExp('#/posts/'+fx.postId+'/'+fx.head.id+'/torrent/'+fx.content.id+'$'));
+        await expect(page).toHaveURL(new RegExp('#/posts/'+fx.postId+'/'+fx.head.id+'/1/torrent/'+fx.content.id+'$'));
         await expect(page.locator('#post-reader .content-heading')).toBeVisible();
         await page.locator('#sections-button').click();
         await page.locator(`#post-tree [data-post="${fx.postId}"]`).click();
@@ -172,14 +172,14 @@ test(
         await page.locator('#post-open-latest').click();
         await expect(page.locator('#post-reader .reader-entries')).toContainText('new.txt');
         await page.locator('#post-history summary').click();
-        await page.locator(`#post-history a[href="#/library/${revision.id}"]`).click();
+        await page.locator(`#post-history a[href^="#/library/${revision.id}?post=${fx.postId}"]`).click();
         await expect(page.locator('#library-reader .reader-entries')).toContainText('new.txt');
         await page.locator('#library-reader .reader-history:not([hidden]) summary').click();
         await page.getByRole('link', {name: 'Archive', exact: true}).click();
         await expect(page.locator('#library-reader .reader-entries')).toContainText('old.txt');
         await page.goto(app.url+'/#/posts/'+fx.postId+'/'+revision.id);
         await page.locator('#post-history summary').click();
-        await page.locator(`#post-history a[href="#/library/${fx.head.id}"]`).click();
+        await page.locator(`#post-history a[href^="#/library/${fx.head.id}?post=${fx.postId}"]`).click();
         await expect(page.locator('#library-reader .reader-entries .catalog-row')).toHaveCount(3);
         await page.goto(app.url+'/#/posts/'+fx.postId+'/'+revision.id);
         await page.locator('#post-settings').click();

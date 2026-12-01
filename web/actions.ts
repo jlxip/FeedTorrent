@@ -33,13 +33,20 @@ export function setupActions() {
     const r=control.getBoundingClientRect(),t=tip.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(innerWidth-t.width-8,r.left+(r.width-t.width)/2))+'px';tip.style.top=(r.bottom+t.height+12<innerHeight?r.bottom+6:Math.max(8,r.top-t.height-6))+'px';
   };
   document.addEventListener('pointerover',e=>{if((e as PointerEvent).pointerType!=='touch')show(e.target);});
-  document.addEventListener('pointerout',hide);document.addEventListener('focusin',e=>show(e.target));document.addEventListener('focusout',hide);document.addEventListener('pointerdown',hide);document.addEventListener('click',hide);document.addEventListener('scroll',hide,true);window.addEventListener('resize',hide);
+  document.addEventListener('pointerout',hide);document.addEventListener('focusin',e=>show(e.target));document.addEventListener('focusout',hide);document.addEventListener('pointerdown',hide);
+  // Informational icons also expose their tooltip on touch/click, without navigating.
+  document.addEventListener('click',e=>{
+    const trigger=e.target instanceof Element?e.target.closest('[data-tooltip-tap]'):null;
+    if(trigger)show(trigger);else hide();
+  });
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&current?.hasAttribute('data-tooltip-tap')){e.preventDefault();e.stopImmediatePropagation();hide();}},true);
+  document.addEventListener('scroll',hide,true);window.addEventListener('resize',hide);window.addEventListener('hashchange',hide);
   const actions:Record<string,[string,string,boolean?]>={
     'settings-open':['settings','Settings'],'open-button':['plus','Open'],'sections-button':['menu','Sections'],
     'news-refresh':['refresh-cw','Refresh'],'news-previous':['chevron-left','Previous'],'news-next':['chevron-right','Next'],
     'catalog-previous':['chevron-left','Previous'],'catalog-next':['chevron-right','Next'],
     'creation-copy-magnet':['magnet','Copy magnet'],'creation-download':['file-down','Download .torrent'],
-    'post-refresh':['refresh-cw','Refresh'],'post-open-latest':['chevrons-right','Open latest version'],
+    'post-copy':['magnet','Copy post magnet'],'post-refresh':['refresh-cw','Refresh'],'post-open-latest':['chevrons-right','Open latest version'],
     'own-copy':['magnet','Copy post magnet'],'own-new-page':['file-plus-2','New page'],'creation-new-page':['file-plus-2','New page'],
     'own-add-files':['plus','Add files'],'creation-add-files':['plus','Add files'],'creation-delete':['trash-2','Delete draft'],
     'own-retry':['rotate-cw','Retry'],'publishing-keys-open':['key-round','Manage keys',true],

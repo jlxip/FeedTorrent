@@ -18,6 +18,7 @@ export interface TorrentFile {
 export interface Peer {address:string;port:number;connected:boolean;down:number;up:number;country:string|null;}
 export interface PeersData {id:string;peers:Peer[];}
 export interface Transfer {
+  is_private?: boolean;
   id: string;
   name: string;
   state: string;
@@ -72,13 +73,14 @@ export interface Snapshot {
 }
 export interface ContentFile extends TorrentFile {index:number;}
 export interface ContentData {
+  is_private?: boolean;
   created_at?:number|null;updated_at?:number|null;
   id:string;name?:string;total:number|null;kind:string;files:ContentFile[];entries:PostEntry[];
   count:number;offset:number;body:import('./markdown.js').MarkdownNode|null;
   body_state:'metadata'|'absent'|'pending'|'ready'|'error';body_error:string;error:string;
   source?:number[];source_uri?:string;source_index?:number;previous?:string|null;archive?:string|null;
 }
-export type Command = {type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
+export type Command = {type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
   type: 'add_magnet';
   uri: string;
   origin?:SourceOrigin

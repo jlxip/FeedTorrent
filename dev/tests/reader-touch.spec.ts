@@ -22,7 +22,14 @@ test('reader info, nested pages and file actions work with touch',async({browser
   await page.goto(app.url+'/#/posts/'+id);await expect(page.locator('#post-reader .reader-body')).toContainText('Home text');
   const info=page.locator('#post-info');const box=(await info.boundingBox())!;expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThanOrEqual(44);
   await info.tap();await expect(page.locator('#post-help')).toBeVisible();await page.locator('#post-title').tap();await expect(page.locator('#post-help')).toBeHidden();
+  const linked=page.locator('#post-reader').getByRole('button',{name:'Linked torrent',exact:true}),tooltip=page.locator('#action-tooltip');
+  const linkedBox=(await linked.boundingBox())!;expect(linkedBox.width).toBeGreaterThanOrEqual(44);expect(linkedBox.height).toBeGreaterThanOrEqual(44);
+  const route=page.url();await linked.tap();await expect(tooltip).toBeVisible();await expect(tooltip).toHaveText('Linked torrent');expect(page.url()).toBe(route);
+  await page.locator('#post-title').tap();await expect(tooltip).toBeHidden();
+  await linked.tap();await expect(tooltip).toBeVisible();await page.keyboard.press('Escape');await expect(tooltip).toBeHidden();
+  await linked.tap();await expect(tooltip).toBeVisible();
   await page.locator('#post-reader .reader-name a').first().tap();await expect(page.locator('#post-reader .reader-body')).toContainText('Child text');
+  await expect(tooltip).toBeHidden();
   await page.locator('#post-more').tap();await expect(page.locator('#post-menu')).toBeVisible();await page.locator('#post-title').tap();await expect(page.locator('#post-menu')).toBeHidden();
   await page.locator('#post-reader .reader-breadcrumb a').first().tap();await expect(page.locator('#post-reader .reader-body')).toContainText('Home text');
   await page.locator('#post-reader').getByRole('button',{name:'Show in Folder',exact:true}).tap();await expect.poll(()=>commands.some(c=>c.type==='reveal_entry'&&c.index===1)).toBe(true);

@@ -2,6 +2,7 @@ use super::{error, ffi, LibtorrentBackend};
 use feedtorrent_bep::{AddTransfer, BackendFile, Result, TorrentSource};
 #[derive(Clone, Debug)]
 pub struct TorrentDescription {
+    pub is_private: bool,
     pub creation_date: Option<u64>,
     pub id: String,
     pub name: String,
@@ -12,6 +13,7 @@ pub struct TorrentDescription {
 }
 fn convert(d: ffi::NativeDescription) -> TorrentDescription {
     TorrentDescription {
+        is_private: d.is_private,
         creation_date: (d.has_creation_date
             && d.creation_date >= 0
             && d.creation_date <= 253_402_300_799)

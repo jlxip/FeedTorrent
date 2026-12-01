@@ -124,12 +124,14 @@ export async function startApp(root, extra = [], options = {}) {
 }
 export async function reference({
   utp = false,
+  torrentHost,
   dht = false,
   tracker = false,
   uploadLimit = -1,
   utPex = true,
 } = {}) {
   const client = new WebTorrent({
+    ...(torrentHost ? {torrentPort: {host: torrentHost, port: 0}} : {}),
     utp,
     dht,
     tracker,
@@ -169,7 +171,7 @@ export async function seed(root, lengths = [17001, 49101, 0], opts = {}) {
         name: "source",
         announce: opts.announce || [],
         pieceLength: 16384,
-        private: false,
+        private: opts.private ?? false,
       },
       yes,
     );
@@ -242,21 +244,21 @@ export async function tracker() {
     stop: () => new Promise((r) => server.close(r)),
   };
 }
-export async function dhtNetwork({verify} = {}) {
+export async function dhtNetwork({verify,host='127.0.0.1'} = {}) {
   const nodes = [];
   for (let i = 0; i < 3; i++) {
-    const n = new DHT({ bootstrap: false, host: "127.0.0.1", verify });
+    const n = new DHT({ bootstrap: false, host, verify });
     n.on("error", () => {});
-    await new Promise((r) => n.listen(0, "127.0.0.1", r));
+    await new Promise((r) => n.listen(0, host, r));
     nodes.push(n);
   }
   for (const a of nodes)
     for (const b of nodes)
-      if (a !== b) a.addNode({ host: "127.0.0.1", port: b.address().port });
+      if (a !== b) a.addNode({ host, port: b.address().port });
   return {
     nodes,
     bootstrap: nodes.map((n) => ({
-      host: "127.0.0.1",
+      host,
       port: n.address().port,
     })),
     stop: () => Promise.all(nodes.map((n) => new Promise((r) => n.destroy(r)))),

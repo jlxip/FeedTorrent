@@ -20,7 +20,9 @@ try {
     await assert.rejects(()=>startApp(join(root,'invalid'),[],{env:{...tr.env,FEEDTORRENT_ICE_PORT_RANGE:invalid}}),/FEEDTORRENT_ICE_PORT_RANGE/);
   // Production mode must accept RTC after a TCP publisher at the same IP has
   // disconnected. Isolated fixtures allow multiple peers per IP by default.
-  ref=await seed(join(root,'same-ip-source'),[32769]);
+  ref=await seed(join(root,'same-ip-source'),[32769],{torrentHost:address});
+  assert.equal(ref.client.address().address,address,'TCP publisher must listen on the ICE IPv4 interface');
+  console.log('Same-IP TCP publisher',JSON.stringify(ref.client.address()));
   app=await startApp(join(root,'same-ip'),['--dht-bootstrap','127.0.0.1:9','--http-port','8792'],{env:tr.env,isolated:false});
   await app.command({type:'configure',settings:{...(await app.api()).settings,webtorrent_trackers:[],webtorrent_stun_server:''}});
   // Use the same real interface for TCP and ICE, rather than assuming ICE
@@ -125,7 +127,7 @@ try {
   assert(recoveryWires.includes('webrtc'));assert(recoveryWires.every(t=>t==='webrtc'));
   console.log('PASS unresponsive STUN never fabricates bytes; STUN-only change enables new exact WebRTC transfer without restarting');
 } catch(error) {
-  console.error('WebRTC fixture diagnostics',JSON.stringify({snapshot:app?await app.api().catch(e=>({error:String(e)})):null,logs:app?.logs,reference_errors:ref?.errors,announces:tr?.announces.slice(-25),tls_errors:tr?.tlsErrors}));
+  console.error('WebRTC fixture diagnostics',JSON.stringify({snapshot:app?await app.api().catch(e=>({error:String(e)})):null,logs:app?.logs,reference_errors:ref?.errors,reference_listener:ref?.client.address(),announces:tr?.announces.slice(-25),tls_errors:tr?.tlsErrors}));
   throw error;
 } finally {setDefaultCACertificates(oldCAs);try{await cleanup(root,receiver,app,ref,recoverySeed,tr,http);}finally{if(stun)await new Promise(r=>stun.close(r));}}
 

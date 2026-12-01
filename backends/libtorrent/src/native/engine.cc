@@ -154,8 +154,6 @@ static std::string hash(lt::info_hash_t const &h) {
 }
 static void validate(lt::torrent_info const &ti) {
   hash(ti.info_hashes());
-  if (ti.priv())
-    throw std::runtime_error("Private torrents are not supported");
   if (ti.layout().num_files() == 0)
     throw std::runtime_error("Torrent contains no files");
   for (auto i : ti.layout().file_range()) {
@@ -177,6 +175,11 @@ static lt::add_torrent_params magnet_params(rust::Str uri) {
   hash(p.info_hashes);
   return p;
 }
+static void validate_private_trackers(lt::add_torrent_params const& p) {
+  // load_torrent_buffer filters malformed URLs and unsupported transports.
+  if (p.ti && p.ti->priv() && p.trackers.empty())
+    throw std::runtime_error("Private torrent requires a supported tracker in the .torrent file");
+}
 static lt::add_torrent_params
 torrent_params(rust::Slice<const std::uint8_t> bytes) {
   if (bytes.size() > 8 * 1024 * 1024)
@@ -185,6 +188,7 @@ torrent_params(rust::Slice<const std::uint8_t> bytes) {
       lt::span<char const>(reinterpret_cast<char const *>(bytes.data()),
                            static_cast<int>(bytes.size())));
   validate(*p.ti);
+  validate_private_trackers(p);
   p.info_hashes = p.ti->info_hashes();
   return p;
 }
@@ -308,6 +312,63 @@ struct Session::Impl {
   std::map<std::string, lt::torrent_handle> handles;
   std::map<std::string, std::vector<lt::announce_entry>> source_trackers;
   std::vector<std::string> webtorrent_trackers;
+  struct PrivateTrackers {
+    std::vector<lt::announce_entry> entries;
+    std::vector<lt::time_point32> retry;
+    std::vector<lt::announce_infohash> backoff;
+    std::size_t active = 0;
+    bool pending = false;
+  };
+  std::map<std::string, PrivateTrackers> private_trackers;
+  void update_private_trackers() {
+    for (auto& [key, policy] : private_trackers) {
+      auto h = handles.at(key);
+      if (!policy.pending || (h.flags() & lt::torrent_flags::paused)) continue;
+      // Skip candidates whose native backoff has not expired. Original tier
+      // order breaks ties; a long Retry-After cannot starve other trackers.
+      for (std::size_t offset = 0; offset < policy.entries.size(); ++offset) {
+        auto index = (policy.active + offset) % policy.entries.size();
+        if (lt::clock_type::now() < policy.retry[index]) continue;
+        policy.active = index;
+        h.replace_trackers({policy.entries[index]});
+        policy.pending = false;
+        break;
+      }
+    }
+  }
+  void private_tracker_failed(std::string const& key, char const* url) {
+    auto found = private_trackers.find(key);
+    if (found == private_trackers.end()) return;
+    auto& policy = found->second;
+    auto h = handles.at(key);
+    if (policy.pending || (h.flags() & lt::torrent_flags::paused)
+        || policy.entries.size() < 2 || policy.entries[policy.active].url != url) return;
+    // replace_trackers() does not restore endpoint timers in this libtorrent.
+    // Retain its computed backoff explicitly before removing the failed tracker.
+    for (auto const& entry : h.trackers()) if (entry.url == url) {
+      policy.entries[policy.active].trackerid = entry.trackerid;
+      policy.entries[policy.active].fail_limit = entry.fail_limit;
+      for (auto const& endpoint : entry.endpoints)
+        for (auto const& info : endpoint.info_hashes)
+          if (entry.fail_limit && info.fails >= entry.fail_limit)
+            policy.retry[policy.active] = lt::time_point32::max();
+          else
+            policy.retry[policy.active] = std::max(policy.retry[policy.active], std::max(info.next_announce, info.min_announce));
+    }
+    // This public ABI-2 helper preserves libtorrent's failure-count growth.
+    // Endpoint state is discarded by replace_trackers, so retain it per URL.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    policy.backoff[policy.active].failed(session->get_settings().get_int(lt::settings_pack::tracker_backoff));
+#pragma GCC diagnostic pop
+    policy.retry[policy.active] = std::max(policy.retry[policy.active], policy.backoff[policy.active].next_announce);
+    h.clear_peers();
+    h.replace_trackers({});
+    // FIFO barrier: no old connections or peer hints survive a tracker switch.
+    (void)h.trackers();
+    policy.active = (policy.active + 1) % policy.entries.size();
+    policy.pending = true;
+  }
   void update_announce_policy() {
     bool webtorrent = !webtorrent_trackers.empty();
     for (auto const& [key, trackers] : source_trackers) {
@@ -327,6 +388,7 @@ struct Session::Impl {
     session->apply_settings(settings);
   }
   void update_trackers(std::string const& key) {
+    if (private_trackers.count(key)) return;
     auto h = handles.at(key);
     auto trackers = source_trackers.at(key);
     auto ti = h.torrent_file();
@@ -426,6 +488,12 @@ struct Session::Impl {
           if (!ti)
             throw std::runtime_error("Missing metadata");
           validate(*ti);
+          if (ti->priv() && !private_trackers.count(id)) {
+            t->handle.set_flags(lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex);
+            t->handle.replace_trackers({});
+            t->handle.clear_peers();
+            throw std::runtime_error("Private magnets are not supported. Open the .torrent file.");
+          }
           metadata_guard.erase(id);
           bool const allow = !approval_guard.count(id) && !external_guard.count(id);
           if (allow) {
@@ -448,10 +516,23 @@ struct Session::Impl {
         errors[hash(t->handle.info_hashes())] = t->error.message();
         t->handle.pause();
       }
-      if (auto *t = lt::alert_cast<lt::tracker_error_alert>(a))
-        warnings[hash(t->handle.info_hashes())] = t->message();
-      if (auto *t = lt::alert_cast<lt::tracker_reply_alert>(a))
-        warnings.erase(hash(t->handle.info_hashes()));
+      if (auto *t = lt::alert_cast<lt::tracker_error_alert>(a)) {
+        auto id = hash(t->handle.info_hashes());
+        warnings[id] = t->message();
+        private_tracker_failed(id, t->tracker_url());
+      }
+      if (auto *t = lt::alert_cast<lt::tracker_reply_alert>(a)) {
+        auto id = hash(t->handle.info_hashes());
+        warnings.erase(id);
+        auto found = private_trackers.find(id);
+        if (found != private_trackers.end()) {
+          auto& policy = found->second;
+          if (!policy.pending && policy.entries[policy.active].url == t->tracker_url()) {
+            policy.backoff[policy.active] = lt::announce_infohash{};
+            policy.retry[policy.active] = lt::time_point32::min();
+          }
+        }
+      }
       if (auto *t = lt::alert_cast<lt::listen_failed_alert>(a))
         warning = "Listen: " + t->error.message();
       if (auto *t = lt::alert_cast<lt::dht_error_alert>(a))
@@ -519,6 +600,8 @@ Session::Session(rust::Str dir, std::uint16_t port, rust::Str bootstrap,
   if (!bootstrap.empty() || isolated)
     s.set_str(lt::settings_pack::dht_bootstrap_nodes, str(bootstrap));
   if (isolated) {
+    // Local fixtures use short tracker intervals without changing production policy.
+    s.set_int(lt::settings_pack::min_announce_interval, 1);
     // Local fixtures share loopback; identify them by IP and port.
     s.set_bool(lt::settings_pack::allow_multiple_connections_per_ip, true);
     s.set_bool(lt::settings_pack::dht_restrict_routing_ips, false);
@@ -578,6 +661,22 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
         p.ti = std::move(metadata.ti);
       }
     } catch (std::exception const &e) { impl->warning = "Rebuilding cached metadata: " + std::string(e.what()); }
+  }
+  std::vector<lt::announce_entry> private_entries;
+  if (p.ti && p.ti->priv()) {
+    if (magnet) throw std::runtime_error("Private magnets are not supported. Open the .torrent file.");
+    validate_private_trackers(p);
+    // The loader preserves announce-list tier order, including tiers beyond
+    // announce_entry's 8-bit tier field. Keep that order in the policy vector.
+    for (std::size_t i = 0; i < p.trackers.size(); ++i) {
+      if (std::any_of(private_entries.begin(), private_entries.end(), [&](auto const& e) { return e.url == p.trackers[i]; })) continue;
+      lt::announce_entry entry(p.trackers[i]);
+      entry.tier = i < p.tracker_tiers.size() ? p.tracker_tiers[i] : 0;
+      private_entries.push_back(std::move(entry));
+    }
+    p.trackers = {private_entries.front().url}; p.tracker_tiers = {0};
+    p.peers.clear(); p.dht_nodes.clear(); p.url_seeds.clear();
+    p.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
   }
   p.save_path = str(path);
   // This local-only sidecar is never part of metainfo or received from peers.
@@ -640,7 +739,12 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     });
   auto h = impl->session->add_torrent(std::move(p));
   impl->handles[key] = h;
-  impl->source_trackers[key] = h.trackers();
+  impl->source_trackers[key] = private_entries.empty() ? h.trackers() : private_entries;
+  if (!private_entries.empty()) {
+    std::vector<lt::time_point32> retry(private_entries.size(), lt::time_point32::min());
+    std::vector<lt::announce_infohash> backoff(private_entries.size());
+    impl->private_trackers[key] = {std::move(private_entries), std::move(retry), std::move(backoff), 0, false};
+  }
   impl->update_announce_policy();
   impl->update_trackers(key);
   impl->known_peers[key] = std::move(known);
@@ -664,8 +768,10 @@ void Session::configure_webtorrent(rust::Slice<const rust::String> trackers, rus
 void Session::pause(rust::Str id) { impl->handle(id).pause(); }
 void Session::resume(rust::Str id) {
   auto h = impl->handle(id);
-  if (auto ti = h.torrent_file())
+  if (auto ti = h.torrent_file()) {
     validate(*ti);
+    if (ti->priv() && !impl->private_trackers.count(str(id))) throw std::runtime_error("Private magnets are not supported. Open the .torrent file.");
+  }
   const bool recover = !impl->errors[str(id)].empty() || bool(h.status().errc);
   if (impl->external_guard.count(str(id))) {
     for (auto& f : impl->originals.at(str(id))) {
@@ -698,6 +804,7 @@ void Session::remove(rust::Str id) {
         "Timed out detaching transfer; files were preserved");
   impl->handles.erase(key);
   impl->source_trackers.erase(key);
+  impl->private_trackers.erase(key);
   impl->update_announce_policy();
   impl->known_peers.erase(key);
   impl->dates.erase(key);
@@ -753,6 +860,7 @@ void Session::replica_scopes(rust::Slice<const NativeReplicaScope> input) {
 }
 NativeSnapshot Session::snapshot() {
   impl->alerts();
+  impl->update_private_trackers();
   impl->session->post_session_stats();
   NativeSnapshot out;
   out.dht_nodes = impl->nodes;
@@ -814,7 +922,9 @@ NativeSnapshot Session::snapshot() {
       t.state = "Downloading";
     auto raw = replica_raw(id);
     if (watched.count(raw)) replica_transfers[raw] = {0, -1};
+    t.is_private = false;
     if (auto ti = h.torrent_file()) {
+      t.is_private = ti->priv();
       if (watched.count(raw)) {
         auto pieces = h.status(lt::torrent_handle::query_pieces);
         auto& replica = replica_transfers[raw];
@@ -1022,6 +1132,7 @@ namespace ft {
 static NativeDescription describe(lt::torrent_info const &ti) {
   NativeDescription out;
   out.name = ti.name();
+  out.is_private = ti.priv();
   auto info = ti.info_section();
   if (info.size() > 8*1024*1024) throw std::runtime_error("Torrent metadata exceeds 8 MiB");
   for (char c : info) out.info.push_back(static_cast<std::uint8_t>(c));
@@ -1044,6 +1155,7 @@ NativeDescription describe_torrent(rust::Slice<const std::uint8_t> data) {
   auto p=lt::load_torrent_buffer(lt::span<char const>(reinterpret_cast<char const *>(data.data()),static_cast<int>(data.size())));
   if (!p.ti) throw std::runtime_error("Missing torrent metadata");
   auto out = describe(*p.ti);
+  try { validate_private_trackers(p); } catch (std::exception const& e) { out.error = e.what(); }
   auto date = creation_date(data);
   out.has_creation_date = date.first; out.creation_date = date.second;
   return out;
@@ -1084,6 +1196,7 @@ void Session::allow_download(rust::Str id) {
   auto ti=h.torrent_file();
   if(!ti) throw std::runtime_error("Metadata unavailable");
   validate(*ti);
+  if (ti->priv() && !impl->private_trackers.count(str(id))) throw std::runtime_error("Private magnets are not supported. Open the .torrent file.");
   impl->approval_guard.erase(str(id));
   h.unset_flags(lt::torrent_flags::upload_mode);
   h.resume();
