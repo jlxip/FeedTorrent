@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {createServer} from 'node:net';
 import {createSocket} from 'node:dgram';
 import bencode from 'bencode';
@@ -7,11 +8,23 @@ import {setDefaultCACertificates,getCACertificates} from 'node:tls';
 import {join} from 'node:path';
 import {networkInterfaces} from 'node:os';
 import {temporary,startApp,seed,reference,wait,exact,complete,hash,cleanup,tracker} from './helpers.mjs';
-import {signaling} from './webtorrent-fixture.mjs';
+import {signaling,probeTcp} from './webtorrent-fixture.mjs';
 import {admissionRegression} from './webtorrent-admission.mjs';
 import {recoveryRegression,libraryRegression} from './webtorrent-recovery.mjs';
+import {evidencePath} from './runtime.mjs';
 const root=await temporary();let tr,ref,app,receiver,http,stun,recoverySeed;
 const oldCAs=getCACertificates('default');
+const tcpDiagnostics={interfaces:networkInterfaces(),wires:[]};
+let tcpTraceActive=false;
+function stopTcpTrace(){
+  if(!tcpTraceActive)return;
+  try{
+    execFileSync('ktrace',['-c','-f',tcpDiagnostics.trace.path,'-p',String(app.child.pid)],{stdio:'pipe'});
+    tcpDiagnostics.trace.stopped=true;
+  }
+  catch(error){tcpDiagnostics.trace.stop_error=String(error);}
+  tcpTraceActive=false;
+}
 try {
   const address=Object.values(networkInterfaces()).flat().find(i=>i.family==='IPv4'&&!i.internal&&!i.address.startsWith('169.254.'))?.address;
   assert(address,'The same-IP fixture needs a local non-loopback IPv4 address');
@@ -23,13 +36,32 @@ try {
   ref=await seed(join(root,'same-ip-source'),[32769],{torrentHost:address});
   assert.equal(ref.client.address().address,address,'TCP publisher must listen on the ICE IPv4 interface');
   console.log('Same-IP TCP publisher',JSON.stringify(ref.client.address()));
+  tcpDiagnostics.listener=ref.client.address();
+  tcpDiagnostics.probe=await probeTcp({host:address,port:ref.client.torrentPort,localAddress:address});
+  console.log('Same-IP TCP probe',JSON.stringify(tcpDiagnostics.probe));
+  assert(tcpDiagnostics.probe.ok,'Same-IP TCP interface is unreachable: '+JSON.stringify(tcpDiagnostics.probe));
+  ref.torrent.on('wire',(wire,endpoint)=>{
+    const entry={endpoint,type:wire.type,closed:false};tcpDiagnostics.wires.push(entry);
+    wire.once('close',()=>{entry.closed=true;});
+  });
   app=await startApp(join(root,'same-ip'),['--dht-bootstrap','127.0.0.1:9','--http-port','8792'],{env:tr.env,isolated:false});
-  await app.command({type:'configure',settings:{...(await app.api()).settings,webtorrent_trackers:[],webtorrent_stun_server:''}});
+  await app.command({type:'configure',settings:{...(await app.api()).settings,webtorrent_trackers:[tr.url],webtorrent_stun_server:''}});
+  if(process.platform==='openbsd'){
+    tcpDiagnostics.trace={path:evidencePath('same-ip.ktrace')};
+    try{
+      execFileSync('ktrace',['-t','ct','-f',tcpDiagnostics.trace.path,'-p',String(app.child.pid)],{stdio:'pipe'});
+      tcpTraceActive=true;
+    }catch(error){tcpDiagnostics.trace.error=String(error);}
+  }
   // Use the same real interface for TCP and ICE, rather than assuming ICE
   // selects loopback or depending on wildcard/IPv6 tracker route selection.
   await app.command({type:'add_magnet',uri:`magnet:?xt=urn:btih:${ref.id}&x.pe=${address}:${ref.client.torrentPort}`});
   await exact(app,ref);
+  assert(tcpDiagnostics.wires.length>0&&tcpDiagnostics.wires.every(w=>w.type==='tcpIncoming'),'Same-IP prerequisite must transfer over TCP');
+  stopTcpTrace();
+  if(tcpDiagnostics.trace)console.log('Same-IP OpenBSD syscall trace',JSON.stringify(tcpDiagnostics.trace));
   await ref.stop();ref.stop=async()=>{};
+  await app.command({type:'configure',settings:{...(await app.api()).settings,webtorrent_trackers:[]}});
   await wait(async()=>(await app.command({type:'read_peers',id:ref.id})).peers.some(p=>p.address===address&&!p.connected),'disconnected TCP publisher retained on the ICE interface');
   const tcpIps=new Set((await app.command({type:'read_peers',id:ref.id})).peers.map(p=>p.address));
   await app.command({type:'configure',settings:{...(await app.api()).settings,webtorrent_trackers:[tr.url]}});
@@ -127,9 +159,23 @@ try {
   assert(recoveryWires.includes('webrtc'));assert(recoveryWires.every(t=>t==='webrtc'));
   console.log('PASS unresponsive STUN never fabricates bytes; STUN-only change enables new exact WebRTC transfer without restarting');
 } catch(error) {
-  console.error('WebRTC fixture diagnostics',JSON.stringify({snapshot:app?await app.api().catch(e=>({error:String(e)})):null,logs:app?.logs,reference_errors:ref?.errors,reference_listener:ref?.client.address(),announces:tr?.announces.slice(-25),tls_errors:tr?.tlsErrors}));
+  stopTcpTrace();
+  if(tcpDiagnostics.trace&&!tcpDiagnostics.trace.error){
+    try{
+      const dump=execFileSync('kdump',['-f',tcpDiagnostics.trace.path,'-t','ct'],{encoding:'utf8',maxBuffer:8*1024*1024});
+      const lines=dump.split('\n');
+      tcpDiagnostics.trace.errors=lines.flatMap((line,i)=>{
+        const errno=line.match(/errno (\d+)/)?.[1];
+        // EINTR, EAGAIN and EINPROGRESS are ordinary asynchronous I/O.
+        if(!errno||['4','35','36'].includes(errno))return [];
+        if(!/\bRET\s+(socket|connect|bind|listen|accept|send\w*|recv\w*|getpeername|getsockname|getsockopt|setsockopt|shutdown)\b/.test(line))return [];
+        return lines.slice(Math.max(0,i-4),i+1);
+      }).slice(-200);
+    }catch(dumpError){tcpDiagnostics.trace.dump_error=String(dumpError);}
+  }
+  console.error('WebRTC fixture diagnostics',JSON.stringify({snapshot:app?await app.api().catch(e=>({error:String(e)})):null,peers:app&&ref?await app.command({type:'read_peers',id:ref.id}).catch(e=>({error:String(e)})):null,tcp:tcpDiagnostics,logs:app?.logs,reference_errors:ref?.errors,reference_listener:ref?.client.address(),announces:tr?.announces.slice(-25),tls_errors:tr?.tlsErrors}));
   throw error;
-} finally {setDefaultCACertificates(oldCAs);try{await cleanup(root,receiver,app,ref,recoverySeed,tr,http);}finally{if(stun)await new Promise(r=>stun.close(r));}}
+} finally {stopTcpTrace();setDefaultCACertificates(oldCAs);try{await cleanup(root,receiver,app,ref,recoverySeed,tr,http);}finally{if(stun)await new Promise(r=>stun.close(r));}}
 
 await admissionRegression();
 

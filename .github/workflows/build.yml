@@ -298,7 +298,9 @@ jobs:
             touch .tools/native/.ready
             chown -R ci:ci .
             # Permission/error fixtures must run without root privileges.
-            su -m ci -c 'env HOME=/home/ci USER=ci LOGNAME=ci NATIVE_JOBS=2 sh dev/ci/run.sh'
+            su -m ci -c 'env HOME=/home/ci USER=ci LOGNAME=ci NATIVE_JOBS=2 sh dev/ci/openbsd-result.sh capture sh dev/ci/run.sh'
+      - name: Check OpenBSD validation result
+        run: sh dev/ci/openbsd-result.sh check
       - name: Upload validated package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,7 +1,19 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {completeNodeIce,ipv4Candidates} from './webtorrent-fixture.mjs';
+import {completeNodeIce,ipv4Candidates,probeTcp} from './webtorrent-fixture.mjs';
+import {createServer} from 'node:net';
+
+test('TCP prerequisite checks the real local interface and reports a refused listener',async()=>{
+  const server=createServer(socket=>socket.end());
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const endpoint={host:'127.0.0.1',localAddress:'127.0.0.1',port:server.address().port};
+  try{
+    const result=await probeTcp(endpoint);assert.equal(result.ok,true);
+    assert.equal(result.local,endpoint.localAddress);assert.equal(result.remote,endpoint.host);
+  }finally{await new Promise(resolve=>server.close(resolve));}
+  const refused=await probeTcp(endpoint);assert.equal(refused.ok,false);assert.equal(refused.code,'ECONNREFUSED');
+});
 
 function peer(state='new'){
   const p=new EventEmitter();p.destroyed=false;p.candidates=[];p.signals=[];

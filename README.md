@@ -1,5 +1,7 @@
 # FeedTorrent
 
+**WARNING: THIS IS STILL ALPHA.**
+
 FeedTorrent is a post-driven Torrent client. You can follow posts which update automatically when the creator publishes a new version, so you can:
 
 1. Follow someone's blog and get updated when there's a new version.

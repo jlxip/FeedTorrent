@@ -7,8 +7,22 @@ import {createServer} from 'node:https';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import Tracker from 'bittorrent-tracker/server';
-import {isIP} from 'node:net';
+import {isIP,connect} from 'node:net';
 import {randomBytes} from 'node:crypto';
+
+// Test the selected interface before waiting for a BitTorrent handshake.
+export function probeTcp({host,port,localAddress,timeout=3000}){
+  return new Promise(resolve=>{
+    const started=Date.now(),socket=connect({host,port,localAddress});
+    const finish=error=>{
+      const result={host,port,localAddress,ok:!error,milliseconds:Date.now()-started,
+        local:socket.localAddress,remote:socket.remoteAddress,code:error?.code,error:error?.message};
+      socket.destroy();resolve(result);
+    };
+    socket.once('connect',()=>finish());socket.once('error',finish);
+    socket.setTimeout(timeout,()=>finish({code:'ETIMEDOUT',message:'TCP fixture probe timed out'}));
+  });
+}
 
 export function ipv4Candidates(sdp,address){
   return sdp.split('\r\n').filter(line=>{
