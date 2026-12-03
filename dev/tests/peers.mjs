@@ -119,3 +119,5 @@ try {
     }
   }
 }
+
+await import('./peers-loopback.mjs');

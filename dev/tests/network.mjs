@@ -1,5 +1,5 @@
 import {evidencePath} from './runtime.mjs';
-import {detachImage} from './disk-image.mjs';
+import {attachImage, detachImage} from './disk-image.mjs';
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
@@ -276,7 +276,7 @@ async function memory() {
 async function quota() {
   const root = await temporary(),
     exec = promisify(execFile);
-  let mounted = false,
+  let device,
     tr,
     ref,
     app;
@@ -303,15 +303,7 @@ async function quota() {
         "-quiet",
         image,
       ]);
-      await exec("hdiutil", [
-        "attach",
-        "-nobrowse",
-        "-mountpoint",
-        mount,
-        "-quiet",
-        image,
-      ]);
-      mounted = true;
+      device = await attachImage(image, mount);
       const filler = join(mount, "filler");
       const handle = await open(filler, "w");
       try {
@@ -369,7 +361,7 @@ async function quota() {
     if (app) await app.stop();
     if (ref) await ref.stop();
     if (tr) await tr.stop();
-    if (mounted) await detachImage(mount);
+    if (device) await detachImage(device);
     await rm(root, { recursive: true, force: true });
   }
 }

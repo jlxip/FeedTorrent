@@ -139,7 +139,7 @@ async function isolation(){
     assert(address,'Production discovery fixture needs a local non-loopback IPv4 address');
     // Wildcard production listeners route DHT through real interfaces on Linux;
     // loopback bootstrap nodes cannot provide its positive control there.
-    tr=await tracker();ws=await signaling(join(root,'tls'));dht=await dhtNetwork({host:address});
+    tr=await tracker({host:address});ws=await signaling(join(root,'tls'));dht=await dhtNetwork({host:address});
     const queries=[];for(const n of dht.nodes)n._rpc.on('query',m=>{if(m.a?.info_hash)queries.push({q:String(m.q),id:Buffer.from(m.a.info_hash).toString('hex')});});
     // Native wildcard listeners announce on multiple interfaces. The first
     // enumerated address need not carry the multicast traffic we receive.

@@ -22,6 +22,7 @@
 #include <libtorrent/hasher.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
+#include <libtorrent/ip_filter.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/peer_connection_handle.hpp>
@@ -257,12 +258,20 @@ static lt::tcp::endpoint peer_endpoint(lt::tcp::endpoint const &endpoint) {
     address = lt::make_address_v4(lt::v4_mapped, address.to_v6());
   return {address, endpoint.port()};
 }
+static bool loopback_peer(lt::tcp::endpoint const &endpoint) {
+  return peer_endpoint(endpoint).address().is_loopback();
+}
 struct KnownPeers : ft::metadata_gate {
+  bool const allow_loopback;
+  explicit KnownPeers(bool isolated) : allow_loopback(isolated) {}
+  bool allows(lt::tcp::endpoint const &endpoint) const {
+    return allow_loopback || !loopback_peer(endpoint);
+  }
   std::mutex mutex;
   std::set<lt::tcp::endpoint> endpoints;
   void remember(lt::tcp::endpoint const &endpoint) {
     auto peer = peer_endpoint(endpoint);
-    if (peer.port() == 0 || peer.address().is_unspecified() || peer.address().is_multicast()) return;
+    if (!allows(peer) || peer.port() == 0 || peer.address().is_unspecified() || peer.address().is_multicast()) return;
     std::lock_guard<std::mutex> lock(mutex);
     endpoints.insert(peer);
   }
@@ -292,6 +301,13 @@ struct MetadataPeerGuard final : lt::peer_plugin {
     ft::restore_metadata_peer_cleanup(peer);
   }
 };
+struct BlockedPeer final : lt::peer_plugin {
+  lt::peer_connection_handle peer;
+  explicit BlockedPeer(lt::peer_connection_handle connection) : peer(std::move(connection)) {}
+  void on_connected() override {
+    peer.disconnect(lt::errors::banned_by_ip_filter, lt::operation_t::bittorrent);
+  }
+};
 struct PeerObserver final : lt::torrent_plugin {
   std::shared_ptr<KnownPeers> known;
   explicit PeerObserver(std::shared_ptr<KnownPeers> peers) : known(std::move(peers)) {}
@@ -300,6 +316,9 @@ struct PeerObserver final : lt::torrent_plugin {
     if (!(flags & lt::torrent_plugin::filtered)) known->remember(endpoint);
   }
   std::shared_ptr<lt::peer_plugin> new_connection(lt::peer_connection_handle const &peer) override {
+    // RTC streams bypass libtorrent's ordinary add_peer IP filter. Reject them
+    // before the BitTorrent handshake, after native connection registration.
+    if (!known->allows(peer.remote())) return std::make_shared<BlockedPeer>(peer);
     known->remember(peer.remote());
     if (known->pending.load()) return std::make_shared<MetadataPeerGuard>(known, peer);
     return {};
@@ -576,7 +595,14 @@ Session::Session(rust::Str dir, std::uint16_t port, rust::Str bootstrap,
   } catch (std::exception const &e) {
     impl->warning = std::string("Saved DHT state: ") + e.what();
   }
+  if (!isolated) {
+    for (auto const &range : {std::pair{"127.0.0.0", "127.255.255.255"},
+                              std::pair{"::1", "::1"},
+                              std::pair{"::ffff:127.0.0.0", "::ffff:127.255.255.255"}})
+      params.ip_filter.add_rule(lt::make_address(range.first), lt::make_address(range.second), lt::ip_filter::blocked);
+  }
   auto &s = params.settings;
+  s.set_bool(lt::settings_pack::apply_ip_filter_to_trackers, false);
   s.set_str(lt::settings_pack::listen_interfaces,
             isolated ? (ipv6_only ? "[::1]:" : "127.0.0.1:") + std::to_string(port)
                      : "0.0.0.0:" + std::to_string(port) +
@@ -725,7 +751,11 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     p.flags |= lt::torrent_flags::upload_mode;
     impl->metadata_guard.insert(key);
   }
-  auto known = std::make_shared<KnownPeers>();
+  if (!impl->isolated) {
+    p.flags |= lt::torrent_flags::apply_ip_filter;
+    p.peers.erase(std::remove_if(p.peers.begin(), p.peers.end(), loopback_peer), p.peers.end());
+  }
+  auto known = std::make_shared<KnownPeers>(impl->isolated);
   known->pending.store(!p.ti);
   p.userdata = static_cast<ft::metadata_gate*>(known.get());
   // Startup can consume resume hints before torrent extensions are attached.
@@ -830,6 +860,7 @@ rust::Vec<NativePeer> Session::read_peers(rust::Str id) const {
   for (auto const &p : peers) {
     if (p.flags & lt::peer_info::i2p_socket) continue;
     auto endpoint = peer_endpoint(p.remote_endpoint());
+    if (!impl->known_peers.at(str(id))->allows(endpoint)) continue;
     endpoints.insert(endpoint);
     if (!(p.flags & (lt::peer_info::connecting | lt::peer_info::handshake)))
       connected[endpoint] = &p;

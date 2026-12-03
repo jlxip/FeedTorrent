@@ -220,7 +220,7 @@ export async function seed(root, lengths = [17001, 49101, 0], opts = {}) {
     bytes: Array.from(torrent.torrentFile),
   };
 }
-export async function tracker() {
+export async function tracker({host = "127.0.0.1"} = {}) {
   const server = new Tracker({
     udp: true,
     http: true,
@@ -230,17 +230,17 @@ export async function tracker() {
   });
   server.on("error", () => {});
   await new Promise((r) =>
-    server.listen(0, { http: "127.0.0.1", udp: "127.0.0.1", udp6: "::1" }, r),
+    server.listen(0, { http: host, udp: host, udp6: "::1" }, r),
   );
   fixtureTrackers.set(
-    `http://127.0.0.1:${server.http.address().port}/announce`,
+    `http://${host}:${server.http.address().port}/announce`,
     server,
   );
-  fixtureTrackers.set(`udp://127.0.0.1:${server.udp.address().port}`, server);
+  fixtureTrackers.set(`udp://${host}:${server.udp.address().port}`, server);
   return {
     server,
-    http: `http://127.0.0.1:${server.http.address().port}/announce`,
-    udp: `udp://127.0.0.1:${server.udp.address().port}`,
+    http: `http://${host}:${server.http.address().port}/announce`,
+    udp: `udp://${host}:${server.udp.address().port}`,
     stop: () => new Promise((r) => server.close(r)),
   };
 }
