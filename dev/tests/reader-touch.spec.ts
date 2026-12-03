@@ -20,10 +20,11 @@ test('reader info, nested pages and file actions work with touch',async({browser
    return r.fulfill({json:{ok:true}});
   });
   await page.goto(app.url+'/#/posts/'+id);await expect(page.locator('#post-reader .reader-body')).toContainText('Home text');
-  const info=page.locator('#post-info');const box=(await info.boundingBox())!;expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThanOrEqual(44);
+  // Firefox protocol quads lose precision at fractional positions; DOM sizes retain the 44px boundary.
+  const info=page.locator('#post-info');const box=await info.evaluate(el=>{const{width,height}=el.getBoundingClientRect();return{width,height};});expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThanOrEqual(44);
   await info.tap();await expect(page.locator('#post-help')).toBeVisible();await page.locator('#post-title').tap();await expect(page.locator('#post-help')).toBeHidden();
   const linked=page.locator('#post-reader').getByRole('button',{name:'Linked torrent',exact:true}),tooltip=page.locator('#action-tooltip');
-  const linkedBox=(await linked.boundingBox())!;expect(linkedBox.width).toBeGreaterThanOrEqual(44);expect(linkedBox.height).toBeGreaterThanOrEqual(44);
+  const linkedBox=await linked.evaluate(el=>{const{width,height}=el.getBoundingClientRect();return{width,height};});expect(linkedBox.width).toBeGreaterThanOrEqual(44);expect(linkedBox.height).toBeGreaterThanOrEqual(44);
   const route=page.url();await linked.tap();await expect(tooltip).toBeVisible();await expect(tooltip).toHaveText('Linked torrent');expect(page.url()).toBe(route);
   await page.locator('#post-title').tap();await expect(tooltip).toBeHidden();
   await linked.tap();await expect(tooltip).toBeVisible();await page.keyboard.press('Escape');await expect(tooltip).toBeHidden();
