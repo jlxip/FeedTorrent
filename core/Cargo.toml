@@ -1,0 +1,15 @@
+[package]
+name = "feedtorrent-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+feedtorrent-bep = { path = "../bep" }
+feedtorrent-posts = { path = "../posts" }
+feedtorrent-keys = { path = "../keys" }
+anyhow = "1.0"
+bendy = "=0.6.1"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "=1.9.1"

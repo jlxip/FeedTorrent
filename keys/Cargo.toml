@@ -1,0 +1,16 @@
+[package]
+name = "feedtorrent-keys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+feedtorrent-bep = { path = "../bep" }
+feedtorrent-posts = { path = "../posts" }
+anyhow = "1.0"
+serde = { version = "1", features = ["derive"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+zeroize = "=1.9.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.3"

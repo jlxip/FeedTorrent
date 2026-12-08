@@ -30,6 +30,14 @@ export async function temporary() {
 }
 export async function startApp(root, extra = [], options = {}) {
   await mkdir(root, { recursive: true });
+  if (!options.freshStart) {
+    // Ordinary fixtures model an existing empty installation; first-run cases opt in.
+    const state = extra.includes('--data-dir') ? extra[extra.indexOf('--data-dir') + 1] :
+      options.defaultData ? resolve(options.cwd || process.cwd(), 'user') : join(root, 'state');
+    await mkdir(state, {recursive:true});
+    try { await writeFile(join(state, 'posts.json'), JSON.stringify({version:1,organization:{version:1,revision:0,nodes:[],stamps:{}},checkpoint:null}), {flag:'wx'}); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
   const defaults = [
     "--no-open",
     "--isolated",

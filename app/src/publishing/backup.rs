@@ -1,13 +1,5 @@
 use super::*;
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    version: u32,
-    full: bool,
-    library: Library,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    creation: Option<serde_json::Value>,
-}
+use feedtorrent_core::backup::Manifest;
 struct Scratch(PathBuf);
 struct Install {
     created: Vec<PathBuf>,
@@ -143,19 +135,7 @@ fn append<R: Read>(tar: &mut tar::Builder<File>, name: &str, size: u64, input: R
     Ok(())
 }
 pub(super) fn export(dir: &Path, lib: &Library, full: bool) -> Result<PathBuf> {
-    if lib.vault.is_none() {
-        bail!("No publishing key to export");
-    }
-    let mut library = lib.clone();
-    for f in library.posts.values_mut() {
-        f.pending = None;
-        if !full {
-            f.draft = Draft::new(f.title.clone());
-            f.pages.clear();
-            f.published = None;
-            f.history.clear();
-        }
-    }
+    let mut library = feedtorrent_core::backup::export_library(lib, full)?;
     let mut assets = BTreeMap::new();
     let mut value = serde_json::to_value(&library)?;
     let mut creation = if full && dir.join("creation.json").exists() {
@@ -341,21 +321,7 @@ pub(super) fn import_reader(
         .remove("manifest.json")
         .context("Missing backup manifest")?;
     let mut manifest: Manifest = serde_json::from_slice(&read(&manifest_path)?)?;
-    if !matches!(manifest.version, 2 | 3) {
-        bail!("Unsupported backup version");
-    }
-    if manifest.version == 2
-        && manifest.library.posts.values().any(|f| {
-            f.draft.pages.iter().any(|p| {
-                p.entries
-                    .iter()
-                    .any(|e| matches!(e, feedtorrent_posts::publishing::Entry::Files { .. }))
-            })
-        })
-    {
-        bail!("Legacy backup contains unsupported host file references");
-    }
-    validate(&manifest.library)?;
+    feedtorrent_core::backup::validate_manifest(&manifest)?;
     let vault = manifest
         .library
         .vault

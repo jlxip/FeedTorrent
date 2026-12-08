@@ -1,0 +1,172 @@
+import {Storage} from './rpc.js';
+import {Transfers} from './transfers.js';
+import {Following} from './following.js';
+import {Network} from './network.js';
+import {SourcePreviews} from './source-preview.js';
+import {backup,readBackup} from './backup.js';
+const uuid=()=>crypto.randomUUID().replaceAll('-','');
+// This adapter owns browser I/O. All application state is an opaque Rust checkpoint.
+export class BrowserApp {
+ constructor(){this.storage=new Storage();this.streams=new Set();this.imports=new Map();this.jobs=new Map();this.creating=new Map();this.generation=0;this.closed=false;this.saving=Promise.resolve();this.commands=Promise.resolve();this.coreCommands=Promise.resolve();this.lastWarning='';}
+ async start(){if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
+  await new Promise((resolve,reject)=>{this.lock=navigator.locks.request('feedtorrent-browser-owner',{mode:'exclusive',ifAvailable:true},async lock=>{if(!lock){reject(Error('FeedTorrent is already active in another tab. Close it and reload this page.'));return;}resolve();await new Promise(release=>this.release=release);}).catch(reject);});
+  try{await this.storage.call({op:'init'});const saved=await this.storage.call({op:'load'});if(saved&&![1,2].includes(saved.version))throw Error('Unsupported FeedTorrent browser storage version');
+   this.data=saved||{version:2,application:null,checkpoint:null,transfers:{},retained:{},storage_namespace:uuid()};
+   if(!saved){const initial=await this.storage.wasm({op:'initial_post'});this.data.checkpoint=initial.checkpoint;this.data.initial_post=initial.id;}this.data.storage_namespace||=uuid();this.data.retained||={};await this.storage.call({op:'namespace',value:this.data.storage_namespace});
+   await this.storage.wasm({op:'restore',checkpoint:this.data.checkpoint,now:Math.floor(performance.now())});
+   // Only the IDB transaction replaces v1; quota/validation failures preserve the old checkpoint and OPFS namespace.
+   const loaded=await this.storage.wasm({op:'app_load',checkpoint:this.data.application||null,legacy:saved?.version===1?saved:null,transfers:[],now:Date.now()});
+   const next={version:2,application:loaded.checkpoint,checkpoint:this.data.checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,initial_post:this.data.initial_post||null};await this.storage.call({op:'save',state:next});this.data=next;
+   await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);this.previews=new SourcePreviews(this.storage,this.network,()=>this.domain.settings);
+   this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options));this.following=new Following(this);
+   await this.transfers.restore();await this.reconcile();await this.pruneSources();
+   this.recover=()=>{if(document.visibilityState==='visible'){for(const record of Object.values(this.data.transfers))if(record.active&&!this.transfers.live.has(record.id))void this.transfers.open(record).catch(e=>this.transfers.failed(record,e));void this.tick();}};
+   addEventListener('online',this.recover);addEventListener('pageshow',this.recover);document.addEventListener('visibilitychange',this.recover);this.timer=setInterval(()=>void this.tick(),1000);
+   void this.following.pump();void this.pumpPublications().catch(error=>this.warning(error));void this.collect();return this;
+  }catch(error){this.release?.();await this.storage.close().catch(()=>{});throw error;}
+ }
+ transferViews(){return this.transfers?Object.values(this.data.transfers).map(r=>this.transfers.view(r)):[];}
+ async refreshDomain(){this.domain=await this.storage.wasm({op:'app_view',transfers:this.transferViews()});return this.domain;}
+ serializeCore(work){const result=this.coreCommands.catch(()=>{}).then(work);this.coreCommands=result.then(()=>{},()=>{});return result;}
+ async persistCandidate(candidate){let committed;
+  this.saving=this.saving.catch(()=>{}).then(async()=>{await this.storage.call({op:'save',state:{...structuredClone(this.data),application:candidate.checkpoint}});this.data.application=candidate.checkpoint;committed=await this.storage.wasm({op:'app_commit',token:candidate.token});});
+  try{await this.saving;}catch(error){await this.storage.wasm({op:'app_rollback',token:candidate.token});this.warning(error);throw error;}
+  await this.refreshDomain();return committed.effects;
+ }
+ async transition(request,extra={}){const previous=this.domain?.settings;const candidate=await this.storage.wasm({op:'app_prepare',request,...extra,now:Date.now(),running:[...this.jobs.keys()],creating:this.creating.size});const effects=await this.persistCandidate(candidate);
+  for(const effect of effects){switch(effect.type){
+   case 'create_torrent':{const d=effect.draft,task={operation:d.operation,canceled:false};this.creating.set(d.id,task);task.promise=this.createTorrent(d,task);break;}
+   case 'cancel_creation':{const task=this.creating.get(effect.id);if(task)task.canceled=true;break;}
+   case 'unfollow':{const state=await this.storage.wasm({op:'state'});if(state.posts.some(p=>p.id===effect.id))await this.following.call({op:'unfollow',id:effect.id});await this.following.flush();break;}
+   case 'configure':await this.transfers.configure(previous);break;
+  }}this.changed();return candidate.reply;
+ }
+ core(request,extra){return this.serializeCore(()=>this.transition(request,extra));}
+ reconcile(){return this.serializeCore(async()=>{const candidate=await this.storage.wasm({op:'app_reconcile',transfers:this.transferViews(),now:Date.now()});if(candidate.checkpoint===this.data.application){await this.storage.wasm({op:'app_rollback',token:candidate.token});return;}await this.persistCandidate(candidate);});}
+ async reserveSource(options){let catalog_reference=false,catalog_available=false;if(options.origin?.kind==='catalog'){await this.resources({type:'reference',parent:options.origin.parent,id:options.id});catalog_reference=true;catalog_available=!!this.data.transfers[options.origin.parent];}
+  return this.serializeCore(async()=>{const candidate=await this.storage.wasm({op:'app_source_prepare',...options,catalog_reference,catalog_available});await this.persistCandidate(candidate);});
+ }
+ async scanCatalogs(){const {edges}=await this.resources({type:'retention'});await this.core({kind:'catalog_edges',edges});}
+ async pruneSources(){const keep=new Set(this.domain.sources);for(const task of this.imports.values())for(const source of task.sources)if(source)keep.add(source);await this.storage.call({op:'prune_sources',keep:[...keep]});}
+ async save(){this.saving=this.saving.catch(()=>{}).then(()=>this.storage.call({op:'save',state:structuredClone(this.data)}));try{await this.saving;}catch(error){this.warning(error);throw error;}}
+ warning(error){this.lastWarning=String(error.message||error);this.changed();}
+ changed(){this.generation++;if(this.emitTimer||this.closed)return;this.emitTimer=setTimeout(()=>{this.emitTimer=null;void this.emit().catch(e=>this.warningOnce(e));},100);}
+ warningOnce(error){this.lastWarning=String(error.message||error);for(const stream of this.streams)stream.onerror?.(new Event('error'));}
+ async emit(){const snapshot=await this.snapshot();for(const stream of this.streams)stream.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));}
+ events(){const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);void this.snapshot().then(s=>target.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)}))).catch(e=>this.warningOnce(e));return target;}
+ async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
+ async snapshot(){const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
+ async resources(query){const data={};for(;;){const result=await this.storage.wasm({op:'app_query',query,data,transfers:this.transferViews()});if(!result.needs.length)return result.value;
+   for(const need of result.needs){const key=need.kind==='metainfo'?`meta/${need.id}`:`file/${need.id}/${need.index}`;if(data[key])throw Error('Resource query did not converge');try{let bytes;if(need.kind==='metainfo'){const record=this.transfers.record(need.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');bytes=record.metainfo;}else bytes=await this.transfers.bytes(need.id,need.index,need.limit);data[key]={bytes:Array.from(bytes),error:null};}catch(error){data[key]={bytes:null,error:String(error.message||error)};}}
+  }}
+ async execute(operation,signal){if(signal?.aborted)throw signal.reason;
+  if(operation.kind==='source_preview'){if(this.closed)throw Error('FeedTorrent is closed');return this.previews.resolve(operation.uri,signal);}
+  const work=async()=>{if(this.closed)throw Error('FeedTorrent is closed');switch(operation.kind){
+   case 'snapshot':return this.snapshot();
+   case 'command':return this.command(operation.command);
+   case 'publishing':return this.publishing(operation.command);
+   case 'creation':return this.creation(operation.command);
+   case 'import_start':{const {kind,...manifest}=operation;return this.fileImport([], {method:'POST',manifest});}
+   case 'import_commit':return this.fileImport([operation.id,'commit'],{method:'POST'});
+   case 'import_cancel':return this.fileImport([operation.id],{method:'DELETE'});
+   case 'backup_prepare':{const manifest=await this.storage.wasm({op:'app_backup',full:operation.full});this.exports||=new Map();const token=uuid();this.exports.set(token,backup(manifest));return {token};}
+   case 'backup_import':return this.importBackup(operation.file,operation.password);
+   case 'image_inspect':return this.image(operation.resource,true);
+   default:throw Error('Unsupported application operation');
+  }};const result=this.commands.catch(()=>{}).then(work);this.commands=result.then(()=>{},()=>{});return result;
+ }
+ async upload(id,index,file,signal,progress){if(signal.aborted)throw signal.reason;await this.fileImport([id,String(index)],{method:'PUT',body:file,signal});progress(file.size);}
+ async resource(resource){let blob;switch(resource.kind){
+  case 'torrent':{const record=this.transfers.record(resource.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');blob=new Blob([record.metainfo],{type:'application/x-bittorrent'});break;}
+  case 'backup':blob=this.exports?.get(resource.token);if(!blob)throw Error('Backup expired; prepare it again');this.exports.delete(resource.token);break;
+  case 'image':blob=await this.image(resource,false);break;
+  default:throw Error('Unsupported resource');
+ }return blob;}
+ async asset(resource){return URL.createObjectURL(await this.resource(resource));}
+ async command(c){const f=this.following;switch(c.type){
+  case 'take_initial_post':{const id=this.data.initial_post||null;if(!id)return {id:null};const state=await f.call({op:'state'});this.data.initial_post=null;try{await this.save();}catch(error){this.data.initial_post=id;throw error;}return {id:state.posts.some(p=>p.id===id)?id:null};}
+  case 'inspect_source':return this.storage.wasm({op:'inspect',uri:c.uri});
+  case 'add_magnet':return {id:(await this.transfers.add(c.uri,{origin:c.origin})).id};
+  case 'add_torrent':return {id:(await this.transfers.add(new Uint8Array(c.data),{origin:c.origin})).id};
+  case 'pause':await f.call({op:'suppress',id:c.id});await this.transfers.pause(c.id);break;
+  case 'resume':case 'approve_transfer':await f.call({op:'approve',id:c.id});await this.transfers.resume(c.id);break;
+  case 'follow_post':{const id=await f.call({op:'follow',uri:c.uri,config:c.config});await f.flush();await this.reconcile();await f.pump();return {id};}
+  case 'configure_post':await f.call({op:'configure',id:c.id,config:c.config});break;
+  case 'unfollow_post':await f.call({op:'unfollow',id:c.id});break;
+  case 'refresh_post':await f.call({op:'refresh',id:c.id});break;
+  case 'open_catalog':await f.call({op:'open_catalog',post:c.post,id:c.id});break;
+  case 'download_entry':{const id=await f.call({op:'download',post:c.post,catalog:c.catalog,index:c.index});await f.pump();return {id};}
+  case 'catalog_page':return {...await f.call({op:'page',post:c.post,catalog:c.catalog,offset:c.offset}),...await this.resources({type:'dates',id:c.catalog})};
+  case 'read_catalog_body':return {body:(await this.resources({type:'content',id:c.catalog})).body};
+  case 'read_content':return this.resources({type:'content',id:c.id,offset:c.offset||0,parent:c.parent||null});
+  case 'read_post_version':return f.call({op:'version',post:c.post,catalog:c.catalog,sequence:c.sequence});
+  case 'read_post_history':return this.resources({type:'history',post_kind:c.post_kind,id:c.id});
+  case 'news_page':return f.call({op:'news',offset:c.offset,anchor:c.anchor,hide_read:c.hide_read});
+  case 'mark_catalog_read':if(c.sequence!==null)await f.call({op:'mark_read',post:c.post,sequence:c.sequence});break;
+  case 'read_peers':{const torrent=this.transfers.live.get(c.id);return {id:c.id,peers:(torrent?.wires||[]).map(w=>({address:w.remoteAddress||'WebRTC',port:w.remotePort||0,connected:true,down:w.downloadSpeed?.()||0,up:w.uploadSpeed?.()||0,country:null}))};}
+  case 'reveal':if(c.file===null)throw Error('Choose a file in Contents to download it');await this.download(await this.transfers.file(c.id,c.file),this.transfers.view(this.transfers.record(c.id)).files[c.file].name.split('/').at(-1));return {ok:true};
+  case 'reveal_entry':await this.download(await this.transfers.file(c.catalog,c.index),this.transfers.view(this.transfers.record(c.catalog)).files[c.index].name.split('/').at(-1));return {ok:true};
+  case 'configure':return this.core({kind:'configure',settings:c.settings});
+  case 'set_image_preferences':return this.core({kind:'preferences',update:c.update});
+  case 'organize_post':return this.core({kind:'organize',revision:c.revision,key:c.key,action:c.action,parent:c.parent??null,before:c.before??null});
+  case 'preview_removal':await this.reconcile();await this.scanCatalogs();return this.storage.wasm({op:'app_preview_removal',target:c.target,transfers:this.transferViews()});
+  case 'retry_cleanup':await this.core({kind:'cleanup_error',job:c.id,error:''});await this.collect();return {ok:true};
+  case 'delete_post':return this.beginRemoval({kind:'post',post_kind:c.post_kind,id:c.id},c.revision);
+  case 'set_pin':if(c.pinned)return this.core({kind:'pin',id:c.id});return this.beginRemoval({kind:'unpin',id:c.id},c.revision);
+  case 'remove':return this.beginRemoval({kind:'torrent',id:c.id,delete_files:c.delete_files},c.revision);
+  default:throw Error('Unsupported browser command: '+c.type);
+  }await f.pump();await this.save();await this.reconcile();return {ok:true};
+ }
+ async publishing(command){switch(command.action){
+  case 'get_post':return (await this.resources({type:'own_post',id:command.id})).post;
+  case 'inspect_entry':{const {draft}=await this.storage.wasm({op:'app_draft',owner_kind:'own',id:command.id});for(const entry of draft.pages.find(p=>p.id===command.page)?.entries||[])if(entry.kind==='torrent'){const meta=await this.storage.wasm({op:'inspect_torrent',data:entry.data});if(meta.id===command.infohash)return {...await this.storage.wasm({op:'preview_content',data:entry.data}),source:entry.data};}throw Error('Torrent reference unavailable');}
+  default:{const result=await this.core({kind:'publishing',command});await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
+ }}
+ async creation(command){const result=await this.core({kind:'creation',command});await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
+ async pumpPublications(){if(this.pumping||this.closed)return;this.pumping=true;try{for(;;){const ready=await this.core({kind:'event',event:{type:'start_publication'}});if(!ready)break;const operation=Number(ready.operation),id=ready.id;const job=this.publish(id,operation).finally(()=>{this.jobs.delete(id);this.changed();});this.jobs.set(id,job);}}finally{this.pumping=false;}}
+ async publicationEvent(type,id,operation,fields={}){return this.core({kind:'event',event:{type,id,operation,...fields}});}
+ async publish(id,operation){try{if(this.closed)return;
+   let job=await this.storage.wasm({op:'app_job',id,operation,remote:null});const url=new URL(job.magnet),key=url.searchParams.get('xs').slice('urn:btpk:'.length),salt=url.searchParams.get('s')||'';
+   const remote=await this.network.lookup({key,salt,magnet:job.magnet});job=await this.storage.wasm({op:'app_job',id,operation,remote});
+   if(this.closed)return;let record=job.signed;if(!record){await this.storage.wasm({op:'app_unlock',id,operation});await this.publicationEvent('phase',id,operation,{phase:'Preparing'});const previous=(await this.resources({type:'own_previous',id})).previous;
+    const built=await this.storage.wasm({op:'build',draft:job.draft,magnet:job.magnet,previous,previous_root:job.previous_root,time:job.time});if(this.closed)return;
+    await this.publicationEvent('phase',id,operation,{phase:'Checking catalogs'});for(const pack of [...built.linked,...built.catalogs]){await this.storage.wasm({op:'app_job',id,operation,remote});await this.transfers.seed(pack,'own:'+id,operation);}
+    // Same native ordering: verify/seed, sign, durably store the immutable record, then PUT.
+    record=await this.storage.wasm({op:'app_sign',id,operation,hash:built.root,sequence:job.sequence});
+    const pages={};for(const [page,p]of Object.entries(built.previous)){const hash=built.catalogs.find(c=>String(c.page)===page)?.id||job.previous_refs[page]?.hash;if(!hash)throw Error('Built catalog reference missing');pages[page]={fingerprint:p.fingerprint,hash};}
+    await this.publicationEvent('signed',id,operation,{record,pages,hashes:[...built.linked,...built.catalogs].map(p=>p.id)});
+   }else if(job.recovery_assets){for(const pack of [...job.recovery_assets.linked,...job.recovery_assets.catalogs])await this.transfers.seed(pack,'own:'+id,operation);}
+   if(job.signed){for(const page of Object.values(job.pages)){const record=this.transfers.record(page.hash);if(!record.metainfo||(await this.transfers.cached(record)).some(file=>!file.ready))throw Error('Published files are not downloaded and verified');}}
+   // A paused or evicted published package must not be announced as locally available.
+   await this.publicationEvent('phase',id,operation,{phase:'Publishing'});if(this.closed)return;const fresh=await this.network.lookup({key,salt,magnet:job.magnet});await this.storage.wasm({op:'app_job',id,operation,remote:fresh});
+   if(this.closed)return;const acknowledgement=await this.network.put(record,job.magnet);if(this.closed)return;await this.publicationEvent('finished',id,operation,{acknowledgements:acknowledgement.acknowledged_nodes,error:null});
+  }catch(error){if(this.closed)return;try{const credentials=await this.storage.wasm({op:'app_has_credentials',operation});await this.publicationEvent('finished',id,operation,{error:String(error.message||error),transient:!!error.transient,credentials});}catch{/* A superseded operation cannot commit a late result. */}}
+ }
+ async createTorrent(d,task){try{const pack=await this.storage.wasm({op:'build_torrent',name:d.draft.pages.find(p=>p.id===d.draft.root).title,draft:d.draft});if(task.canceled)throw Error('Creation canceled; draft preserved');const record=await this.transfers.seed(pack,null);if(task.canceled)throw Error('Creation canceled; draft preserved');await this.core({kind:'pin',id:record.id});await this.core({kind:'event',event:{type:'created',id:d.id,operation:d.operation,hash:record.id,error:null}});}catch(error){await this.core({kind:'event',event:{type:'created',id:d.id,operation:d.operation,hash:null,error:String(error.message||error)}}).catch(e=>this.warning(e));}finally{this.creating.delete(d.id);this.changed();}}
+ async beginRemoval(target,revision){await this.reconcile();await this.scanCatalogs();const {job}=await this.core({kind:'begin_removal',target,revision});await this.core({kind:'detach_removal',job});await this.collect();const pending=(await this.storage.wasm({op:'app_cleanup',running:[...this.jobs.keys()]})).find(p=>p.job.id===job);if(pending?.job.error)throw Error(pending.job.error);return {ok:true,job,cleanup_pending:!!pending};}
+ async collect(){if(this.collecting||this.closed)return;this.collecting=true;try{if(!(await this.storage.wasm({op:'app_cleanup',running:[...this.jobs.keys()]})).length)return;await this.scanCatalogs();for(const pending of await this.storage.wasm({op:'app_cleanup',running:[...this.jobs.keys()]})){if(pending.job.error)continue;
+   try{
+    if(!pending.job.detached||pending.job.target.kind==='post')await this.core({kind:'detach_removal',job:pending.job.id});
+    for(const candidate of pending.candidates)await this.serializeCore(async()=>{const prepared=await this.storage.wasm({op:'app_reconcile',transfers:this.transferViews(),now:Date.now()});await this.persistCandidate(prepared);const current=(await this.storage.wasm({op:'app_cleanup',running:[...this.jobs.keys()]})).find(p=>p.job.id===pending.job.id)?.candidates.find(c=>c.id===candidate.id);if(!current||current.busy)return;
+      if(current.delete){await this.following.call({op:'removed',id:current.id});const keepFiles=pending.job.target.kind==='torrent'&&!pending.job.target.delete_files;await this.transfers.remove(current.id,!keepFiles);}
+      await this.transition({kind:'acknowledge_removal',job:pending.job.id,id:current.id,deleted:current.delete});
+    });
+   }catch(error){await this.core({kind:'cleanup_error',job:pending.job.id,error:'Cleanup pending: '+String(error.message||error)});this.warning(error);}
+  }}catch(error){this.warning(error);}finally{this.collecting=false;}}
+ async fileImport(path,init){const parts=path,method=init.method||'GET';if(parts.length===0){const c=init.manifest,target=await this.storage.wasm({op:'app_draft',owner_kind:c.owner.kind,id:c.owner.id});if(target.revision!==c.revision)throw Error('Draft changed');await this.storage.wasm({op:'validate_import',files:c.files});if(!target.draft.pages.some(p=>p.id===c.page))throw Error('Page unavailable');if(this.imports.size>=16)throw Error('Too many unfinished imports');const id=uuid();this.imports.set(id,{...c,sources:[],cancelled:false});return {id};}
+  const task=this.imports.get(parts[0]);if(!task)throw Error('Import unavailable');if(method==='DELETE'){task.cancelled=true;this.imports.delete(parts[0]);return {ok:true};}
+  if(parts[1]==='commit'){const target=await this.storage.wasm({op:'app_draft',owner_kind:task.owner.kind,id:task.owner.id});if(target.revision!==task.revision)throw Error('Draft changed');if(task.sources.length!==task.files.length||task.files.some((_,index)=>!task.sources[index]))throw Error('Import incomplete');
+   const files=task.files.map((file,index)=>({path:file.path,source:task.sources[index],length:file.size,modified:'browser'}));let post=task.owner.kind==='own';if(!post)post=(await this.core({kind:'creation',command:{action:'get_draft',id:task.owner.id}})).post;
+   const draft=await this.storage.wasm({op:'import_draft',draft:target.draft,page:task.page,files,post});const result=await this.core({kind:'import_draft',owner_kind:task.owner.kind,id:task.owner.id,revision:task.revision,draft});this.imports.delete(parts[0]);return result;
+  }const index=Number(parts[1]);if(!Number.isInteger(index)||!task.files[index]||!(init.body instanceof Blob)||init.body.size!==task.files[index].size)throw Error('Import size mismatch');if(task.cancelled)throw Error('Import cancelled');const source='sources/'+uuid();await this.storage.call({op:'source',name:source,file:init.body,signal:init.signal});task.sources[index]=source;return {ok:true};
+ }
+ async importBackup(file,password){if(this.jobs.size||this.imports.size||this.creating.size)throw Error('Wait for active operations before importing keys');try{const manifest=await readBackup(file);const result=await this.core(null,{manifest,password});await this.reconcile();return result;}finally{password='';}}
+ async image(resource,inspect){const {context,id,path}=resource;await this.storage.wasm({op:'image_mime',path,data:[]});let blob;
+  if(context==='torrent'){const source=await this.storage.wasm({op:'image_torrent_source',id,path,transfers:this.transferViews()});if(source.state==='pending'){if(inspect)return {state:'pending'};throw Error('Image is not downloaded and verified');}blob=await this.transfers.file(id,source.index);const record=this.transfers.record(id),meta=record.meta||await this.storage.wasm({op:'inspect_torrent',data:Array.from(record.metainfo)});if(meta.catalog)await this.storage.wasm({op:'image_verify',path,info:meta.info,data:Array.from(new Uint8Array(await blob.arrayBuffer()))});}
+  else if(context==='own'){const file=await this.storage.wasm({op:'app_image_source',id,path,page:resource.page,revision:resource.revision});blob=await this.storage.call({op:'source_blob',name:file.source});if(blob.size!==file.length)throw Error('Image attachment changed');}else throw Error('Invalid image context');
+  const mime=await this.storage.wasm({op:'image_mime',path,data:Array.from(new Uint8Array(await blob.slice(0,512).arrayBuffer()))});if(!mime)throw Error('Unsupported image format');if(inspect)return {state:'ready'};return new Blob([blob],{type:mime});
+ }
+ async download(blob,name){const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+ async storageStatus(){return navigator.storage.estimate();}
+ async close(){if(this.closed)return;this.closed=true;clearInterval(this.timer);clearTimeout(this.emitTimer);removeEventListener('online',this.recover);removeEventListener('pageshow',this.recover);document.removeEventListener('visibilitychange',this.recover);if(this.following)this.following.stopped=true;this.previews?.close();this.network?.close();for(const task of this.creating.values())task.canceled=true;await this.transfers?.close();await Promise.allSettled([...this.creating.values()].map(task=>task.promise));await Promise.allSettled([...this.jobs.values()]);await this.coreCommands.catch(()=>{});await this.saving.catch(()=>{});await this.storage.close();this.release?.();}
+}

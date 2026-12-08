@@ -1,3 +1,9 @@
+import {execute, events, capabilities, initialize,services} from './services.js';
+import {renderCapabilities} from './capabilities.js';
+import {initialPostRoute} from './initial-post.js';
+import {SourcePreview} from './source-preview.js';
+import {isMagnetURL,magnetFromURL,navigateFromMagnet,dismissMagnetURL} from './magnet-url.js';
+await initialize().catch(()=>{});
 import {UpdatesUI} from "./updates.js";
 import {setupActions} from './actions.js';
 import {initReaderSettings,readerSettingsState,readerSettingsRemoved,flushReaderSettings} from './reader.js';
@@ -125,6 +131,7 @@ document.addEventListener("close", event => {
 }, true);
 syncSections();
 const openTabs = $<TabsElement>("#open-tabs");
+const openPreview = new SourcePreview($<HTMLInputElement>("#magnet"),$("#magnet-preview"),$<HTMLDialogElement>("#open-dialog"));
 function opened() {
   $<HTMLInputElement>("#magnet").value = "";
   $<HTMLInputElement>("#torrent-file").value = "";
@@ -142,14 +149,7 @@ function notice(value: string) {
 async function send(c: Command) {
   if (!connected)
     throw Error("Server disconnected. Restart FeedTorrent to reconnect.");
-  const r = await fetch("./api/commands", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(c),
-  });
-  const j = await r.json();
-  if (!r.ok) throw Error(j.error || `Request failed (${r.status})`);
-  return j;
+  return execute({kind:'command',command:c});
 }
 async function command(c:Command){const result=await send(c);await sync();return result;}
 let removalTarget:RemovalTarget|null=null,removalPreview:RemovalPreview|null=null,removalRequest=0,removalBusy=false;
@@ -236,6 +236,8 @@ function renderGateway() {
   $<HTMLButtonElement>('#dht-gateway-retry').disabled=!connected;
 }
 function render() {
+  if(state?.application_version)$('#application-version-header').textContent=`v${state.application_version}`;
+  renderCapabilities(state?.capabilities);
   renderGateway();
   imageState(state);
   if($<HTMLDialogElement>('#settings-dialog').open&&imageSettingsVersion===savedImageSettingsVersion)$<HTMLInputElement>('#external-images-automatic').checked=!!state?.image_preferences?.automatic;
@@ -245,9 +247,9 @@ function render() {
     b.disabled = !connected || !state?.ready;
   $("#status").textContent = connected
     ? `${transfers.filter((t) => t.active).length} active`
-    : "Server disconnected";
+    : capabilities()?.gateway_client?"Browser storage unavailable":"Server disconnected";
   $("#network").textContent = state
-    ? `DHT · ${state.dht_nodes} nodes · Port ${state.listen_port || "…"}`
+    ? capabilities()?.gateway_client?"WebRTC":`DHT · ${state.dht_nodes} nodes · Port ${state.listen_port || "…"}`
     : "Connecting…";
   const warning = state?.warning || "";
   if ($("#network-warning > section").textContent !== warning) $("#network-warning > section").textContent = warning;
@@ -262,9 +264,7 @@ function render() {
   readerSettingsState(state,connected);
 }
 async function sync() {
-  const r = await fetch("./api/snapshot");
-  if (!r.ok) throw Error(`Server error (${r.status})`);
-  state = await r.json();
+  state = await execute<Snapshot>({kind:'snapshot'});
   connected = true;
   render();
 }
@@ -296,7 +296,7 @@ async function openMagnetLink(uri:string){
     const route=await refreshMagnetRoute(source);
     if(!current()||document.querySelector('dialog[open]'))return;
     notice('');
-    if(route){location.hash=route;return;}
+    if(route){navigateFromMagnet(route);return;}
     if(source.kind==='post')postUI.follow(source.magnet,refreshMagnetRoute);
     else{
       $<HTMLInputElement>('#magnet').value=source.uri;
@@ -311,12 +311,13 @@ window.addEventListener('hashchange',()=>{
   ++magnetRequest;
   if(linkedOpen!==null)$<HTMLDialogElement>('#open-dialog').close();
 });
-$('#open-dialog').addEventListener('close',()=>{linkedOpen=null;});
+$('#open-dialog').addEventListener('close',()=>{if(!$<HTMLDialogElement>('#open-dialog').open)linkedOpen=null;});
 function showOpenDialog() {
   openTabs.select($<HTMLButtonElement>("#magnet-tab"));
   updateOpenButtons();
   $<HTMLDialogElement>("#open-dialog").showModal();
   $<HTMLInputElement>("#magnet").focus();
+  openPreview.update();
 }
 $("#open-button").onclick = () => {++magnetRequest;linkedOpen=null;showOpenDialog();};
 $("#magnet").oninput = () => {
@@ -350,12 +351,12 @@ $("#magnet-form").onsubmit = async (event) => {
     if(link!==null){
       const route=await refreshMagnetRoute(source);
       if(link!==linkedOpen||!$<HTMLDialogElement>('#open-dialog').open)return;
-      if(route){opened();location.hash=route;return;}
+      if(route){navigateFromMagnet(route);opened();return;}
     }
     if(source.kind==="post"){
       $<HTMLDialogElement>("#open-dialog").close();
-      if(state?.posts.some(f=>f.id===source.id)){opened();location.hash=`#/posts/${source.id}`;}else{postUI.follow(source.magnet);}
-    }else{await command({type:"add_magnet",uri});opened();showLibrary();}
+      if(state?.posts.some(f=>f.id===source.id)){navigateFromMagnet(`#/posts/${source.id}`);opened();}else{postUI.follow(source.magnet);}
+    }else{await command({type:"add_magnet",uri});if(isMagnetURL()){navigateFromMagnet(`#/library/${source.id}`);opened();}else{opened();showLibrary();}}
   } catch (error) {
     $("#magnet-error").textContent = String(error);
     if (/magnet|infohash/i.test(String(error))) $("#magnet").setAttribute("aria-invalid", "true");
@@ -405,7 +406,7 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   const trackers = [...new Set(trackerField.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean))];
   const stun = stunField.value.trim();
   const trackersValid = trackers.length <= 32 && trackers.every(value=>{
-    try {const u=new URL(value);return value.length<=2048 && u.protocol==='wss:' && !!u.hostname && !u.username && !u.password && !u.hash && !/\s/.test(value);} catch {return false;}
+    try {const u=new URL(value);return value.length<=2048 && (u.protocol==='wss:'||capabilities()?.gateway_client&&u.protocol==='ws:'&&['127.0.0.1','localhost','[::1]'].includes(u.hostname)) && !!u.hostname && !u.username && !u.password && !u.hash && !/\s/.test(value);} catch {return false;}
   });
   const stunValid = !stun || (()=>{
     try {const u=new URL('http://'+stun);return stun.length<=253 && !!u.hostname && !!stun.match(/:\d+$/) && Number(stun.match(/:(\d+)$/)![1])>0 && !u.username && !u.password && u.pathname==='/' && !u.search && !u.hash && !stun.includes('/') && !/\s/.test(stun);} catch {return false;}
@@ -441,6 +442,7 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   const version = settingsEditVersion;
   const automatic=$<HTMLInputElement>('#external-images-automatic').checked,imageVersion=imageSettingsVersion;
   const settings: Settings = {
+    ...(capabilities()?.gateway_client?{browser_gateways:$<HTMLTextAreaElement>("#browser-gateways").value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)}:{}),
     dht_gateway: {enabled:$<HTMLInputElement>("#dht-gateway-enabled").checked,listen,allow_publish:$<HTMLInputElement>("#dht-gateway-publish").checked},
     download_dir: folder.value,
     peer_port: Number(port.value),
@@ -488,6 +490,8 @@ async function closeSettings() {
 $("#dht-gateway-retry").onclick=()=>{void saveSettings(true);};
 $("#settings-open").onclick = () => {
   if (!state) return;
+  $<HTMLTextAreaElement>('#browser-gateways').value=(state.settings.browser_gateways||[]).join('\n');
+  void services().storage().then(info=>{if(info)$('#browser-storage').textContent=`Browser storage · ${Math.round((info.usage||0)/1024/1024)} MiB used · ${Math.round((info.quota||0)/1024/1024)} MiB quota`;});
   savedImageSettingsVersion=imageSettingsVersion;
   const gateway=state.settings.dht_gateway || {enabled:false,listen:'127.0.0.1:8793'};
   $<HTMLInputElement>('#dht-gateway-enabled').checked=gateway.enabled;
@@ -556,7 +560,7 @@ document.addEventListener("submit", event => {
 }, true);
 function dismissDialog(dialog: HTMLDialogElement) {
   if (dialog.id === "settings-dialog") void closeSettings();
-  else dialog.close();
+  else {dialog.close();if(['open-dialog','post-dialog'].includes(dialog.id))dismissMagnetURL();}
 }
 for (const b of document.querySelectorAll<HTMLElement>("[data-close]"))
   b.onclick = () => {
@@ -585,20 +589,44 @@ for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog")) {
     dismissDialog(dialog);
   });
 }
+let handledMagnetURL='';
+async function openURLMagnet(){
+ if(!isMagnetURL()){handledMagnetURL='';return;}
+ if(!connected||!state?.ready||handledMagnetURL===location.hash||document.querySelector('dialog[open]'))return;
+ handledMagnetURL=location.hash;
+ try{await openMagnetLink(magnetFromURL());}catch(error){notice(String(error));navigateFromMagnet('#/new');}
+}
+window.addEventListener('hashchange',()=>void openURLMagnet());
+let initialPostTaken = false;
+async function openInitialPost() {
+  if (initialPostTaken || !connected || !state?.ready || !state.initial_post) return;
+  initialPostTaken = true;
+  try {
+    const {id} = await execute<{id:string|null}>({kind:'command',command:{type:'take_initial_post'}});
+    if (id && initialPostRoute(id)) render();
+  } catch (error) {
+    initialPostTaken = false;
+    notice(String(error));
+  }
+}
 async function boot() {
   try {
     await sync();
+    void openInitialPost();
+    void openURLMagnet();
   } catch (e) {
     notice(String(e));
   }
-  const events = new EventSource("./api/events");
-  events.addEventListener("application_update", event => updatesUI.receive(JSON.parse((event as MessageEvent).data)));
-  events.addEventListener("snapshot", (event) => {
+  const stream = events();
+  stream.addEventListener("application_update", event => updatesUI.receive(JSON.parse((event as MessageEvent).data)));
+  stream.addEventListener("snapshot", (event) => {
     state = JSON.parse((event as MessageEvent).data);
     connected = true;
     render();
+    void openInitialPost();
+    void openURLMagnet();
   });
-  events.onerror = () => {
+  stream.onerror = () => {
     connected = false;
     render();
   };

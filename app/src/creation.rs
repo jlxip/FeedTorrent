@@ -1,33 +1,14 @@
 //! Durable drafts without a signing identity, and bounded host-file preparation.
 use super::*;
-use feedtorrent_posts::publishing::{Draft, Entry, SourceFile};
+use feedtorrent_posts::publishing::{Draft, SourceFile};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DraftView {
-    pub id: String,
-    pub revision: u64,
-    pub post: bool,
-    pub copy_files: bool,
-    pub draft: Draft,
-    pub phase: String,
-    pub error: String,
-    pub done: u64,
-    pub total: u64,
-    pub operation: u64,
-    pub result: Option<String>,
-}
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Library {
-    drafts: BTreeMap<String, DraftView>,
-}
+pub use feedtorrent_core::creation::DraftView;
+use feedtorrent_core::creation::{self as rules, check, Library};
 pub struct Service {
     pub gate: tokio::sync::Mutex<()>,
     path: PathBuf,
@@ -118,17 +99,7 @@ impl Service {
         } else {
             Library::default()
         };
-        for (id, d) in &mut state.drafts {
-            if !valid_id(id) || d.id != *id || d.revision == 0 {
-                bail!("Invalid creation draft");
-            }
-            d.draft.validate()?;
-            if !matches!(d.phase.as_str(), "Draft" | "Created" | "Bound") {
-                d.phase = "Draft".into();
-                d.error =
-                    "Creation interrupted; draft preserved. Retry to prepare files again.".into();
-            }
-        }
+        rules::recover(&mut state)?;
         Ok(Arc::new(Self {
             gate: tokio::sync::Mutex::new(()),
             path,
@@ -169,21 +140,7 @@ impl Service {
             .context("Draft unavailable")
     }
     pub(crate) fn import_draft(&self, id: &str, revision: u64, draft: Draft) -> Result<DraftView> {
-        draft.validate()?;
-        self.change(|s| {
-            let d = s.drafts.get_mut(id).context("Draft unavailable")?;
-            check(d, revision)?;
-            if d.result.is_some() {
-                bail!("Completed draft");
-            }
-            d.draft = draft;
-            d.revision = d
-                .revision
-                .checked_add(1)
-                .context("Draft revision exhausted")?;
-            d.error.clear();
-            Ok(d.clone())
-        })
+        self.change(|s| rules::import(s, id, revision, draft))
     }
     fn progress(&self, id: &str, operation: u64, phase: &str, done: u64, total: u64) -> Result<()> {
         let mut state = self
@@ -221,65 +178,9 @@ impl Service {
     }
 }
 pub fn validate_backup(value: &Value) -> Result<()> {
-    let library: Library = serde_json::from_value(value.clone())?;
-    if library.drafts.len() > 256 {
-        bail!("Backup has too many creation drafts");
-    }
-    for (id, d) in library.drafts {
-        if !valid_id(&id)
-            || id != d.id
-            || d.revision == 0
-            || d.result.as_ref().is_some_and(|id| !valid_id(id))
-        {
-            bail!("Invalid creation draft identity");
-        }
-        d.draft.validate()?;
-    }
-    Ok(())
+    rules::validate(&serde_json::from_value(value.clone())?)
 }
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Action {
-    List,
-    CreateDraft,
-    GetDraft {
-        id: String,
-    },
-    SaveDraft {
-        id: String,
-        revision: u64,
-        post: bool,
-        copy_files: bool,
-        draft: Draft,
-    },
-    DeleteDraft {
-        id: String,
-        revision: u64,
-    },
-    CreateTorrent {
-        id: String,
-        revision: u64,
-    },
-    Cancel {
-        id: String,
-        operation: u64,
-    },
-    BindPost {
-        id: String,
-        revision: u64,
-        password: publishing_keys::Password,
-        confirmation: publishing_keys::Password,
-    },
-}
-fn check(d: &DraftView, revision: u64) -> Result<()> {
-    if d.revision != revision {
-        bail!("Draft changed; reload it before continuing");
-    }
-    if !matches!(d.phase.as_str(), "Draft" | "Created" | "Bound") {
-        bail!("Wait for the current operation or cancel it");
-    }
-    Ok(())
-}
+pub use feedtorrent_core::creation::Action;
 pub async fn command(State(app): State<Arc<App>>, Json(action): Json<Action>) -> Response {
     if matches!(
         action,
@@ -364,35 +265,12 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                 .state
                 .lock()
                 .map_err(|_| anyhow!("Draft service stopped"))?;
-            let drafts=state.drafts.values().map(|d| {
-                let title=d.draft.pages.iter().find(|p|p.id==d.draft.root).map(|p|p.title.as_str()).unwrap_or("Untitled");
-                json!({"id":d.id,"revision":d.revision,"post":d.post,"copy_files":d.copy_files,"phase":d.phase,"error":d.error,"done":d.done,"total":d.total,"operation":d.operation,"result":d.result,"draft":{"root":d.draft.root,"pages":[{"id":d.draft.root,"title":title,"body":"","entries":[]}]}})
-            }).collect::<Vec<_>>();
-            Ok(json!({"drafts":drafts}))
+            Ok(rules::list(&state))
         }
         Action::CreateDraft => service.change(|s| {
-            s.drafts.retain(|_, d| d.result.is_none());
-            if s.drafts.len() >= 256 {
-                bail!("There are 256 unfinished drafts");
-            }
-            let mut random = [0; 20];
+            let mut random = [0u8; 20];
             getrandom::fill(&mut random).map_err(|_| anyhow!("Cannot obtain draft entropy"))?;
-            let id = feedtorrent_posts::hex(&random);
-            let d = DraftView {
-                id: id.clone(),
-                revision: 1,
-                post: true,
-                copy_files: true,
-                draft: Draft::new("Untitled".into()),
-                phase: "Draft".into(),
-                error: String::new(),
-                done: 0,
-                total: 0,
-                operation: 0,
-                result: None,
-            };
-            s.drafts.insert(id.clone(), d.clone());
-            Ok(json!(d))
+            Ok(json!(rules::create(s, random)?))
         }),
         Action::GetDraft { id } => Ok(json!(service.get(&id)?)),
         Action::SaveDraft {
@@ -405,34 +283,12 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
             if post {
                 crate::file_imports::post_entries(&mut draft)?;
             }
-            draft.validate()?;
-            let d = s.drafts.get_mut(&id).context("Draft unavailable")?;
-            check(d, revision)?;
-            if d.result.is_some() {
-                bail!("Completed drafts cannot be changed");
-            }
-            for p in &mut draft.pages {
-                for e in &mut p.entries {
-                    if let Entry::Files { copy, .. } = e {
-                        *copy = copy_files;
-                    }
-                }
-            }
-            d.draft = draft;
-            d.post = post;
-            d.copy_files = copy_files;
-            d.revision = d
-                .revision
-                .checked_add(1)
-                .context("Draft revision exhausted")?;
-            d.error.clear();
-            Ok(json!(d))
+            Ok(json!(rules::save(
+                s, &id, revision, post, copy_files, draft
+            )?))
         }),
         Action::DeleteDraft { id, revision } => service.change(|s| {
-            if let Some(d) = s.drafts.get(&id) {
-                check(d, revision)?;
-            }
-            s.drafts.remove(&id);
+            rules::delete(s, &id, revision)?;
             Ok(json!({"ok":true}))
         }),
         Action::Cancel { id, operation } => {
@@ -457,26 +313,8 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                     .running
                     .lock()
                     .map_err(|_| anyhow!("Draft service stopped"))?;
-                if running.len() >= 2 {
-                    bail!("Two torrents are already being prepared; wait or cancel one");
-                }
-                let draft = service.change(|s| {
-                    let d = s.drafts.get_mut(&id).context("Draft unavailable")?;
-                    check(d, revision)?;
-                    if d.post {
-                        bail!("Use Publish for posts");
-                    }
-                    if d.result.is_some() {
-                        bail!("Torrent already created");
-                    }
-                    d.operation = d
-                        .operation
-                        .checked_add(1)
-                        .context("Creation operation exhausted")?;
-                    d.phase = "Preparing".into();
-                    d.error.clear();
-                    Ok(d.clone())
-                })?;
+                let draft =
+                    service.change(|s| rules::preparing(s, &id, revision, running.len()))?;
                 running.insert(id.clone(), cancel.clone());
                 draft
             };
@@ -526,31 +364,12 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                     Err(e) => Err(e.into()),
                 };
                 let _ = worker.creation.change(|s| {
-                    let d = s.drafts.get_mut(&id).context("Draft unavailable")?;
-                    if d.operation != draft.operation {
-                        bail!("Creation superseded");
-                    }
-                    match result {
-                        Ok(hash) => {
-                            d.phase = "Created".into();
-                            d.result = Some(hash);
-                            let title = d
-                                .draft
-                                .pages
-                                .iter()
-                                .find(|p| p.id == d.draft.root)
-                                .context("Root unavailable")?
-                                .title
-                                .clone();
-                            d.draft = Draft::new(title);
-                            d.error.clear();
-                        }
-                        Err(e) => {
-                            d.phase = "Draft".into();
-                            d.error = format!("{e:#}");
-                        }
-                    }
-                    Ok(())
+                    rules::complete(
+                        s,
+                        &id,
+                        draft.operation,
+                        result.map_err(|e| format!("{e:#}")),
+                    )
                 });
                 if let Ok(mut running) = worker.creation.running.lock() {
                     if running
@@ -593,22 +412,7 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                 .as_str()
                 .context("Missing publication identity")?
                 .to_owned();
-            service.change(|s| {
-                let d = s.drafts.get_mut(&id).context("Draft unavailable")?;
-                check(d, revision)?;
-                d.phase = "Bound".into();
-                d.result = Some(bound);
-                let title = d
-                    .draft
-                    .pages
-                    .iter()
-                    .find(|p| p.id == d.draft.root)
-                    .context("Root unavailable")?
-                    .title
-                    .clone();
-                d.draft = Draft::new(title);
-                Ok(())
-            })?;
+            service.change(|s| rules::bound(s, &id, revision, bound))?;
             Ok(value)
         }
     }
@@ -707,49 +511,31 @@ pub fn prepare_common(
                 .as_bytes(),
         )?;
         let mut files = Vec::new();
-        for entry in d.draft.pages.iter().flat_map(|p| &p.entries) {
-            match entry {
-                Entry::Files {
-                    files: selected, ..
-                } => files.extend(selected.iter().cloned()),
-                Entry::Torrent {
-                    original: Some(file),
-                    ..
-                } => files.push(file.clone()),
-                Entry::Torrent {
-                    name,
+        for input in rules::common_files(&d.draft)? {
+            match input {
+                rules::CommonFile::Source { file } => files.push(file),
+                rules::CommonFile::Inline {
+                    path: logical,
                     data,
-                    original: None,
                 } => {
                     let path = stage
                         .join(".legacy-originals")
                         .join(files.len().to_string());
                     fs::create_dir_all(path.parent().unwrap())?;
-                    publishing::save(&path, data)?;
+                    publishing::save(&path, &data)?;
                     files.push(SourceFile {
-                        path: vec![name.clone()],
+                        path: logical,
                         source: path.to_str().context("Non-UTF-8 source")?.into(),
                         length: data.len() as u64,
                         modified: stamp(&path)?,
                     });
                 }
-                Entry::Page { .. } => {}
             }
-        }
-        if files.is_empty() {
-            bail!("Add files before creating a torrent");
         }
         let total = files.iter().try_fold(0u64, |n, f| {
             n.checked_add(f.length).context("Total size overflow")
         })?;
-        if total == 0 {
-            bail!("Torrent has no downloadable bytes");
-        }
-        let mut seen = BTreeSet::new();
         for f in &files {
-            if !seen.insert(f.path.clone()) {
-                bail!("Duplicate torrent path: {}", f.path.join("/"));
-            }
             verify_source(f)?;
         }
         let mut inputs = vec![];
@@ -792,7 +578,7 @@ pub fn prepare_common(
         for f in &files {
             verify_source(f)?;
         }
-        let metainfo = builder.finish()?;
+        let metainfo = feedtorrent_core::metadata::ordinary(&builder.finish()?)?;
         if stage.join(".legacy-originals").exists() {
             fs::remove_dir_all(stage.join(".legacy-originals"))?;
         }

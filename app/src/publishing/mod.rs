@@ -3,7 +3,7 @@
 use super::*;
 use crate::publishing_keys::{Password, Vault};
 use feedtorrent_bep::{
-    bep44::{select_mutable, Bep44Signer, MutableKey, MutableRecord},
+    bep44::{Bep44Signer, MutableKey, MutableRecord},
     bep46::{self, TorrentPointer},
     bep49::{EntryKind, Feed},
 };
@@ -22,134 +22,17 @@ pub(crate) mod files;
 pub mod http;
 mod native;
 mod queue;
+pub use feedtorrent_core::publishing::{
+    confirmed, reader_torrent_ids, recover_published_sequence, validate, view, CatalogData,
+    Command, Library, Owned, PageRef, View,
+};
 pub use native::{Bridge, NativeTask};
 use native::{Native, NativeReply, Seed};
 const MAX_LIBRARY: usize = 256 * 1024 * 1024;
-#[derive(Clone, Default, Debug, Serialize)]
-pub struct View {
-    #[serde(skip)]
-    pub(crate) published_roots: BTreeMap<String, Option<String>>,
-    pub has_key: bool,
-    pub public_key: String,
-    pub posts: Vec<OwnView>,
-    pub error: String,
-    #[serde(skip)]
-    pub(crate) retention: BTreeMap<String, BTreeSet<String>>,
-    #[serde(skip)]
-    pub(crate) entries: BTreeMap<String, BTreeSet<String>>,
-    #[serde(skip)]
-    pub(crate) busy: BTreeSet<String>,
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct OwnView {
-    pub id: String,
-    pub title: String,
-    pub magnet: String,
-    pub revision: u64,
-    pub published_revision: u64,
-    pub changed_at_us: u64,
-    pub sequence: Option<String>,
-    pub published_sequence: Option<String>,
-    pub pending_sequence: Option<String>,
-    pub state: String,
-    pub error: String,
-    pub active: bool,
-    pub operation: Option<u64>,
-    pub pending_revision: Option<u64>,
-    pub phase: String,
-    pub next_retry_at: Option<u64>,
-}
-// Derived response data only; never part of the saved draft or signed catalogs.
-fn reader_torrent_ids(draft: &Draft) -> Vec<serde_json::Value> {
-    let mut ids = Vec::new();
-    for page in &draft.pages {
-        for (index, entry) in page.entries.iter().enumerate() {
-            if let feedtorrent_posts::publishing::Entry::Torrent { data, .. } = entry {
-                if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
-                    feedtorrent_bep::bep49::inspect_item(data)
-                {
-                    ids.push(serde_json::json!({"page":page.id,"index":index,"infohash":hex(&t.infohash())}));
-                }
-            }
-        }
-    }
-    ids
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Owned {
-    id: String,
-    magnet: String,
-    title: String,
-    draft: Draft,
-    revision: u64,
-    published_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    published_sequence: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    published: Option<Published>,
-    #[serde(default)]
-    changed_at_us: u64,
-    #[serde(default)]
-    signed_revision: u64,
-    pages: BTreeMap<u64, PageRef>,
-    record: Option<SignedRecord>,
-    history: Vec<String>,
-    active: bool,
-    state: String,
-    error: String,
-    #[serde(default)]
-    pending: Option<queue::Pending>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Published {
-    root: String,
-    pages: BTreeMap<u64, PageRef>,
-}
-// Recover only a locally acknowledged legacy record, before any state reset.
-// Neither draft revision equality nor an identical catalog hash proves that
-// a newer signed record was acknowledged.
-fn recover_published_sequence(f: &mut Owned) -> Result<bool> {
-    if f.published_sequence.is_none()
-        && f.state == "Published"
-        && f.pending.is_none()
-        && f.published_revision > 0
-        && f.signed_revision == f.published_revision
-    {
-        if let Some(record) = &f.record {
-            let key = bep46::parse_magnet(&f.magnet)?;
-            TorrentPointer::from_record(&key, record.verify(&key)?)?;
-            if record.sequence >= 0 {
-                f.published_sequence = Some(record.sequence);
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-fn confirmed(f: &Owned) -> Option<Published> {
-    f.published.clone().or_else(|| {
-        if f.published_revision == 0 || f.signed_revision != f.published_revision {
-            return None;
-        }
-        let key = bep46::parse_magnet(&f.magnet).ok()?;
-        let record = f.record.as_ref()?.verify(&key).ok()?;
-        let pointer = TorrentPointer::from_record(&key, record).ok()?;
-        let root = hex(&pointer.infohash());
-        if !f.pages.values().any(|p| p.hash == root) {
-            return None;
-        }
-        Some(Published {
-            root,
-            pages: f.pages.clone(),
-        })
-    })
-}
 fn reader_dates(dir: &Path, f: &Owned) -> serde_json::Value {
     let Some(published) = confirmed(f) else {
-        return serde_json::json!({"published_dates":{},"draft_differs":false});
+        return feedtorrent_core::publishing::reader_draft(f, &BTreeMap::new(), BTreeMap::new())
+            .unwrap_or_default();
     };
     let mut previous = BTreeMap::new();
     let mut dates = BTreeMap::new();
@@ -168,115 +51,7 @@ fn reader_dates(dir: &Path, f: &Owned) -> serde_json::Value {
             );
         }
     }
-    let matches = if f.draft.pages.iter().any(|p| {
-        p.entries
-            .iter()
-            .any(|e| matches!(e, feedtorrent_posts::publishing::Entry::Files { .. }))
-    }) {
-        f.revision == f.published_revision
-    } else {
-        bep46::parse_magnet(&f.magnet)
-            .ok()
-            .and_then(|key| f.draft.preview(&key, &previous).ok())
-            .is_some_and(|built| hex(&built.root) == published.root)
-    };
-    serde_json::json!({"published_dates":dates,"draft_differs":!matches})
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PageRef {
-    fingerprint: String,
-    hash: String,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Library {
-    version: u32,
-    vault: Option<Vault>,
-    #[serde(alias = "feeds")]
-    posts: BTreeMap<String, Owned>,
-    #[serde(default = "queue::first_operation")]
-    next_operation: u64,
-}
-impl Default for Library {
-    fn default() -> Self {
-        Self {
-            version: 2,
-            vault: None,
-            posts: BTreeMap::new(),
-            next_operation: 1,
-        }
-    }
-}
-#[derive(Clone)]
-struct CatalogData {
-    metainfo: Vec<u8>,
-    files: Vec<(Vec<String>, Vec<u8>)>,
-}
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    CreateFromDraft {
-        token: String,
-        draft: Draft,
-        password: Password,
-        confirmation: Password,
-    },
-    Preview {
-        body: String,
-    },
-    CreateKey {
-        password: Password,
-        confirmation: Password,
-    },
-    CreatePost {
-        title: String,
-    },
-    GetPost {
-        id: String,
-    },
-    RemovePost {
-        id: String,
-    },
-    #[serde(skip)]
-    ReadImage {
-        id: String,
-        page: u64,
-        revision: u64,
-        path: String,
-    },
-    InspectEntry {
-        id: String,
-        page: u64,
-        infohash: String,
-    },
-    SaveDraft {
-        id: String,
-        revision: u64,
-        draft: Draft,
-    },
-    Publish {
-        id: String,
-        revision: u64,
-        password: Password,
-    },
-    RetryPublication {
-        id: String,
-        operation: u64,
-    },
-    CancelPublication {
-        id: String,
-        operation: u64,
-    },
-    SetActive {
-        id: String,
-        active: bool,
-    },
-    ChangePassword {
-        old: Password,
-        password: Password,
-        confirmation: Password,
-    },
+    feedtorrent_core::publishing::reader_draft(f, &previous, dates).unwrap_or_default()
 }
 // No Debug implementation: even a future added secret cannot leak by accident.
 struct PublicationFailure {
@@ -445,141 +220,15 @@ fn load(dir: &Path) -> Result<Library> {
     validate(&l)?;
     Ok(l)
 }
-fn validate(lib: &Library) -> Result<()> {
-    if !matches!(lib.version, 1 | 2) || lib.posts.len() > 256 || lib.next_operation == 0 {
-        bail!("Unsupported publishing library or too many posts")
-    }
-    if let Some(vault) = &lib.vault {
-        vault.validate()?;
-    }
-    let mut operations = BTreeSet::new();
-    for (id, f) in &lib.posts {
-        let key = bep46::parse_magnet(&f.magnet)?;
-        if id != &hex(&key.target())
-            || id != &f.id
-            || lib
-                .vault
-                .as_ref()
-                .is_none_or(|v| v.public_key != hex(&key.public_key()))
-        {
-            bail!("Publishing identity mismatch")
-        };
-        f.draft.validate()?;
-        if let Some(p) = &f.pending {
-            p.validate(f, lib.next_operation, &mut operations)?;
-        }
-        if let Some(r) = &f.record {
-            TorrentPointer::from_record(&key, r.verify(&key)?)?;
-        }
-        if let Some(sequence) = f.published_sequence {
-            if sequence < 0
-                || f.published_revision == 0
-                || f.record.as_ref().is_none_or(|r| sequence > r.sequence)
-            {
-                bail!("Invalid confirmed publication sequence")
-            }
-        }
-        if let Some(p) = &f.published {
-            if !valid_id(&p.root)
-                || !p.pages.values().any(|page| page.hash == p.root)
-                || p.pages.values().any(|page| !valid_id(&page.hash))
-            {
-                bail!("Invalid confirmed publication references")
-            }
-        }
-        for hash in f.history.iter().chain(f.pages.values().map(|p| &p.hash)) {
-            if !valid_id(hash) {
-                bail!("Invalid catalog hash")
-            }
-        }
-    }
-    Ok(())
-}
-fn view(lib: &Library, error: String) -> View {
-    let retention = lib
-        .posts
-        .iter()
-        .map(|(id, p)| {
-            let mut hashes: BTreeSet<_> = p
-                .history
-                .iter()
-                .cloned()
-                .chain(p.pages.values().map(|p| p.hash.clone()))
-                .collect();
-            if let Some(p) = &p.published {
-                hashes.extend(p.pages.values().map(|p| p.hash.clone()));
-            }
-            if let Some(p) = &p.pending {
-                hashes.extend(p.pages.values().map(|p| p.hash.clone()));
-            }
-            (id.clone(), hashes)
-        })
-        .collect();
-    let entries = lib
-        .posts
-        .iter()
-        .map(|(id, p)| {
-            (
-                id.clone(),
-                reader_torrent_ids(&p.draft)
-                    .iter()
-                    .filter_map(|e| e["infohash"].as_str().map(str::to_owned))
-                    .collect(),
-            )
-        })
-        .collect();
-    View {
-        published_roots: lib
-            .posts
-            .iter()
-            .map(|(id, p)| (id.clone(), confirmed(p).map(|p| p.root)))
-            .collect(),
-        retention,
-        entries,
-        busy: BTreeSet::new(),
-        has_key: lib.vault.is_some(),
-        public_key: lib
-            .vault
-            .as_ref()
-            .map(|v| v.public_key.clone())
-            .unwrap_or_default(),
-        error,
-        posts: lib
-            .posts
-            .values()
-            .map(|f| OwnView {
-                id: f.id.clone(),
-                title: f.title.clone(),
-                magnet: f.magnet.clone(),
-                revision: f.revision,
-                published_revision: f.published_revision,
-                changed_at_us: f.changed_at_us,
-                sequence: f.record.as_ref().map(|r| r.sequence.to_string()),
-                published_sequence: f.published_sequence.map(|n| n.to_string()),
-                pending_sequence: f
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.signed.as_ref())
-                    .map(|r| r.sequence.to_string()),
-                state: f.state.clone(),
-                error: f.error.clone(),
-                active: f.active,
-                operation: f.pending.as_ref().map(|p| p.id),
-                pending_revision: f.pending.as_ref().map(|p| p.revision),
-                phase: f
-                    .pending
-                    .as_ref()
-                    .map_or_else(|| f.state.clone(), |p| p.phase.clone()),
-                next_retry_at: f.pending.as_ref().and_then(|p| p.retry_at),
-            })
-            .collect(),
-    }
-}
 pub fn start(
     data_dir: &Path,
     native: mpsc::SyncSender<NativeTask>,
 ) -> Result<(Client, std::thread::JoinHandle<()>)> {
-    start_with_retry_delay(data_dir, native, Duration::from_secs(30))
+    start_with_retry_delay(
+        data_dir,
+        native,
+        Duration::from_millis(feedtorrent_core::publishing::DEFAULT_RETRY_MS),
+    )
 }
 fn start_with_retry_delay(
     data_dir: &Path,
@@ -670,20 +319,7 @@ fn publish(
     let NativeReply::Record(remote) = work.call(native, Native::Lookup(key.clone()))? else {
         bail!("Unexpected DHT response")
     };
-    let known = f.record.as_ref().map(|r| r.verify(&key)).transpose()?;
-    if let Some(r) = &remote {
-        let r = r.verify(&key)?;
-        if let Some(k) = &known {
-            if r.sequence() >= k.sequence() {
-                select_mutable(Some(k), r.clone())?;
-            }
-            if r.sequence() > k.sequence() && r.value() != k.value() {
-                bail!("External revision differs; publication blocked")
-            }
-        } else {
-            bail!("Post identity already has a published revision")
-        }
-    }
+    let known = feedtorrent_core::publishing::preflight(f, pending, remote.as_ref())?;
     let (record, pages) = if let Some(record) = &pending.signed {
         let k = record.verify(&key)?;
         if remote.as_ref().is_some_and(|r| r.sequence > k.sequence()) {
@@ -824,12 +460,10 @@ fn publish(
             .collect::<Result<BTreeMap<_, _>>>()?;
         work.phase("Checking catalogs")?;
         seed_pages(dir, &pages, native, work)?;
-        let seq = known
-            .as_ref()
-            .map_or(-1, |r| r.sequence())
-            .max(remote.as_ref().map_or(-1, |r| r.sequence))
-            .checked_add(1)
-            .context("BEP 44 sequence exhausted")?;
+        let seq = feedtorrent_core::publishing::next_sequence(
+            known.as_ref().map(|r| r.sequence()),
+            remote.as_ref().map(|r| r.sequence),
+        )?;
         let pointer = TorrentPointer::sign(&signer, root, seq, key.salt().to_vec())?;
         drop(signer);
         let record = SignedRecord::from_record(pointer.record());

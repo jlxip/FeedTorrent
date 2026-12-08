@@ -1,9 +1,10 @@
+import {execute, assetURL,type ImageRef} from './services.js';
 import {action} from './actions.js';
 import type {ImagePreferences,Snapshot} from './types.js';
 import type {MarkdownNode} from './markdown.js';
 export interface ImageContext {
   page:string;post?:string;route:string;availability:string;
-  attachment:(path:string)=>string|null;
+  attachment:(path:string)=>ImageRef|null;
 }
 const preferences=():ImagePreferences=>snapshot?.image_preferences||{automatic:false,posts:{}};
 let snapshot:Snapshot|null=null;
@@ -18,15 +19,15 @@ export function torrentImages(id:string,post:string|undefined,state:Snapshot|nul
   const t=state?.transfers.find(t=>t.id===id);
   return {page:`torrent/${post||''}/${id}`,post,route:location.hash,
     availability:JSON.stringify([t?.state,t?.error,t?.files.map(f=>[f.name,f.ready])]),
-    attachment:path=>'./api/image?'+new URLSearchParams({context:'torrent',id,path})};
+    attachment:path=>({kind:'image',context:'torrent',id,path})};
 }
 export function ownImages(id:string,page:number,revision:number,edits:number,saved:number):ImageContext {
   return {page:`own/${id}/${page}/${revision}/${edits}`,post:id,route:location.hash,
     availability:JSON.stringify([revision,edits===saved]),
-    attachment:path=>edits===saved?'./api/image?'+new URLSearchParams({context:'own',id,page:String(page),revision:String(revision),path}):null};
+    attachment:path=>edits===saved?{kind:'image',context:'own',id,page,revision,path}:null};
 }
 type Phase='blocked'|'pending'|'loading'|'loaded'|'error';
-type Row={root:HTMLElement;image:HTMLImageElement;label:HTMLElement;status:HTMLElement;button:HTMLButtonElement;remote:boolean;target:string;phase:Phase;request:number;abort?:AbortController;link?:()=>HTMLAnchorElement|null};
+type Row={root:HTMLElement;image:HTMLImageElement;label:HTMLElement;status:HTMLElement;button:HTMLButtonElement;remote:boolean;target:string;phase:Phase;request:number;abort?:AbortController;asset?:string;link?:()=>HTMLAnchorElement|null};
 const element=(tag:string,text='',cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e;};
 const button=(text:string)=>{const b=element('button',text,'btn') as HTMLButtonElement;b.type='button';b.dataset.variant='outline';return b;};
 const alt=(node:MarkdownNode):string=>node.kind==='br'?' ':(node.text||'')+(node.children||[]).map(alt).join('');
@@ -92,12 +93,11 @@ export class ImagePanel {
     const availability=this.context.availability;
     row.abort?.abort();const abort=new AbortController();row.abort=abort;const request=++row.request;row.phase='loading';this.paint(row);
     try{
-      const response=await fetch(url+'&inspect=true',{signal:abort.signal});const result=await response.json();
+      const result=await execute({kind:'image_inspect',resource:url},abort.signal);
       if(!this.current()||request!==row.request)return;
-      if(!response.ok)throw Error('Image unavailable');
-      row.phase='pending';if(result.state==='ready')this.loadImage(row,url);
+      row.phase='pending';if(result.state==='ready'){const resolved=await assetURL(url);if(!this.current()||request!==row.request){if(resolved.startsWith('blob:'))URL.revokeObjectURL(resolved);return;}if(row.asset?.startsWith('blob:'))URL.revokeObjectURL(row.asset);row.asset=resolved;this.loadImage(row,resolved);}
     }catch(e){if(!abort.signal.aborted&&this.current()&&request===row.request)row.phase='error';}
     finally{if(this.current()&&request===row.request){this.paint(row);if(row.phase==='pending'&&availability!==this.context.availability)void this.loadAttachment(row);}}
   }
-  dispose(){this.disposed=true;panels.delete(this);document.dispatchEvent(new Event('reader-images-change'));for(const row of this.rows){++row.request;row.abort?.abort();row.image.onload=null;row.image.onerror=null;row.image.removeAttribute('src');}}
+  dispose(){this.disposed=true;panels.delete(this);document.dispatchEvent(new Event('reader-images-change'));for(const row of this.rows){++row.request;row.abort?.abort();if(row.asset?.startsWith('blob:'))URL.revokeObjectURL(row.asset);row.image.onload=null;row.image.onerror=null;row.image.removeAttribute('src');}}
 }

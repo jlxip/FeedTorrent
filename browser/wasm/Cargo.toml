@@ -1,0 +1,21 @@
+[package]
+name = "feedtorrent-browser"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+feedtorrent-core = { path = "../../core" }
+feedtorrent-bep = { path = "../../bep" }
+feedtorrent-posts = { path = "../../posts" }
+feedtorrent-keys = { path = "../../keys" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1.0"
+bendy = "=0.6.1"
+zeroize = "=1.9.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.3"

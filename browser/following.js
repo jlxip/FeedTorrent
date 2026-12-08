@@ -1,0 +1,25 @@
+const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+export class Following {
+ constructor(app){this.app=app;this.pumping=false;this.again=false;this.stopped=false;}
+ async call(value){return this.app.storage.wasm({...value,now:Math.floor(performance.now())});}
+ async flush(){if(await this.call({op:'dirty'})||!this.app.data.checkpoint){this.app.data.checkpoint=await this.call({op:'checkpoint'});await this.app.save();}return this.app.data.checkpoint;}
+ async pump(){if(this.pumping){this.again=true;return;}if(this.stopped)return;this.pumping=true;
+  try{const checkpoint=await this.flush();const actions=await this.call({op:'actions',checkpoint});for(const action of actions)void this.perform(action).catch(error=>this.app.warning(error));}
+  catch(error){this.app.warning(error);}finally{this.pumping=false;if(this.again){this.again=false;void this.pump();}}
+ }
+ async perform(a){const {storage,transfers,network}=this.app;
+  try{switch(a.type){
+   case 'lookup':{const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet});}catch(e){error=String(e.message||e);}
+    await this.call({op:'lookup',work:a.work,renewal:a.renewal||false,record,error});break;}
+   case 'renew':{try{const magnet='magnet:?xs=urn:btpk:'+hex(a.record.key)+(a.record.salt.length?'&s='+hex(a.record.salt):'');const result=await network.put(a.record,magnet);await this.call({op:'renewed',work:a.work,target:result.target,acks:result.acknowledged_nodes});}catch(error){await this.call({op:'renewed',work:a.work,error:String(error.message||error)});}break;}
+   case 'stage':{const record=await transfers.add(a.source.data?new Uint8Array(a.source.data):a.source.uri,{authorized:false,pinned:false,owner:'followed:'+a.post});if(!record.active)throw Error('Torrent is paused');const torrent=await transfers.open(record);await this.call({op:'metadata',work:a.work,data:Array.from(torrent.torrentFile),authorized:record.authorized});break;}
+   case 'approve':{const record=transfers.record(a.id);record.authorized=true;await this.app.save();const torrent=await transfers.open(record);torrent.select(0,torrent.pieces.length-1);await this.call({op:'approved',work:a.work});break;}
+   case 'read':{const torrent=transfers.live.get(a.catalog),file=torrent?.files[a.index];if(!file)throw Error('Catalog file unavailable');
+    if(file.downloaded!==file.length){await new Promise((resolve,reject)=>{const done=()=>{if(file.downloaded===file.length){cleanup();resolve();}},fail=error=>{cleanup();reject(error);},closed=()=>fail(Error('Catalog transfer stopped'));const cleanup=()=>{torrent.off('download',done);torrent.off('done',done);torrent.off('error',fail);torrent.off('close',closed);};torrent.on('download',done);torrent.on('done',done);torrent.once('error',fail);torrent.once('close',closed);done();});}
+    if(a.length<=8*1024*1024){const bytes=await transfers.bytes(a.catalog,a.index);await this.call({op:'item',work:a.work,data:Array.from(bytes)});}else{const name='sources/'+crypto.randomUUID().replaceAll('-',''),blob=await transfers.file(a.catalog,a.index);await storage.call({op:'source',name,file:blob});await this.call({op:'item_file',work:a.work,file:{source:name,length:blob.size,path:[file.name],modified:'browser'}});}
+    break;}
+  }}catch(error){await this.call({op:'fail',work:a.work,error:String(error.message||error)});}
+  if(!this.stopped){await this.pump();this.app.changed();}
+ }
+ async tick(){if(this.stopped)return;for(const record of Object.values(this.app.data.transfers)){const view=this.app.transfers.view(record);await this.call({op:'transfer',id:record.id,state:view.state,ready:view.progress===1});}await this.call({op:'tick',wall:Date.now()});await this.pump();}
+}

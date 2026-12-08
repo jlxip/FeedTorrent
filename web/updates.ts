@@ -1,12 +1,10 @@
+import {execute,capabilities} from './services.js';
 type Offer={id:string;version:string;target:string;size:number};
 type Completed={operation:string;version:string;status:string;recovery:string};
 type View={current:string;instance:string;supported:boolean;phase:string;offer:Offer|null;last_check:number|null;next_check:number;error:string;check_error:string;operation:string|null;done:number;total:number;recovery:string;completed:Completed|null};
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T;
 const active=(v:View)=>!['idle','checking'].includes(v.phase);
-async function call(body:object){
-  const r=await fetch('./api/updates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const value=await r.json();if(!r.ok)throw Error(value.error||`Update request failed (${r.status})`);return value;
-}
+async function call(command:object){return execute({kind:'updates_command',command});}
 export class UpdatesUI{
   private view:View|null=null;
   private error='';
@@ -17,7 +15,7 @@ export class UpdatesUI{
     $('application-update-check').onclick=()=>void call({action:'check'}).catch(e=>{this.error=String(e);this.draw();});
     $('application-update-install').onclick=()=>void this.install();
     $('application-update-cancel').onclick=()=>void call({action:'cancel',operation:this.view?.operation}).catch(e=>{this.error=String(e);this.draw();});
-    void fetch('./api/updates').then(async r=>{if(r.ok)this.receive(await r.json());}).catch(()=>{});
+    if(capabilities()?.application_update)void execute<View>({kind:'updates_query'}).then(view=>this.receive(view)).catch(()=>{});
   }
   receive(value:View){
     this.view=value;
@@ -52,9 +50,7 @@ export class UpdatesUI{
     while(Date.now()<deadline){
       await new Promise(r=>setTimeout(r,500));
       try{
-        const root=await fetch('./',{cache:'no-store',signal:AbortSignal.timeout(3000)});if(!root.ok)throw Error('FeedTorrent unavailable');
-        const r=await fetch('./api/updates',{cache:'no-store',signal:AbortSignal.timeout(3000)});if(!r.ok)continue;
-        const next:View=await r.json();
+        const next=await execute<View>({kind:'updates_query'},AbortSignal.timeout(3000));
         if(next.instance===previous.instance){
           this.receive(next);
           if(!active(next)&&next.operation===previous.operation){this.poll=null;this.thaw();this.draw();return;}

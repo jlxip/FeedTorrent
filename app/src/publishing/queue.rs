@@ -3,9 +3,6 @@
 use super::*;
 use std::sync::{atomic::AtomicBool, Mutex};
 
-pub(super) fn first_operation() -> u64 {
-    1
-}
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -14,65 +11,7 @@ fn now_ms() -> u64 {
         .try_into()
         .unwrap_or(u64::MAX)
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Pending {
-    pub id: u64,
-    pub revision: u64,
-    pub draft: Draft,
-    pub phase: String,
-    pub retry_at: Option<u64>,
-    pub signed: Option<SignedRecord>,
-    pub pages: BTreeMap<u64, PageRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepared_at: Option<u64>,
-}
-impl Pending {
-    pub fn validate(&self, f: &Owned, next: u64, used: &mut BTreeSet<u64>) -> Result<()> {
-        if self.id == 0 || self.id >= next || !used.insert(self.id) || self.revision > f.revision {
-            bail!("Invalid publication operation or revision")
-        }
-        self.draft.validate()?;
-        if self
-            .prepared_at
-            .is_some_and(|t| t > feedtorrent_posts::dates::MAX_TIMESTAMP)
-        {
-            bail!("Invalid publication preparation time")
-        }
-        if !matches!(
-            self.phase.as_str(),
-            "Queued"
-                | "Preparing"
-                | "Checking DHT"
-                | "Checking catalogs"
-                | "Publishing"
-                | "Retrying"
-        ) {
-            bail!("Invalid publication stage")
-        }
-        if let Some(record) = &self.signed {
-            let key = bep46::parse_magnet(&f.magnet)?;
-            TorrentPointer::from_record(&key, record.verify(&key)?)?;
-            if f.signed_revision != self.revision
-                || f.record.as_ref().is_none_or(|r| {
-                    r.signature != record.signature
-                        || r.sequence != record.sequence
-                        || r.value != record.value
-                })
-            {
-                bail!("Publication does not own its signed record")
-            }
-        } else if !self.pages.is_empty() {
-            bail!("Unsigned publication has signed catalog references")
-        }
-        for p in self.pages.values() {
-            if !valid_id(&p.hash) {
-                bail!("Invalid queued catalog hash")
-            }
-        }
-        Ok(())
-    }
-}
+pub(super) use feedtorrent_core::publishing::Pending;
 type Secrets = Arc<Mutex<Option<(Vault, Password)>>>;
 struct Running {
     operation: u64,
@@ -219,82 +158,13 @@ pub(super) fn call(
     }
 }
 fn allocate(lib: &mut Library) -> Result<u64> {
-    let id = lib.next_operation;
-    lib.next_operation = id
-        .checked_add(1)
-        .context("Publication identifiers exhausted")?;
-    Ok(id)
+    feedtorrent_core::publishing::allocate(lib)
 }
 fn pending(f: &Owned, id: u64, signed: bool) -> Pending {
-    Pending {
-        prepared_at: Some(now_ms() / 1000),
-        id,
-        revision: if signed {
-            f.signed_revision
-        } else {
-            f.revision
-        },
-        draft: f.draft.clone(),
-        phase: "Queued".into(),
-        retry_at: None,
-        signed: signed.then(|| f.record.clone()).flatten(),
-        pages: if signed {
-            f.pages.clone()
-        } else {
-            BTreeMap::new()
-        },
-    }
+    feedtorrent_core::publishing::pending(f, id, signed, now_ms())
 }
 fn recover(lib: &mut Library) -> Result<bool> {
-    let mut changed = lib.version != 2;
-    let old = lib.version == 1;
-    lib.version = 2;
-    let mut next = lib.next_operation;
-    for f in lib.posts.values_mut() {
-        changed |= recover_published_sequence(f)?;
-        if old
-            && f.pending.is_none()
-            && f.state == "Publication pending"
-            && f.record.is_some()
-            && f.active
-        {
-            let id = next;
-            next = next
-                .checked_add(1)
-                .context("Publication identifiers exhausted")?;
-            if f.signed_revision == 0 {
-                f.signed_revision = f.published_revision.max(f.revision);
-            }
-            f.pending = Some(pending(f, id, true));
-            changed = true;
-        }
-        if let Some(p) = &mut f.pending {
-            changed = true;
-            if p.signed.is_some() {
-                p.phase = "Queued".into();
-                p.retry_at = None;
-                f.state = "Publication pending".into();
-                f.error.clear();
-            } else {
-                f.pending = None;
-                f.active = false;
-                f.state = "Canceled".into();
-                f.error = "Publication interrupted before signing; draft preserved. Publish again."
-                    .into();
-            }
-        } else if matches!(
-            f.state.as_str(),
-            "Preparing" | "Checking DHT" | "Checking catalogs"
-        ) {
-            f.active = false;
-            f.state = "Canceled".into();
-            f.error =
-                "Publication interrupted before signing; draft preserved. Publish again.".into();
-            changed = true;
-        }
-    }
-    lib.next_operation = next;
-    Ok(changed)
+    feedtorrent_core::publishing::recover(lib, now_ms())
 }
 struct Manager {
     dir: PathBuf,
@@ -356,173 +226,9 @@ impl Manager {
         if self.stopping {
             bail!("Publishing service stopped")
         }
-        let lib = &mut self.lib;
+        let lib = &self.lib;
         let dir = &self.dir;
         match command {
-            Command::CreateFromDraft {
-                token,
-                draft,
-                password,
-                confirmation,
-            } => {
-                if !valid_id(&token) {
-                    bail!("Invalid draft identity");
-                }
-                draft.validate()?;
-                let mut c = lib.clone();
-                if c.vault.is_none() {
-                    if password.0 != confirmation.0 {
-                        bail!("Passwords do not match");
-                    }
-                    c.vault = Some(Vault::create(&password)?);
-                }
-                let v = c.vault.as_ref().context("No publishing key")?;
-                drop(v.unlock(&password)?);
-                let key = MutableKey::new(
-                    unhex(&v.public_key)?
-                        .try_into()
-                        .map_err(|_| anyhow!("Invalid key"))?,
-                    format!("draft:{token}").into_bytes(),
-                )?;
-                let id = hex(&key.target());
-                if c.posts.contains_key(&id) {
-                    return Ok(serde_json::json!({"id":id,"revision":c.posts[&id].revision}));
-                }
-                if c.posts.len() >= 256 {
-                    bail!("Publishing library has 256 posts");
-                }
-                let title = draft
-                    .pages
-                    .iter()
-                    .find(|p| p.id == draft.root)
-                    .context("Root unavailable")?
-                    .title
-                    .clone();
-                c.posts.insert(
-                    id.clone(),
-                    Owned {
-                        id: id.clone(),
-                        magnet: bep46::format_magnet(&key),
-                        title,
-                        draft,
-                        revision: 1,
-                        published_revision: 0,
-                        published_sequence: None,
-                        published: None,
-                        changed_at_us: crate::organization::now_us(),
-                        signed_revision: 0,
-                        pages: BTreeMap::new(),
-                        record: None,
-                        history: vec![],
-                        active: true,
-                        state: "Draft".into(),
-                        error: String::new(),
-                        pending: None,
-                    },
-                );
-                persist(dir, &c)?;
-                *lib = c;
-                Ok(serde_json::json!({"id":id,"revision":1}))
-            }
-            Command::Preview { body } => {
-                Ok(serde_json::json!({"body":feedtorrent_posts::markdown::parse(&body)?}))
-            }
-            Command::CreateKey {
-                password,
-                confirmation,
-            } => {
-                if lib.vault.is_some() {
-                    bail!("Publishing key already exists")
-                };
-                if password.0 != confirmation.0 {
-                    bail!("Passwords do not match")
-                };
-                let mut candidate = lib.clone();
-                candidate.vault = Some(Vault::create(&password)?);
-                persist(dir, &candidate)?;
-                *lib = candidate;
-                Ok(serde_json::json!({"ok":true}))
-            }
-            Command::ChangePassword {
-                old,
-                password,
-                confirmation,
-            } => {
-                if password.0 != confirmation.0 {
-                    bail!("Passwords do not match")
-                };
-                let changed = lib
-                    .vault
-                    .as_ref()
-                    .context("No publishing key")?
-                    .change(&old, &password)?;
-                let mut c = lib.clone();
-                c.vault = Some(changed);
-                persist(dir, &c)?;
-                *lib = c;
-                Ok(serde_json::json!({"ok":true}))
-            }
-            Command::CreatePost { title } => {
-                if lib.posts.len() >= 256 {
-                    bail!("Publishing library has 256 posts")
-                };
-                let d = Draft::new(title.clone());
-                d.validate()?;
-                let v = lib
-                    .vault
-                    .as_ref()
-                    .context("Create or import your publishing key first")?;
-                let mut salt = [0; 32];
-                getrandom::fill(&mut salt).map_err(|_| anyhow!("Cannot obtain post entropy"))?;
-                let key = MutableKey::new(
-                    unhex(&v.public_key)?
-                        .try_into()
-                        .map_err(|_| anyhow!("Invalid key"))?,
-                    salt.to_vec(),
-                )?;
-                let id = hex(&key.target());
-                let f = Owned {
-                    id: id.clone(),
-                    magnet: bep46::format_magnet(&key),
-                    title,
-                    draft: d,
-                    revision: 1,
-                    published_revision: 0,
-                    published_sequence: None,
-                    published: None,
-                    changed_at_us: crate::organization::now_us(),
-                    signed_revision: 0,
-                    pages: BTreeMap::new(),
-                    record: None,
-                    history: vec![],
-                    active: true,
-                    state: "Draft".into(),
-                    error: String::new(),
-                    pending: None,
-                };
-                let mut c = lib.clone();
-                c.posts.insert(id.clone(), f);
-                persist(dir, &c)?;
-                *lib = c;
-                Ok(serde_json::json!({"id":id}))
-            }
-            Command::RemovePost { id } => {
-                let f = lib.posts.get(&id).context("Own post not found")?;
-                let operation = f.pending.as_ref().map(|p| p.id);
-                let mut candidate = lib.clone();
-                candidate.posts.remove(&id);
-                // Commit before canceling: a failed write preserves the draft and job.
-                persist(dir, &candidate)?;
-                *lib = candidate;
-                if let Some(job) = self.running.get(&id) {
-                    job.cancel.store(true, Ordering::Release);
-                }
-                if let Some(operation) = operation {
-                    self.clear_secret(operation);
-                }
-                self.renewals.remove(&id);
-                Ok(serde_json::json!({"ok":true}))
-            }
             Command::InspectEntry { id, page, infohash } => {
                 let f = lib.posts.get(&id).context("Own post not found")?;
                 let p = f
@@ -571,162 +277,59 @@ impl Manager {
                 value["torrent_ids"] = serde_json::json!(reader_torrent_ids(&f.draft));
                 Ok(value)
             }
-            Command::SaveDraft {
-                id,
-                revision,
-                draft,
-            } => {
-                draft.validate()?;
-                let f = lib.posts.get(&id).context("Own post not found")?;
-                if revision != f.revision {
-                    bail!("Draft changed in another tab; reload before editing")
-                };
-                if f.draft == draft {
-                    return Ok(serde_json::json!({"revision": f.revision}));
+            command => {
+                let mut entropy = zeroize::Zeroizing::new([0u8; 64]);
+                if matches!(
+                    command,
+                    Command::CreatePost { .. }
+                        | Command::CreateKey { .. }
+                        | Command::CreateFromDraft { .. }
+                        | Command::ChangePassword { .. }
+                ) {
+                    getrandom::fill(&mut entropy[..])
+                        .map_err(|_| anyhow!("Cannot obtain post entropy"))?;
                 }
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).unwrap();
-                f.changed_at_us = crate::organization::now_us();
-                f.title = draft
-                    .pages
-                    .iter()
-                    .find(|p| p.id == draft.root)
-                    .context("Missing root")?
-                    .title
-                    .clone();
-                f.draft = draft;
-                f.revision = f
-                    .revision
-                    .checked_add(1)
-                    .context("Draft revision exhausted")?;
-                let revision = f.revision;
-                if let Err(error) = persist(dir, &c) {
-                    let _ = persist(dir, lib);
-                    return Err(error);
-                }
-                *lib = c;
-                Ok(serde_json::json!({"revision":revision}))
-            }
-            Command::SetActive { id, active } => {
-                if lib.posts.get(&id).is_some_and(|f| f.pending.is_some())
-                    || self.running.contains_key(&id)
-                {
-                    bail!("Wait for the current publication")
-                }
-                let mut c = lib.clone();
-                let f = c.posts.get(&id).context("Own post not found")?;
-                let recovery = if active && f.state == "Error" {
-                    if f.record.is_none() {
-                        bail!("Publish the draft before reactivating this post")
+                let transition = feedtorrent_core::publishing::command(
+                    &self.lib,
+                    command,
+                    self.running.keys().cloned().collect(),
+                    crate::organization::now_us(),
+                    *entropy,
+                )?;
+                persist(&self.dir, &transition.library)?;
+                self.lib = transition.library;
+                for effect in transition.effects {
+                    match effect {
+                        feedtorrent_core::publishing::CommandEffect::Credentials {
+                            operation,
+                            vault,
+                            password,
+                        } => {
+                            self.secrets
+                                .insert(operation, Arc::new(Mutex::new(Some((vault, password)))));
+                        }
+                        feedtorrent_core::publishing::CommandEffect::Cancel { id, operation } => {
+                            if let Some(job) = self.running.get(&id) {
+                                job.cancel.store(true, Ordering::Release);
+                            }
+                            if let Some(operation) = operation {
+                                self.clear_secret(operation);
+                            }
+                            self.renewals.remove(&id);
+                        }
                     }
-                    Some(allocate(&mut c)?)
-                } else {
-                    None
-                };
-                let f = c.posts.get_mut(&id).unwrap();
-                f.active = active;
-                if let Some(operation) = recovery {
-                    // Reannounce only the durable signature; newer draft edits
-                    // still require an explicit Publish and its password.
-                    f.pending = Some(pending(f, operation, true));
-                    f.state = "Queued".into();
-                    f.error.clear();
                 }
-                persist(dir, &c)?;
-                *lib = c;
-                Ok(serde_json::json!({"ok":true}))
-            }
-            Command::Publish {
-                id,
-                revision,
-                password,
-            } => {
-                let f = lib.posts.get(&id).context("Own post not found")?;
-                if f.pending.is_some() {
-                    bail!("Publication busy; wait or cancel the current operation")
-                }
-                if f.revision != revision {
-                    bail!("Draft changed; save it before publishing")
-                }
-                if password.0.is_empty() || password.0.len() > 4096 {
-                    bail!("Enter a password between 1 and 4096 bytes")
-                }
-                let vault = lib.vault.clone().context("No publishing key")?;
-                let mut c = lib.clone();
-                let operation = allocate(&mut c)?;
-                let f = c.posts.get_mut(&id).unwrap();
-                f.pending = Some(pending(f, operation, false));
-                f.active = true;
-                f.state = "Queued".into();
-                f.error.clear();
-                persist(dir, &c)?;
-                *lib = c;
-                self.secrets
-                    .insert(operation, Arc::new(Mutex::new(Some((vault, password)))));
-                Ok(serde_json::json!({"operation":operation}))
-            }
-            Command::RetryPublication { id, operation } => {
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).context("Own post not found")?;
-                let p = f
-                    .pending
-                    .as_mut()
-                    .filter(|p| p.id == operation)
-                    .context("Publication is no longer pending")?;
-                if self.running.contains_key(&id) {
-                    bail!("Publication already running")
-                }
-                p.retry_at = None;
-                p.phase = "Queued".into();
-                f.state = "Queued".into();
-                f.error.clear();
-                persist(dir, &c)?;
-                *lib = c;
-                Ok(serde_json::json!({"ok":true}))
-            }
-            Command::CancelPublication { id, operation } => {
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).context("Own post not found")?;
-                let p = f
-                    .pending
-                    .as_ref()
-                    .filter(|p| p.id == operation)
-                    .context("Publication is no longer pending")?;
-                f.error = if p.signed.is_some() {
-                    "Publication canceled; announcements already sent cannot be withdrawn."
-                } else {
-                    "Publication canceled; draft preserved."
-                }
-                .into();
-                f.pending = None;
-                f.active = false;
-                f.state = "Canceled".into();
-                persist(dir, &c)?;
-                *lib = c;
-                if let Some(r) = self.running.get(&id).filter(|r| r.operation == operation) {
-                    r.cancel.store(true, Ordering::Release);
-                }
-                self.clear_secret(operation);
-                Ok(serde_json::json!({"ok":true}))
+                Ok(transition.reply)
             }
         }
     }
     fn phase(&mut self, id: &str, operation: u64, state: String) -> Result<()> {
         if !self.current(id, operation) {
-            bail!("Publication canceled or replaced")
+            bail!("Publication canceled or replaced");
         }
-        let mut c = self.lib.clone();
-        let f = c.posts.get_mut(id).unwrap();
-        let p = f.pending.as_mut().unwrap();
-        p.phase = state.clone();
-        p.retry_at = None;
-        f.state = if p.signed.is_some() {
-            "Publication pending".into()
-        } else {
-            state
-        };
-        f.error.clear();
-        self.commit(c)
+        self.commit(feedtorrent_core::publishing::phase(
+            &self.lib, id, operation, state,
+        )?)
     }
     fn signed(
         &mut self,
@@ -737,32 +340,11 @@ impl Manager {
         hashes: Vec<String>,
     ) -> Result<()> {
         if !self.current(id, operation) {
-            bail!("Publication canceled or replaced")
+            bail!("Publication canceled or replaced");
         }
-        let mut c = self.lib.clone();
-        let f = c.posts.get_mut(id).unwrap();
-        if f.published.is_none() {
-            f.published = confirmed(f);
-        }
-        let p = f.pending.as_mut().unwrap();
-        let key = bep46::parse_magnet(&f.magnet)?;
-        let verified = record.verify(&key)?;
-        if let Some(previous) = &f.record {
-            select_mutable(Some(&previous.verify(&key)?), verified)?;
-        }
-        p.signed = Some(record.clone());
-        p.pages = pages.clone();
-        p.phase = "Publishing".into();
-        f.record = Some(record);
-        f.signed_revision = p.revision;
-        f.pages = pages;
-        for h in hashes {
-            if !f.history.contains(&h) {
-                f.history.push(h);
-            }
-        }
-        f.state = "Publication pending".into();
-        self.commit(c)
+        self.commit(feedtorrent_core::publishing::signed(
+            &self.lib, id, operation, record, pages, hashes,
+        )?)
     }
     fn finished(
         &mut self,
@@ -788,106 +370,69 @@ impl Manager {
             self.clear_secret(operation);
             return;
         }
-        let mut c = self.lib.clone();
-        let f = c.posts.get_mut(&id).unwrap();
-        let p = f.pending.as_mut().unwrap();
-        match result {
-            Ok(_) => {
-                if let Some(record) = &p.signed {
-                    f.published_sequence = Some(record.sequence);
+        let credentials = self
+            .secrets
+            .get(&operation)
+            .is_some_and(|s| s.lock().is_ok_and(|s| s.is_some()));
+        let outcome = feedtorrent_core::publishing::finished(
+            &self.lib,
+            id.clone(),
+            operation,
+            result.map_err(|e| feedtorrent_core::publishing::Failure {
+                transient: e.transient,
+                message: e.message,
+            }),
+            credentials,
+            now_ms(),
+            self.retry_delay.as_millis().try_into().unwrap_or(u64::MAX),
+        );
+        match outcome {
+            Ok(outcome) => {
+                if outcome.renew_at.is_some() {
+                    self.renewals.insert(
+                        id,
+                        Instant::now()
+                            + Duration::from_millis(feedtorrent_core::publishing::RENEW_AFTER_MS),
+                    );
                 }
-                // Only an acknowledged operation becomes the reader's publication.
-                if let Some(record) = &p.signed {
-                    if let Ok(key) = bep46::parse_magnet(&f.magnet) {
-                        if let Some(pointer) = record
-                            .verify(&key)
-                            .ok()
-                            .and_then(|r| TorrentPointer::from_record(&key, r).ok())
-                        {
-                            let root = hex(&pointer.infohash());
-                            if p.pages.values().any(|page| page.hash == root) {
-                                f.published = Some(Published {
-                                    root,
-                                    pages: p.pages.clone(),
-                                });
-                            }
-                        }
-                    }
+                if let Err(e) = self.commit(outcome.library) {
+                    self.error = format!("Publishing persistence: {e:#}");
                 }
-                f.published_revision = p.revision;
-                f.pending = None;
-                f.state = "Published".into();
-                f.error.clear();
-                self.renewals
-                    .insert(id, Instant::now() + Duration::from_secs(900));
-            }
-            Err(error) => {
-                let credentials = self
-                    .secrets
-                    .get(&operation)
-                    .is_some_and(|s| s.lock().is_ok_and(|s| s.is_some()));
-                if error.transient && (p.signed.is_some() || credentials) {
-                    p.phase = "Retrying".into();
-                    p.retry_at = Some(now_ms().saturating_add(
-                        self.retry_delay.as_millis().try_into().unwrap_or(u64::MAX),
-                    ));
-                    f.state = "Publication pending".into();
-                    f.error = error.message;
-                } else {
-                    f.pending = None;
-                    f.active = false;
-                    f.state = "Error".into();
-                    f.error = error.message;
+                if outcome.complete {
+                    self.clear_secret(operation);
                 }
             }
-        }
-        let finished = f.pending.is_none();
-        if let Err(e) = self.commit(c) {
-            self.error = format!("Publishing persistence: {e:#}");
-        }
-        if finished {
-            self.clear_secret(operation);
+            Err(e) => self.error = format!("Publishing transition: {e:#}"),
         }
     }
     fn pump(&mut self) -> Result<()> {
         if self.stopping || self.disabled.is_some() || !self.error.is_empty() {
             return Ok(());
         }
-        while self.running.len() < 2 {
-            let ready = self
-                .lib
-                .posts
-                .values()
-                .filter(|f| !self.running.contains_key(&f.id))
-                .filter_map(|f| {
-                    f.pending
-                        .as_ref()
-                        .filter(|p| p.retry_at.is_none_or(|at| at <= now_ms()))
-                        .map(|p| (p.id, f.id.clone()))
-                })
-                .min();
-            let id = if let Some((_, id)) = ready {
+        while self.running.len() < feedtorrent_core::publishing::MAX_PARALLEL_PUBLICATIONS {
+            let ready = feedtorrent_core::publishing::next_job(
+                &self.lib,
+                &self.running.keys().cloned().collect(),
+                now_ms(),
+            );
+            let id = if let Some(id) = ready {
                 id
             } else {
                 if self.update_waiting {
                     break;
                 }
-                let renewal = self
+                let due = self
                     .lib
                     .posts
-                    .values()
-                    .find(|f| {
-                        f.active
-                            && f.pending.is_none()
-                            && f.state == "Published"
-                            && f.record.is_some()
-                            && !self.running.contains_key(&f.id)
-                            && self
-                                .renewals
-                                .get(&f.id)
-                                .is_none_or(|t| *t <= Instant::now())
-                    })
-                    .map(|f| f.id.clone());
+                    .keys()
+                    .filter(|id| self.renewals.get(*id).is_none_or(|t| *t <= Instant::now()))
+                    .cloned()
+                    .collect();
+                let renewal = feedtorrent_core::publishing::next_renewal(
+                    &self.lib,
+                    &self.running.keys().cloned().collect(),
+                    &due,
+                );
                 let Some(id) = renewal else { break };
                 let mut c = self.lib.clone();
                 let operation = allocate(&mut c)?;
@@ -897,11 +442,9 @@ impl Manager {
                 self.commit(c)?;
                 id
             };
-            let mut c = self.lib.clone();
-            let f = c.posts.get_mut(&id).unwrap();
-            let p = f.pending.as_mut().unwrap();
-            p.retry_at = None;
-            p.phase = "Preparing".into();
+            let c = feedtorrent_core::publishing::preparing(&self.lib, &id)?;
+            let f = c.posts.get(&id).unwrap();
+            let p = f.pending.as_ref().unwrap();
             let p = p.clone();
             let f = f.clone();
             self.commit(c)?;

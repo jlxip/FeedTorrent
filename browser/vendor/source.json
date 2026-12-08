@@ -1,0 +1,52 @@
+{
+  "sources": [
+    {
+      "package": "@thaunknown/simple-peer",
+      "version": "10.1.2",
+      "module": "lite.js",
+      "upstream_sha256": "88001fe0bab1593ca4cd78170697ef33023aac092a580375e878c2062eaea944",
+      "local": "peer.js",
+      "repository": {
+        "type": "git",
+        "url": "git://github.com/thaunknown/simple-peer.git"
+      },
+      "license": "MIT"
+    },
+    {
+      "package": "bittorrent-tracker",
+      "version": "11.2.3",
+      "module": "lib/client/websocket-tracker.js",
+      "upstream_sha256": "a31f8b36d2b52de86f399b54381c58ac248341fc1fed6733302a5ddb03135718",
+      "local": "tracker.js",
+      "repository": {
+        "type": "git",
+        "url": "git://github.com/webtorrent/bittorrent-tracker.git"
+      },
+      "license": "MIT"
+    },
+    {
+      "package": "webtorrent",
+      "version": "3.0.21",
+      "module": "lib/torrent.js",
+      "upstream_sha256": "1d845c588874d0288cfe0a7f6076ed1ebda5c6409a159f48cd47c1e9561cefc9",
+      "local": "torrent.js",
+      "repository": {
+        "type": "git",
+        "url": "git://github.com/webtorrent/webtorrent.git"
+      },
+      "license": "MIT"
+    },
+    {
+      "package": "ut_metadata",
+      "version": "5.0.1",
+      "module": "index.js",
+      "upstream_sha256": "22d327c14e29ae6649e669eef5594139bfe3d00e5e54c88b402086ac2ea8f9c5",
+      "local": "metadata.js",
+      "repository": {
+        "type": "git",
+        "url": "git://github.com/webtorrent/ut_metadata.git"
+      },
+      "license": "MIT"
+    }
+  ]
+}

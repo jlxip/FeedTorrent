@@ -1,0 +1,83 @@
+import type {Command,Snapshot,Capabilities} from './types.js';
+import type {Draft} from './creation.js';
+import type {ImportOwner} from './file-imports.js';
+export interface AppEvents extends EventTarget {onerror: ((event:Event)=>void)|null;close:()=>void;}
+export type PublishingCommand=
+ |{action:'create_key';password:string;confirmation:string}
+ |{action:'change_password';old:string;password:string;confirmation:string}
+ |{action:'create_post';title:string}
+ |{action:'create_from_draft';token:string;draft:Draft;password:string;confirmation:string}
+ |{action:'get_post'|'remove_post';id:string}
+ |{action:'save_draft';id:string;revision:number;draft:Draft}
+ |{action:'publish';id:string;revision:number;password:string}
+ |{action:'retry_publication'|'cancel_publication';id:string;operation:number}
+ |{action:'set_active';id:string;active:boolean}
+ |{action:'inspect_entry';id:string;page:number;infohash:string}
+ |{action:'preview';body:string};
+export type CreationCommand=
+ |{action:'list'|'create_draft'}|{action:'get_draft';id:string}
+ |{action:'save_draft';id:string;revision:number;post:boolean;copy_files:boolean;draft:Draft}
+ |{action:'delete_draft'|'create_torrent';id:string;revision:number}
+ |{action:'cancel';id:string;operation:number}
+ |{action:'bind_post';id:string;revision:number;password:string;confirmation:string};
+export type ImageRef={kind:'image';context:'torrent';id:string;path:string}|{kind:'image';context:'own';id:string;path:string;page:number;revision:number};
+export type ResourceRef=ImageRef|{kind:'torrent';id:string}|{kind:'backup';full:boolean;token:string};
+export type AppOperation=
+ |{kind:'source_preview';uri:string}|{kind:'snapshot'}|{kind:'command';command:Command}|{kind:'publishing';command:PublishingCommand}|{kind:'creation';command:CreationCommand}
+ |{kind:'import_start';owner:ImportOwner;page:number;revision:number;files:{path:string[];size:number}[]}
+ |{kind:'import_commit'|'import_cancel';id:string}
+ |{kind:'backup_prepare';full:boolean}|{kind:'backup_import';file:Blob;password:string}
+ |{kind:'image_inspect';resource:ImageRef}
+ |{kind:'updates_query'}|{kind:'updates_command';command:object};
+export interface AppServices {
+  capabilities:Capabilities|null;
+  execute:<T=any>(operation:AppOperation,signal?:AbortSignal)=>Promise<T>;
+  events:()=>AppEvents;
+  asset:(resource:ResourceRef)=>Promise<string>;
+  resource:(resource:ResourceRef)=>Promise<Blob>;
+  upload:(id:string,index:number,file:File,signal:AbortSignal,progress:(done:number)=>void)=>Promise<void>;
+  storage:()=>Promise<{usage?:number;quota?:number}|null>;
+}
+declare global {interface Window {feedtorrentServices?:AppServices;}}
+const json=async<T>(response:Response):Promise<T>=>{const value=await response.json();if(!response.ok)throw Error(value.error||`Request failed (${response.status})`);return value;};
+function resourcePath(resource:ResourceRef){switch(resource.kind){
+ case 'torrent':return './api/torrent?'+new URLSearchParams({id:resource.id});
+ case 'backup':return './api/publishing/backup?'+new URLSearchParams({full:String(resource.full),token:resource.token});
+ case 'image':{const params=new URLSearchParams({context:resource.context,id:resource.id,path:resource.path});if(resource.context==='own'){params.set('page',String(resource.page));params.set('revision',String(resource.revision));}return './api/image?'+params;}
+}}
+const native:AppServices={capabilities:null,
+ async execute<T>(op:AppOperation,signal?:AbortSignal):Promise<T>{
+  if(op.kind==='source_preview'){
+   const token=crypto.randomUUID().replaceAll('-','');
+   const cancel=()=>{void fetch('./api/source-preview/'+token,{method:'DELETE',keepalive:true}).catch(()=>{});};
+   if(signal?.aborted)throw signal.reason;
+   signal?.addEventListener('abort',cancel,{once:true});
+   try{return await json<T>(await fetch('./api/source-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,uri:op.uri}),signal}));}
+   finally{signal?.removeEventListener('abort',cancel);}
+  }
+  let path:string,init:RequestInit={signal};const post=(body:unknown)=>{init={...init,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};};
+  switch(op.kind){
+   case 'snapshot':{const snapshot=await json<Snapshot>(await fetch('./api/snapshot',init));native.capabilities=snapshot.capabilities;return snapshot as T;}
+   case 'command':path='./api/commands';post(op.command);break;
+   case 'publishing':path='./api/publishing';post(op.command);break;
+   case 'creation':path='./api/creation';post(op.command);break;
+   case 'import_start':{path='./api/file-imports';const {kind,...manifest}=op;post(manifest);break;}
+   case 'import_commit':path='./api/file-imports/'+encodeURIComponent(op.id)+'/commit';init.method='POST';break;
+   case 'import_cancel':path='./api/file-imports/'+encodeURIComponent(op.id);init.method='DELETE';break;
+   case 'backup_prepare':path='./api/publishing/backup?'+new URLSearchParams({full:String(op.full),prepare:'true'});break;
+   case 'backup_import':path='./api/publishing/import';init={...init,method:'POST',headers:{'Content-Type':'application/x-tar','X-FeedTorrent-Password':Array.from(new TextEncoder().encode(op.password),b=>b.toString(16).padStart(2,'0')).join('')},body:op.file};break;
+   case 'image_inspect':path=resourcePath(op.resource)+'&inspect=true';break;
+   case 'updates_query':path='./api/updates';init.cache='no-store';break;
+   case 'updates_command':path='./api/updates';post(op.command);break;
+  }return json<T>(await fetch(path,init));
+ },
+ events:()=>new EventSource('./api/events'),asset:resource=>Promise.resolve(resourcePath(resource)),resource:async resource=>{const response=await fetch(resourcePath(resource));if(!response.ok)throw Error((await response.json()).error||'Resource unavailable');return response.blob();},storage:()=>Promise.resolve(null),
+ upload:(id,index,file,signal,progress)=>new Promise((resolve,reject)=>{const xhr=new XMLHttpRequest();const abort=()=>xhr.abort(),finish=()=>signal.removeEventListener('abort',abort);if(signal.aborted){reject(signal.reason);return;}signal.addEventListener('abort',abort,{once:true});xhr.open('PUT',`./api/file-imports/${encodeURIComponent(id)}/${index}`);xhr.upload.onprogress=e=>progress(e.loaded);xhr.onload=()=>{finish();if(xhr.status>=200&&xhr.status<300)resolve();else{let message='Upload failed';try{message=JSON.parse(xhr.responseText).error||message;}catch{}reject(Error(message));}};xhr.onerror=()=>{finish();reject(Error('Upload disconnected'));};xhr.onabort=()=>{finish();reject(Error('Import cancelled'));};xhr.send(file);})
+};
+export const services=()=>window.feedtorrentServices||native;
+export const capabilities=()=>services().capabilities;
+export const execute=<T=any>(operation:AppOperation,signal?:AbortSignal)=>services().execute<T>(operation,signal);
+export const events=()=>services().events();
+export const assetURL=(resource:ResourceRef)=>services().asset(resource);
+export async function download(resource:ResourceRef,name:string){const url=await assetURL(resource),link=document.createElement('a');link.href=url;link.download=name;link.click();if(url.startsWith('blob:'))setTimeout(()=>URL.revokeObjectURL(url),1000);}
+export const initialize=async()=>{await execute<Snapshot>({kind:'snapshot'});};

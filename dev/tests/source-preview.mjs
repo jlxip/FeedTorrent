@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
+import {join} from 'node:path';
+import {mkdir,readdir,readFile} from 'node:fs/promises';
+import {postFixture,magnet} from './post-fixtures.mjs';
+import {temporary,startApp,cleanup,wait,seed} from './helpers.mjs';
+const root=await temporary(),probeRoot=join(root,'probes');await mkdir(probeRoot);let app,fx,privateSeed;
+const token=()=>randomBytes(16).toString('hex');
+const preview=(uri,t=token())=>app.api('/api/source-preview',{uri,token:t});
+const inventory=async()=>{const result={};for(const file of await readdir(join(root,'app/state'))){if(/^(transfers|posts|publishing).*json$/.test(file))result[file]=await readFile(join(root,'app/state',file),'utf8');}return result;};
+try{
+ fx=await postFixture(root);app=await startApp(join(root,'app'),['--dht-bootstrap',fx.bootstrap],{env:{...process.env,TMPDIR:probeRoot}});
+ const before=await inventory(),tempBefore=(await readdir(probeRoot)).filter(n=>n.startsWith('feedtorrent-preview-')).sort();
+ assert.deepEqual(await preview(fx.postMagnet+'&dn=Wrong'),{title:'Reading list'});
+ assert.equal(fx.head.requests,0);assert.equal(fx.contentRequests,0);
+ const source=magnet(fx.content.id)+'&dn=Wrong&tr='+encodeURIComponent(fx.tr.http);
+ assert.deepEqual(await preview(source),{title:'source'});assert.equal(fx.contentRequests,0);
+ assert.deepEqual((await app.api()).transfers,[]);assert.deepEqual((await app.api()).posts,[]);assert.deepEqual(await inventory(),before);
+ console.log('PASS real post and torrent title, no payload requests, no persistent application changes');
+ privateSeed=await seed(join(root,'private'),[19001],{private:true,tracker:true,announce:[fx.tr.http]});let privateRequests=0;privateSeed.torrent.on('wire',w=>w.on('request',()=>privateRequests++));
+ await assert.rejects(()=>preview(magnet(privateSeed.id)+'&tr='+encodeURIComponent(fx.tr.http)),/Private/);assert.equal(privateRequests,0);
+ const jobs=Array.from({length:4},()=>({token:token()}));for(const job of jobs)job.promise=preview(magnet('9'.repeat(40)),job.token).catch(e=>e);
+ await wait(async()=>(await readdir(probeRoot)).filter(n=>n.startsWith('feedtorrent-preview-')).length===tempBefore.length+4,'preview slots active');
+ await assert.rejects(()=>preview(source),/busy/);
+ for(const job of jobs)await fetch(app.url+'/api/source-preview/'+job.token,{method:'DELETE',headers:{Cookie:app.cookie,Origin:app.url}});
+ for(const result of await Promise.all(jobs.map(j=>j.promise)))assert.match(result.message,/canceled/);
+ await wait(async()=>JSON.stringify((await readdir(probeRoot)).filter(n=>n.startsWith('feedtorrent-preview-')).sort())===JSON.stringify(tempBefore),'preview cleanup');
+ assert.deepEqual(await preview(source),{title:'source'});assert.deepEqual(await inventory(),before);
+ console.log('PASS private metadata, bounded concurrent probes, cancellation and cleanup, slot reuse');
+ const canceledFirst=token();await fetch(app.url+'/api/source-preview/'+canceledFirst,{method:'DELETE',headers:{Cookie:app.cookie,Origin:app.url}});await assert.rejects(()=>preview(source,canceledFirst),/canceled/);
+ const started=Date.now();await assert.rejects(()=>preview(magnet('9'.repeat(40))),/unavailable/);assert(Date.now()-started<35000);
+ await wait(async()=>JSON.stringify((await readdir(probeRoot)).filter(n=>n.startsWith('feedtorrent-preview-')).sort())===JSON.stringify(tempBefore),'timeout cleanup');
+ assert.deepEqual(await inventory(),before);console.log('PASS 30-second timeout, no persisted state or leaked probe directories');
+}finally{await cleanup(root,privateSeed,app,fx);}

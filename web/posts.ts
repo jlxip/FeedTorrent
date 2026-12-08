@@ -1,3 +1,6 @@
+import {capabilities} from './services.js';
+import {SourcePreview} from './source-preview.js';
+import {navigateFromMagnet} from './magnet-url.js';
 import {ReadingVersion,withQuery} from './post-version.js';
 import {torrentImages} from './images.js';
 import type {MarkdownNode} from "./markdown.js";
@@ -66,10 +69,12 @@ export class PostsUI {
   private copying = false;
   private linkedExisting: ((source:InspectedSource)=>Promise<string|null>)|null = null;
   private followRequest = 0;
+  private preview:SourcePreview;
   private submitting = false;
   private loading = false;
   private draft = emptyPostDraft();
   constructor(private host: Host) {
+    this.preview=new SourcePreview($<HTMLInputElement>('post-magnet'),$('post-preview'),$<HTMLDialogElement>('post-dialog'));
     this.content=new ContentPage(this.reader,host);
     this.version=new ReadingVersion(c=>this.host.call(c,false),()=>this.render(this.state,this.connected));
     this.localHistory=new PostHistory((c,refresh)=>this.host.call(c,refresh),$('post-history') as HTMLDetailsElement);this.reader.header.mountStatus($('catalog-status'));
@@ -90,7 +95,7 @@ export class PostsUI {
     // Keep unsent edits independently of which dismissal method is used.
     $('post-form').addEventListener('input', () => this.saveDraft());
     $('post-form').addEventListener('change', () => this.saveDraft());
-    $('post-dialog').addEventListener('close',()=>{this.linkedExisting=null;++this.followRequest;});
+    $('post-dialog').addEventListener('close',()=>{if(!$<HTMLDialogElement>('post-dialog').open){this.linkedExisting=null;++this.followRequest;}});
     window.addEventListener('hashchange', () => {
       if(this.linkedExisting)$<HTMLDialogElement>('post-dialog').close();
       this.render(this.state,this.connected);
@@ -123,6 +128,7 @@ export class PostsUI {
     $<HTMLInputElement>('post-magnet').readOnly = false;
     $<HTMLDialogElement>('post-dialog').showModal();
     $<HTMLInputElement>('post-magnet').focus();
+    this.preview.update();
   }
   private fill(uri: string, c: PostConfig) {
     $<HTMLInputElement>('post-magnet').value = uri;
@@ -167,7 +173,7 @@ export class PostsUI {
         if(route){
           this.draft=emptyPostDraft();this.fillDraft(this.draft);
           $<HTMLDialogElement>('post-dialog').close();
-          location.hash=route;
+          navigateFromMagnet(route);
           return;
         }
       }
@@ -179,7 +185,7 @@ export class PostsUI {
       this.fillDraft(this.draft);
       $<HTMLDialogElement>('post-dialog').close();
       this.signature = '';
-      location.hash = `#/posts/${id}`;
+      navigateFromMagnet(`#/posts/${id}`);
     } catch (e) {
       $('follow-error').textContent = String(e);
       if (/BEP 46|InvalidMagnet|InvalidKey|magnet link|infohash/i.test(String(e))) $('post-magnet').setAttribute('aria-invalid', 'true');
@@ -363,7 +369,7 @@ export class PostsUI {
       item.label=registered?undefined:'Download';item.actionDisabled=!this.connected||!this.page?.catalog.ready||this.busy.has(e.index);item.action=()=>void this.download(e);
     }
     else if(e.post_magnet){item.label='Follow post';item.action=()=>this.follow(e.post_magnet!);}
-    else if(e.kind==='file'){item.label='Show in Folder';item.action=()=>void this.run({type:'reveal_entry',catalog:this.catalogId,index:e.index});}
+    else if(e.kind==='file'){item.label=capabilities()?.file_action==='download'?'Download file':'Show in Folder';item.action=()=>void this.run({type:'reveal_entry',catalog:this.catalogId,index:e.index});}
     return item;
   }
   private downloadContent(id:string,c:Command){return this.host.download?this.host.download(id,c):this.host.call(c);}

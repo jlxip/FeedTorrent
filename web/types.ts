@@ -2,6 +2,7 @@ import type {PublishingState} from "./publishing.js";
 export interface OrganizationNode {key:string;parent:string|null;archived:boolean;}
 export interface ImagePreferences {automatic:boolean;posts:Record<string,'always'|'ask'>;}
 export interface Settings {
+  browser_gateways?:string[];
   dht_gateway: {enabled:boolean;listen:string;allow_publish:boolean};
   download_dir: string;
   peer_port: number;
@@ -51,7 +52,11 @@ export interface Cleanup {id:number;target:RemovalTarget|{kind:'mirror';id:strin
 export interface LibraryPost {post_kind:'own'|'followed';id:string;name:string;representative:string|null;catalog_ids:string[];state:string;error:string;}
 export interface PostVersion {id:string;name:string;total:number;created_at:number|null;updated_at:number|null;state:string;error:string;ready:boolean;pinned:boolean;}
 export interface PostHistoryData {post_kind:'own'|'followed';id:string;versions:PostVersion[];}
+export interface Capabilities {mirror:boolean;private_torrents:boolean;external_files:boolean;file_action:'reveal'|'download';full_backup:boolean;seed_setting:boolean;peer_port:boolean;download_directory:boolean;gateway_server:boolean;gateway_client:boolean;application_update:boolean;}
 export interface Snapshot {
+  initial_post?:string|null;
+  application_version:string;
+  capabilities:Capabilities;
   dht_gateway?: {running:boolean;listen:string;error:string};
   library_posts:LibraryPost[];
   image_preferences:ImagePreferences;
@@ -80,7 +85,7 @@ export interface ContentData {
   body_state:'metadata'|'absent'|'pending'|'ready'|'error';body_error:string;error:string;
   source?:number[];source_uri?:string;source_index?:number;previous?:string|null;archive?:string|null;
 }
-export type Command = {type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
+export type Command = {type:'take_initial_post'}|{type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
   type: 'add_magnet';
   uri: string;
   origin?:SourceOrigin

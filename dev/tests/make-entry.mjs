@@ -30,12 +30,12 @@ try {
   await copyFile("dev/scripts/test-ports.mjs",join(project,"dev/scripts/test-ports-real.mjs"));
   await writeFile(join(project,"dev/scripts/test-ports.mjs"),`import{appendFileSync}from"node:fs";import{needsPorts}from"./test-ports-real.mjs";const a=process.argv.slice(2),words=f=>(a[a.indexOf(f)+1]||'').trim().split(/\\s+/);if(needsPorts(words('--goals'),words('--native-suites'))){appendFileSync(process.env.BUILD_LOG,"port-check\\n");if(process.env.PORT_CHECK_RESULT){console.error("Close any open FeedTorrent instances");process.exit(1)}}\n`);
   await copyFile("dev/tests/runtime.mjs",join(project,"dev/tests/runtime.mjs"));
-  await writeFile(join(project,"dev/scripts/ui.mjs"),"import{appendFileSync}from\"node:fs\";appendFileSync(process.env.BUILD_LOG,\"ui:\"+process.argv.slice(2).join(\" \")+\"\\n\");\n");
+  await writeFile(join(project,"dev/scripts/ui.mjs"),'import{appendFileSync,existsSync}from"node:fs";if(!existsSync("dist/browser/index.html"))throw Error("Static browser client missing before UI tests");appendFileSync(process.env.BUILD_LOG,"ui:"+process.argv.slice(2).join(" ")+"\\n");\n');
   await writeFile(join(project,"dev/scripts/test-deps.sh"),"#!/bin/sh\nprintf \"test-deps\\n\" >> \"$BUILD_LOG\"\n");
   const suiteList=(await readFile(join(project,"Makefile"),"utf8")).match(/^ALL_NATIVE_SUITES[ \t]*=[ \t]*(.+)$/m);
   assert(suiteList,"Makefile must define ALL_NATIVE_SUITES");
   const suites=suiteList[1].trim().split(/\s+/);
-  for(const name of [...suites,"make-entry","desktop","bep-consumer","posts-consumer"])
+  for(const name of [...suites,"make-entry","desktop","bep-consumer","posts-consumer","core-conformance","browser"])
     await writeFile(join(project,"dev/tests",name+".mjs"),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:'+name+'\\n");\n');
   await writeFile(join(project,'dev/tests/validation-env.py'),'print("validation fixture")\n');
   await writeFile(join(project,'dev/tests/promote.py'),'print("promotion fixture")\n');
@@ -63,6 +63,9 @@ if [ "$1" = build ]; then
   chmod +x target/release/feedtorrent
 fi
 `, {mode:0o755});
+  await writeFile(join(project,'dev/scripts/browser.mjs'),'import{appendFileSync,mkdirSync,writeFileSync,existsSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"web-build\\n");if(existsSync(".runtime/fail-web"))process.exit(19);mkdirSync("dist/browser",{recursive:true});writeFileSync("dist/browser/index.html","web");\n');
+  await writeFile(join(project,'dev/scripts/runweb.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"runweb:"+process.argv.slice(2).join(" ")+"\\n");\n');
+  await writeFile(join(project,'dev/tests/runweb.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:runweb\\n");\n');
   const make = (args, cwd=project) => execFileSync("make",args,{cwd,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]});
   const calls = async () => (await readFile(log,"utf8")).trim().split("\n");
   const count = async prefix => (await calls()).filter(x=>x.startsWith(prefix)).length;
@@ -106,10 +109,10 @@ fi
   await age("web/dist/.ready");
   const ready=await stamp("web/dist/.ready");
   await writeFile(join(project,"web/main.ts"),'not valid TypeScript ???');
-  assert.throws(()=>make(["web"]));
+  assert.throws(()=>make(["web-assets"]));
   assert.deepEqual(await readFile(join(project,"web/dist/main.js")),original); assert.equal(await stamp("web/dist/.ready"),ready);
   assert(!(await readdir(join(project,".tools"))).some(x=>x.startsWith("web.")));
-  await writeFile(join(project,"web/main.ts"),"export const value = 2;\n"); make(["web"]);
+  await writeFile(join(project,"web/main.ts"),"export const value = 2;\n"); make(["web-assets"]);
   assert.notDeepEqual(await readFile(join(project,"web/dist/main.js")),original);
   await writeFile(join(project,".runtime/fail-cargo"),"");const licenses=await count("licenses");
   assert.throws(()=>make(["run"]));assert.equal(await count("licenses"),licenses);
@@ -124,7 +127,7 @@ fi
   await utimes(join(project,"web/dist/.ready"),new Date(2000000),new Date(2000000));
   const missingReady=await stamp("web/dist/.ready"),current=await readFile(join(project,"web/dist/main.js"));
   await rm(join(project,"web/vendor/lucide-0.468.0.min.js"));
-  assert.throws(()=>make(["web"]));
+  assert.throws(()=>make(["web-assets"]));
   assert.equal(await stamp("web/dist/.ready"),missingReady);assert.deepEqual(await readFile(join(project,"web/dist/main.js")),current);
   await writeFile(join(project,"web/vendor/lucide-0.468.0.min.js"),"lucide-0.468.0.min.js");
   for(const path of ["downloads","dist/pkg",".runtime/state"]){await mkdir(join(project,path),{recursive:true});await writeFile(join(project,path,"keep"),"keep");}
@@ -155,8 +158,21 @@ fi
   assert.equal(await count("cargo:test"),0);
   assert.throws(()=>make(["test-integration","NATIVE_SUITES="]));
   assert.throws(()=>make(["test-integration","NATIVE_SUITES=bep46"]));
+  await rm(join(project,"dist/browser"),{recursive:true,force:true});
   await writeFile(log,"");make(["test-ui","UI_ARGS=version.spec.ts --project=chrome"]);
   assert((await calls()).includes("ui:version.spec.ts --project=chrome"));assert.equal(await count("cargo:test"),0);
+  assert.equal(await count("web-build"),1,"a fresh UI invocation prepares its static browser client");
+  assert((await calls()).indexOf("web-build")<(await calls()).indexOf("ui:version.spec.ts --project=chrome"));
+  await rm(join(project,"dist/browser"),{recursive:true,force:true});await writeFile(log,"");
+  make(["host-ui","UI_ARGS=first-run.spec.ts --project=webkit"]);
+  assert.equal(await count("web-build"),process.platform==="openbsd"?0:1,"default UI entry prepares browser assets only on browser-capable hosts");
+  await writeFile(join(bin,"uname"),'#!/bin/sh\nprintf "OpenBSD\\n"\n',{mode:0o755});
+  await rm(join(project,"dist/browser"),{recursive:true,force:true});await writeFile(log,"");make(["host-ui"]);
+  assert.equal(await count("web-build"),0,"OpenBSD keeps native validation without requiring WASM");assert.equal(await count("ui:"),0);
+  await rm(join(bin,"uname"));
+  await writeFile(join(project,".runtime/fail-web"),"");await writeFile(log,"");
+  assert.throws(()=>make(["test-ui"]));assert.equal(await count("ui:"),0,"a failed browser build cannot run UI tests");
+  await rm(join(project,".runtime/fail-web"));
   await writeFile(log,"");make(["test"]);
   assert.equal((await calls())[0],"port-check");assert.equal(await count("port-check"),1);
   assert((await calls()).includes("cargo:test --locked --workspace"));
@@ -178,6 +194,12 @@ fi
   await writeFile(join(mirror,"source.txt"),"one");const managedHash=sourceHash(mirror);
   await writeFile(join(mirror,"not-a-source.bin"),Buffer.alloc(4096));assert.equal(sourceHash(mirror),managedHash);
   await writeFile(join(mirror,"source.txt"),"two");assert.notEqual(sourceHash(mirror),managedHash);
+  await writeFile(log,"");make(["-j2","web","browser","runweb","ARGS=--no-open --port 8081"]);
+  assert.deepEqual(await calls(),["web-build","runweb:--no-open --port 8081"],"web targets share one browser build without native compilation");
+  assert.equal(await readFile(join(project,"dist/browser/index.html"),"utf8"),"web");
+  await writeFile(log,"");await writeFile(join(project,".runtime/fail-web"),"");assert.throws(()=>make(["runweb"]));assert.deepEqual(await calls(),["web-build"],"a failed browser build must not launch its server");await rm(join(project,".runtime/fail-web"));
+  assert.throws(()=>make(["-f",join(project,"Makefile"),"web"],elsewhere));
+  console.log("PASS web make: browser build and compatibility alias, shared parallel preparation, runweb ARGS, no native dependency and failure propagation");
   console.log("PASS source identity: real edits, ignored data and managed non-Git mirror");
   console.log("PASS focused make: default/full suites, filters, empty/unknown selection, shared preparation and failure propagation");
   console.log("PASS native make: default, incremental invalidation, unchanged output dates, parallel shared goals, ARGS/jobs, failure propagation, clean/rebuild and wrong-CWD safety");

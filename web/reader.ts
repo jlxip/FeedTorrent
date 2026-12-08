@@ -103,7 +103,7 @@ export class Reader {
       this.dateRow.append(group);
     };
     if(!this.dateRow.hidden){field('Created',created);
-      if(updated!==null||value?.last_published){const dot=node('span','·');dot.setAttribute('aria-hidden','true');this.dateRow.append(dot);field('Updated',updated);}
+      if((updated!==null||value?.last_published)&&(created===null||updated!==created)){const dot=node('span','·');dot.setAttribute('aria-hidden','true');this.dateRow.append(dot);field('Updated',updated);}
       if(value?.last_published){const badge=node('span','Last published version','badge');badge.dataset.variant='secondary';this.dateRow.append(badge);}
     }
   }

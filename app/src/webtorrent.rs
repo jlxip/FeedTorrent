@@ -1,66 +1,8 @@
 use crate::{Result, Settings};
-use anyhow::{bail, Context};
-use axum::http::Uri;
 
-pub fn default_trackers() -> Vec<String> {
-    [
-        "wss://tracker.btorrent.xyz",
-        "wss://tracker.openwebtorrent.com",
-        "wss://tracker.webtorrent.dev",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
-}
-pub fn default_stun() -> String {
-    "stun.l.google.com:19302".into()
-}
-
+pub use feedtorrent_core::settings::{default_stun, default_trackers};
 pub fn validate(settings: &mut Settings) -> Result<()> {
-    if settings.webtorrent_trackers.len() > 32 {
-        bail!("Use at most 32 WebRTC trackers");
-    }
-    let mut trackers = Vec::new();
-    for value in &settings.webtorrent_trackers {
-        let value = value.trim();
-        let uri: Uri = value.parse().context("Enter a valid wss:// tracker URL")?;
-        if value.contains('#')
-            || value.len() > 2048
-            || uri.scheme_str() != Some("wss")
-            || uri.host().is_none_or(str::is_empty)
-            || uri.authority().is_some_and(|a| {
-                a.as_str().contains('@')
-                    || (a.as_str() != uri.host().unwrap_or_default() && uri.port_u16().is_none())
-            })
-            || value.chars().any(char::is_whitespace)
-        {
-            bail!("Enter a valid wss:// tracker URL");
-        }
-        if !trackers.iter().any(|t| t == value) {
-            trackers.push(value.to_owned());
-        }
-    }
-    let stun = settings.webtorrent_stun_server.trim();
-    if !stun.is_empty() {
-        let uri: Uri = format!("http://{stun}")
-            .parse()
-            .context("Enter a STUN server as host:port")?;
-        if stun.len() > 253
-            || uri.host().is_none_or(str::is_empty)
-            || uri.port_u16().is_none_or(|p| p == 0)
-            || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || stun.contains('/')
-            || stun.contains('#')
-            || stun.chars().any(char::is_whitespace)
-        {
-            bail!("Enter a STUN server as host:port");
-        }
-    }
-    settings.webtorrent_trackers = trackers;
-    settings.webtorrent_stun_server = stun.to_owned();
-    Ok(())
+    settings.validate(&feedtorrent_core::capabilities::Capabilities::native())
 }
 
 #[cfg(test)]

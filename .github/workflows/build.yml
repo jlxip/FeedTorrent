@@ -88,6 +88,9 @@ jobs:
           key: ${{ steps.native-key.outputs.key }}
       - name: Validate and package
         run: sh dev/ci/run.sh
+      - name: Validate portable application core
+        if: runner.os == 'Linux'
+        run: node dev/tests/core-conformance.mjs
       - name: Upload native-validated package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -102,9 +105,13 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diagnostics-${{ matrix.target }}
-          path: .runtime/tests/
+          path: |
+            .runtime/tests/
+            .runtime/browser-527-*/results.json
+            .runtime/browser-527-*/*-failure-*.png
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
 
   linux-ui-build:
     name: linux-ui-build
@@ -161,6 +168,17 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           make build
           sha256sum target/release/feedtorrent > target/release/feedtorrent.sha256
+      - name: Build static browser client
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          make web
+      - name: Share static browser client
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-web-static
+          path: dist/browser/
+          if-no-files-found: error
+          retention-days: 14
       - name: Share UI test binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -199,6 +217,11 @@ jobs:
         with:
           name: linux-ui-binary
           path: target/release
+      - name: Fetch static browser client
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-web-static
+          path: dist/browser
       - name: Verify UI test binary
         run: |
           sha256sum -c target/release/feedtorrent.sha256
@@ -206,17 +229,29 @@ jobs:
       - name: Prepare browser tests
         run: |
           make test-deps
-          node dev/node_modules/playwright/cli.js install --with-deps "$UI_BROWSER"
+          node dev/node_modules/playwright/cli.js install --with-deps chrome firefox webkit
       - name: Test browser interface
         run: node dev/scripts/ui.mjs "--project=$UI_BROWSER"
+      - name: Test static browser and native interoperability
+        run: |
+          case "$UI_BROWSER" in
+            chrome) export FEEDTORRENT_BROWSER_ENGINES=chromium FEEDTORRENT_BROWSER_NATIVE=1 ;;
+            *) export FEEDTORRENT_BROWSER_ENGINES="$UI_BROWSER" ;;
+          esac
+          FEEDTORRENT_BROWSER_EXTENDED=1 node dev/tests/browser.mjs
+          FEEDTORRENT_BROWSER_CROSS=1 node dev/tests/browser.mjs
       - name: Retain failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diagnostics-linux-ui-${{ matrix.browser }}
-          path: .runtime/tests/
+          path: |
+            .runtime/tests/
+            .runtime/browser-527-*/results.json
+            .runtime/browser-527-*/*-failure-*.png
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true
 
   linux-package:
     name: linux-package
@@ -315,6 +350,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diagnostics-openbsd-8.0-amd64
-          path: .runtime/tests/
+          path: |
+            .runtime/tests/
+            .runtime/browser-527-*/results.json
+            .runtime/browser-527-*/*-failure-*.png
           retention-days: 14
           if-no-files-found: ignore
+          include-hidden-files: true

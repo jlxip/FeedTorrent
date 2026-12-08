@@ -1,3 +1,4 @@
+import {capabilities} from './services.js';
 import {routeParts,withQuery,torrentLink} from './post-version.js';
 import {action} from './actions.js';
 import {PeerList} from './peers.js';
@@ -47,7 +48,7 @@ export class ContentHeader {
     this.toggle.id=prefix+'-toggle';this.toggle.dataset.size='icon-sm';this.toggle.classList.add('content-toggle');
     this.more.id=prefix+'-more';this.more.dataset.variant='ghost';this.more.dataset.size='icon-sm';this.more.setAttribute('aria-label','More torrent actions');this.more.setAttribute('aria-haspopup','menu');this.more.setAttribute('aria-expanded','false');this.more.append(glyph('more'));
     const pop=node('div','','content-popover'),items=node('div');pop.setAttribute('data-popover','');pop.setAttribute('aria-hidden','true');items.id=prefix+'-menu';items.setAttribute('role','menu');items.setAttribute('aria-labelledby',this.more.id);this.more.setAttribute('aria-controls',items.id);
-    this.folder.id=prefix+'-folder';this.remove.id=prefix+'-remove';
+    this.folder.hidden=capabilities()?.file_action==='download';this.folder.id=prefix+'-folder';this.remove.id=prefix+'-remove';
     for(const b of [this.folder,this.remove]){b.setAttribute('role','menuitem');b.type='button';}this.remove.dataset.variant='destructive';
     const pinRow=node('div','','pin-menu-row');pinRow.setAttribute('role','none');
     this.pin.id=prefix+'-pin';this.pin.setAttribute('role','menuitemcheckbox');this.pin.setAttribute('aria-checked','false');
@@ -220,9 +221,9 @@ export class ContentPage {
         if(e.infohash&&!o.state?.transfers.some(t=>t.id===e.infohash)&&!e.error){entry.label='Download';entry.actionDisabled=!o.connected||this.adding.has(e.infohash);entry.action=()=>void this.downloadEntry(e);}
       }
       else if(e.post_magnet){entry.label='Follow post';entry.disabled=!o.connected;entry.action=()=>this.host.follow?.(e.post_magnet!);}
-      else if(e.kind==='file'){entry.label='Show in Folder';entry.disabled=!o.connected;entry.action=()=>void this.run({type:'reveal_entry',catalog:o.id,index:e.index});}
+      else if(e.kind==='file'){entry.label=capabilities()?.file_action==='download'?'Download file':'Show in Folder';entry.disabled=!o.connected;entry.action=()=>void this.run({type:'reveal_entry',catalog:o.id,index:e.index});}
       return entry;
-    }):(d?.files||[]).map(f=>({key:String(f.index),name:f.name,kind:'file',size:f.length,label:t?'Show in Folder':undefined,disabled:!o.connected||!t||!f.ready,action:()=>void this.run({type:'reveal',id:o.id,file:f.index})}));
+    }):(d?.files||[]).map(f=>({key:String(f.index),name:f.name,kind:'file',size:f.length,label:t?(capabilities()?.file_action==='download'?'Download file':'Show in Folder'):undefined,disabled:!o.connected||!t||!f.ready,action:()=>void this.run({type:'reveal',id:o.id,file:f.index})}));
     this.reader.entries(entries,!!d&&d.body_state!=='pending'&&d.body_state!=='metadata');
     this.pager.hidden=!d||d.count<=100;this.range.textContent=d?.count?`${this.offset+1}–${this.offset+(d.entries?.length||0)} / ${d.count}`:'';
     this.previous.disabled=!o.connected||this.loading||!this.offset;this.next.disabled=!o.connected||this.loading||!d||this.offset+(d.entries?.length||0)>=d.count;

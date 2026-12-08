@@ -1,3 +1,4 @@
+import {execute,download,type PublishingCommand} from './services.js';
 import {settingsButton} from './reader.js';
 import {ownImages} from './images.js';
 import type {FilesEntry,SourceFile} from './creation.js';
@@ -23,6 +24,7 @@ export interface OwnPost {
   pending_revision: number | null;
   phase: string;
   next_retry_at: number | null;
+  availability?:{announced:boolean;local_seed:boolean;replicas:number|null};
 }
 export interface PublishingState {
   has_key: boolean;
@@ -67,17 +69,7 @@ function button(label: string, fn: () => void, variant = "default") {
   n.onclick = fn;
   return n;
 }
-async function api(command: unknown) {
-  const r = await fetch("./api/publishing", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(command),
-  });
-  const value = await r.json();
-  if (!r.ok)
-    throw Error(value.error || `Publishing request failed (${r.status})`);
-  return value;
-}
+async function api(command:PublishingCommand){return execute({kind:'publishing',command});}
 export class PublishingUI {
   private state: Snapshot | null = null;
   private connected = false;
@@ -222,19 +214,7 @@ export class PublishingUI {
         const file = $<HTMLInputElement>("own-import-file").files?.[0];
         if (!file) throw Error("Select a backup");
         const password = $<HTMLInputElement>("own-import-password").value;
-        const encoded = Array.from(new TextEncoder().encode(password))
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join("");
-        const r = await fetch("./api/publishing/import", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-tar",
-            "X-FeedTorrent-Password": encoded,
-          },
-          body: file,
-        });
-        const value = await r.json();
-        if (!r.ok) throw Error(value.error);
+        await execute({kind:'backup_import',file,password});
         this.sessions.clear();
         $("own-keys-status").textContent =
           "Backup restored; publishing disabled until you publish explicitly";
@@ -742,6 +722,7 @@ export class PublishingUI {
       details.push(`Signed Version ${f.sequence}`);
     if(f?.published_sequence!=null)details.push(`Published Version ${f.published_sequence}`);
     else if(f?.published_revision)details.push('Published Version unknown');
+    if(f?.availability){details.push(f.availability.announced?'DHT announcement acknowledged':'DHT announcement not acknowledged',f.availability.local_seed?'Sharing from this browser':'Not sharing from this browser',f.availability.replicas===null?'Remote replicas unknown':`${f.availability.replicas} remote replicas`);}
     if (f?.next_retry_at != null) details.push(`Next retry: ${new Date(f.next_retry_at).toLocaleTimeString()}`);
     if (problem || f?.error) details.push(problem || f!.error);
     indicator.dataset.state = color;
@@ -773,10 +754,8 @@ export class PublishingUI {
   private async export(full: boolean) {
     try {
       $('own-keys-status').textContent='Preparing backup…';
-      const r = await fetch(`./api/publishing/backup?full=${full}&prepare=true`);
-      const value=await r.json();if(!r.ok)throw Error(value.error);
-      const a=document.createElement('a');a.href=`./api/publishing/backup?full=${full}&token=${encodeURIComponent(value.token)}`;
-      a.download=full?'feedtorrent-publishing.tar':'feedtorrent-keys.tar';a.click();
+      const value=await execute({kind:'backup_prepare',full});
+      await download({kind:'backup',full,token:value.token},full?'feedtorrent-publishing.tar':'feedtorrent-keys.tar');
       $('own-keys-status').textContent='Backup ready';
     } catch (e) {
       $("own-keys-status").textContent = String(e);

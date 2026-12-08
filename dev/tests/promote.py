@@ -34,9 +34,9 @@ def jobs():
 
 
 def artifacts(number=1):
-    return [dict(id=number * 10 + i, name="feedtorrent-" + target, expired=False, size_in_bytes=100,
+    return [dict(id=number * 10 + i, name=name, expired=False, size_in_bytes=100,
                  expires_at="2026-01-15T00:00:00Z", workflow_run=dict(id=number, head_sha=COMMIT))
-            for i, target in enumerate(p.TARGETS)]
+            for i, name in enumerate([*("feedtorrent-" + t for t in p.TARGETS), "linux-web-static"])]
 
 
 class Selection(unittest.TestCase):
@@ -63,6 +63,7 @@ class Selection(unittest.TestCase):
         result = self.select(artifact_list=artifacts() + [dict(name="candidate-linux-amd64")])
         self.assertEqual(result["run_id"], 1)
         self.assertEqual(result["artifact_ids"], [10, 11, 12])
+        self.assertEqual(result["web_artifact_id"], 13)
 
     def test_wrong_commit_repo_event_branch_workflow_and_non_success_are_ineligible(self):
         for change in [dict(head_sha=OTHER), dict(head_branch="feature"), dict(event="workflow_dispatch"),
@@ -86,10 +87,11 @@ class Selection(unittest.TestCase):
     def test_expired_missing_empty_duplicate_or_different_commit_artifacts_rejected(self):
         for change in [dict(expired=True), dict(size_in_bytes=0), dict(expires_at="2025-12-31T00:00:00Z"),
                        dict(workflow_run=dict(id=2, head_sha=COMMIT)), dict(workflow_run=dict(id=1, head_sha=OTHER))]:
-            changed = artifacts()
-            changed[1].update(change)
-            with self.subTest(change=change), self.assertRaises(RuntimeError):
-                self.select(artifact_list=changed)
+            for index in [1, 3]:
+                changed = artifacts()
+                changed[index].update(change)
+                with self.subTest(change=change, index=index), self.assertRaises(RuntimeError):
+                    self.select(artifact_list=changed)
         for changed in [artifacts()[:-1], artifacts() + [artifacts()[0]]]:
             with self.assertRaises(RuntimeError):
                 self.select(artifact_list=changed)
@@ -230,7 +232,7 @@ class Packages(unittest.TestCase):
                     patch.object(p, "build_opener", return_value=Opener()), \
                     patch.object(p, "select_build", side_effect=lambda repo, commit, get: real_select(repo, commit, get, NOW)):
                 p.main()
-            self.assertEqual(output.read_text(), "existing-output=keep\nrun-id=1\nartifact-ids=10,11,12\n")
+            self.assertEqual(output.read_text(), "existing-output=keep\nrun-id=1\nartifact-ids=10,11,12\nweb-artifact-id=13\n")
             with patch.object(sys, "argv", ["promote.py", "packages"]):
                 p.main()
             self.assertEqual(len(list(self.output.iterdir())), 6)
@@ -270,6 +272,125 @@ class Packages(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.promote()
         self.assertFalse(self.output.exists())
+
+
+class Web(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="feedtorrent-web-promotion-")
+        self.root = Path(self.temp.name)
+        self.web, self.output = self.root / "web", self.root / "dist"
+        self.web.mkdir()
+        self.plan = dict(commit=COMMIT, version="1.2.3-rc47", tag="v1.2.3-rc47")
+        self.files = {name: (b"\0asm\1\0\0\0" if name.endswith('.wasm') else name.encode())
+                      for name in p.WEB_REQUIRED}
+        self.files["browser-build.json"] = json.dumps(dict(commit=COMMIT, version=self.plan["version"],
+                                                         dirty=False, inputs={})).encode()
+        self.files["images/example.bin"] = bytes(range(256))
+        for name, data in self.files.items():
+            path = self.web / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def package(self):
+        p.promote_web(self.web, self.output, self.plan)
+        return self.output / f"feedtorrent-{self.plan['tag']}-web.tar.gz"
+
+    def test_flat_package_and_standalone_pages_recovery_preserve_every_tested_byte(self):
+        package = self.package()
+        self.assertEqual(package.with_name(package.name + '.sha256').read_text(),
+                         f"{p.sha(package.read_bytes())}  {package.name}\n")
+        with tarfile.open(package) as archive:
+            self.assertEqual({m.name: archive.extractfile(m).read() for m in archive}, self.files)
+        site = self.root / "site"
+        p.prepare_pages(package, site, COMMIT, self.plan["version"])
+        self.assertEqual({x.relative_to(site).as_posix(): x.read_bytes() for x in site.rglob('*') if x.is_file()},
+                         self.files)
+        self.assertEqual((self.web / 'browser-build.json').read_bytes(), self.files['browser-build.json'])
+
+    def test_wrong_commit_version_dirty_missing_wasm_and_links_never_create_a_package(self):
+        info = json.loads(self.files['browser-build.json'])
+        for change in [dict(commit=OTHER), dict(version='9.9.9'), dict(dirty=True)]:
+            (self.web / 'browser-build.json').write_text(json.dumps(dict(info, **change)))
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                self.package()
+            self.assertFalse(self.output.exists())
+        (self.web / 'browser-build.json').write_bytes(self.files['browser-build.json'])
+        wasm = self.web / 'browser/feedtorrent.wasm'
+        wasm.unlink()
+        with self.assertRaises(RuntimeError):
+            self.package()
+        wasm.write_bytes(b'wrong format')
+        with self.assertRaises(RuntimeError):
+            self.package()
+        wasm.write_bytes(self.files['browser/feedtorrent.wasm'])
+        (self.web / 'linked').symlink_to(self.root)
+        with self.assertRaises(RuntimeError):
+            self.package()
+        self.assertFalse(self.output.exists())
+
+    def test_checksum_identity_and_existing_destination_protect_the_previous_site(self):
+        package = self.package()
+        site = self.root / 'site'
+        for commit, version in [(OTHER, self.plan['version']), (COMMIT, '9.9.9')]:
+            with self.assertRaises(RuntimeError):
+                p.prepare_pages(package, site, commit, version)
+            self.assertFalse(site.exists())
+        checksum = package.with_name(package.name + '.sha256')
+        original = checksum.read_bytes()
+        checksum.write_text('0' * 64 + '  ' + package.name + '\n')
+        with self.assertRaises(RuntimeError):
+            p.prepare_pages(package, site, COMMIT, self.plan['version'])
+        checksum.unlink()
+        with self.assertRaises(FileNotFoundError):
+            p.prepare_pages(package, site, COMMIT, self.plan['version'])
+        checksum.write_bytes(original)
+        site.mkdir()
+        (site / 'keep').write_bytes(b'previous site')
+        with self.assertRaises(RuntimeError):
+            p.prepare_pages(package, site, COMMIT, self.plan['version'])
+        self.assertEqual((site / 'keep').read_bytes(), b'previous site')
+
+    def test_archive_traversal_links_and_duplicate_members_are_not_extracted(self):
+        for name, kind in [('../escape', tarfile.REGTYPE), ('/absolute', tarfile.REGTYPE),
+                           ('browser/link', tarfile.SYMTYPE), ('browser/link', tarfile.LNKTYPE),
+                           ('index.html', tarfile.REGTYPE)]:
+            self.output.mkdir(exist_ok=True)
+            package = self.output / f"feedtorrent-{self.plan['tag']}-web.tar.gz"
+            with tarfile.open(package, 'w:gz') as archive:
+                for path, data in self.files.items():
+                    member = tarfile.TarInfo(path)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+                member = tarfile.TarInfo(name)
+                member.type, member.linkname = kind, '/outside'
+                archive.addfile(member)
+            package.with_name(package.name + '.sha256').write_text(f"{p.sha(package.read_bytes())}  {package.name}\n")
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                p.prepare_pages(package, self.root / 'site', COMMIT, self.plan['version'])
+            self.assertFalse((self.root / 'site').exists())
+            self.assertFalse((self.root / 'escape').exists())
+
+    def test_web_and_pages_cli_use_the_selected_plan_and_tag_without_native_republication(self):
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            Path('.runtime').mkdir()
+            self.web.rename('.runtime/web')
+            Path('.runtime/promotion.json').write_text(json.dumps(self.plan))
+            Path('Cargo.toml').write_text('[workspace.package]\nversion = "1.2.3-rc47"\n')
+            with patch.object(sys, 'argv', ['promote.py', 'web']):
+                p.main()
+            self.output.rename('release')
+            with patch.dict(os.environ, RELEASE_TAG=self.plan['tag']), \
+                    patch.object(p.subprocess, 'check_output', return_value=COMMIT+'\n'), \
+                    patch.object(sys, 'argv', ['promote.py', 'pages']):
+                p.main()
+            self.assertEqual(Path('.runtime/pages/index.html').read_bytes(), self.files['index.html'])
+        finally:
+            os.chdir(previous)
 
 
 if __name__ == "__main__":

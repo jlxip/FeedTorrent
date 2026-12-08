@@ -2,58 +2,14 @@
 use super::*;
 use axum::extract::Query;
 use feedtorrent_bep::TorrentMetadataBackend;
-use feedtorrent_posts::publishing::{Draft, Entry};
+use feedtorrent_posts::publishing::Draft;
 use serde_json::{json, Value};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Policy {
-    Always,
-    Ask,
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Preferences {
-    #[serde(default)]
-    pub automatic: bool,
-    #[serde(default)]
-    pub posts: BTreeMap<String, Policy>,
-}
-#[derive(Debug, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Update {
-    Global { automatic: bool },
-    Post { id: String, policy: Option<Policy> },
-}
-impl Preferences {
-    pub fn update(&mut self, update: Update) -> Result<()> {
-        match update {
-            Update::Global { automatic } => self.automatic = automatic,
-            Update::Post { id, policy } => {
-                let id = id.to_ascii_lowercase();
-                if !valid_id(&id) {
-                    bail!("Invalid post identifier")
-                }
-                if let Some(policy) = policy {
-                    self.posts.insert(id, policy);
-                } else {
-                    self.posts.remove(&id);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-fn relative(path: &str) -> Result<()> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains([':', '\\'])
-        || path.chars().any(char::is_control)
-        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
-    {
-        bail!("Invalid image attachment path")
-    }
-    Ok(())
-}
+#[cfg(test)]
+use feedtorrent_core::images::relative;
+#[cfg(test)]
+use feedtorrent_core::images::Policy;
+pub(crate) use feedtorrent_core::images::{mime, Preferences, Update};
 fn source(path: &Path, length: u64, modified: Option<&str>) -> Result<Value> {
     let path = creation::source_path(path)?;
     let meta = fs::metadata(&path)?;
@@ -64,72 +20,20 @@ fn source(path: &Path, length: u64, modified: Option<&str>) -> Result<Value> {
     Ok(json!({"state":"ready","path":path,"length":length,"modified":stamp}))
 }
 pub(crate) fn draft_source(draft: &Draft, page: u64, path: &str) -> Result<Value> {
-    relative(path)?;
-    let page = draft
-        .pages
-        .iter()
-        .find(|p| p.id == page)
-        .context("Page unavailable")?;
-    let mut found = page
-        .entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Files {
-                files,
-                linked: false,
-                ..
-            } => Some(files),
-            _ => None,
-        })
-        .flatten()
-        .filter(|f| f.path.join("/") == path);
-    let file = found.next().context("Image attachment not found")?;
-    if found.next().is_some() {
-        bail!("Ambiguous image attachment")
-    }
+    let file = feedtorrent_core::images::draft_source(draft, page, path)?;
     source(Path::new(&file.source), file.length, Some(&file.modified))
 }
 impl Engine {
     pub(super) fn image_source(&self, id: &str, path: &str) -> Result<Value> {
-        relative(path)?;
-        if !valid_id(id) {
-            bail!("Invalid torrent identifier")
-        }
-        let Some(t) = self.view.transfers.iter().find(|t| t.id == id) else {
+        let Some((_, name, length)) =
+            feedtorrent_core::images::torrent_source(&self.view.transfers, id, path)?
+        else {
             return Ok(json!({"state":"pending"}));
         };
-        let prefix = format!("{}/", t.name);
-        let mut found = t
-            .files
-            .iter()
-            .filter(|f| f.name.strip_prefix(&prefix).unwrap_or(&f.name) == path);
-        let Some(file) = found.next() else {
-            if t.files.is_empty() {
-                return Ok(json!({"state":"pending"}));
-            }
-            bail!("Image attachment not found")
-        };
-        if found.next().is_some() {
-            bail!("Ambiguous image attachment")
-        }
-        if t.state == "Checking" || !t.error.is_empty() || !file.ready {
-            return Ok(json!({"state":"pending"}));
-        }
-        let logical = path;
-        let path = self.verified_path(id, &file.name)?;
-        let value = source(&path, file.length, None)?;
-        if let Some(info) = self.native.info_bytes(id)? {
-            if let Ok(catalog) = feedtorrent_bep::bep49::Feed::from_info(&info) {
-                let entry = catalog
-                    .entries()
-                    .iter()
-                    .find(|e| e.path().join("/") == logical)
-                    .context("Image attachment unavailable")?;
-                if entry.check_sha1(File::open(&path)?)? == Some(false) {
-                    bail!("Image attachment SHA-1 mismatch")
-                }
-            }
-        }
+        let resolved = self.verified_path(id, &name)?;
+        let value = source(&resolved, length, None)?;
+        let info = self.native.info_bytes(id)?;
+        feedtorrent_core::images::verify_attachment(info.as_deref(), path, File::open(&resolved)?)?;
         Ok(value)
     }
 }
@@ -143,25 +47,6 @@ pub(crate) struct ImageQuery {
     inspect: bool,
     page: Option<u64>,
     revision: Option<u64>,
-}
-fn mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else if bytes.get(4..8) == Some(b"ftyp")
-        && bytes
-            .get(8..)
-            .is_some_and(|b| b.chunks_exact(4).any(|b| b == b"avif" || b == b"avis"))
-    {
-        Some("image/avif")
-    } else {
-        None
-    }
 }
 pub(crate) async fn resource(
     State(app): State<Arc<App>>,

@@ -60,8 +60,8 @@ def select_build(repo, commit, get, now=None):
             continue
         artifacts = pages(get, f"/actions/runs/{run_id}/artifacts", "artifacts")
         selected = []
-        for target in TARGETS:
-            matches = [a for a in artifacts if a["name"] == "feedtorrent-" + target]
+        for name in (*("feedtorrent-" + target for target in TARGETS), "linux-web-static"):
+            matches = [a for a in artifacts if a["name"] == name]
             if len(matches) != 1:
                 break
             artifact = matches[0]
@@ -71,9 +71,10 @@ def select_build(repo, commit, get, now=None):
                     or artifact["workflow_run"]["head_sha"] != commit):
                 break
             selected.append(artifact["id"])
-        if len(selected) == len(TARGETS):
-            return {"run_id": run_id, "run_url": run["html_url"], "artifact_ids": selected}
-    raise RuntimeError(f"No complete successful main/push build with three unexpired packages for {commit}. "
+        if len(selected) == len(TARGETS) + 1:
+            return {"run_id": run_id, "run_url": run["html_url"],
+                    "artifact_ids": selected[:-1], "web_artifact_id": selected[-1]}
+    raise RuntimeError(f"No complete successful main/push build with native and Web artifacts for {commit}. "
                        "Let main finish successfully (or rebuild main if artifacts expired), then rerun this release workflow.")
 
 
@@ -149,6 +150,89 @@ def promote_packages(packages, output, plan):
             path.replace(output / path.name)
 
 
+WEB_REQUIRED = ("index.html", "main.js", "browser/entry.js", "browser/feedtorrent.wasm",
+                "browser/worker.js", "browser/webtorrent.js", "browser-build.json",
+                "THIRD-PARTY-LICENSES.txt")
+
+
+def web_name(name):
+    require(name and not PurePosixPath(name).is_absolute()
+            and all(part not in ("", ".", "..") for part in name.split("/")),
+            f"Unsafe Web path: {name}")
+
+
+def verify_web(files, commit, version):
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid Web commit")
+    require(all(files.get(name) for name in WEB_REQUIRED), "Incomplete Web distribution")
+    info = json.loads(files["browser-build.json"])
+    require(info["commit"] == commit and info["version"] == version and info["dirty"] is False,
+            "Web commit/version/clean state mismatch")
+    require(files["browser/feedtorrent.wasm"].startswith(b"\0asm"), "Invalid WebAssembly module")
+
+
+def read_web(directory, commit, version):
+    require(directory.is_dir() and not directory.is_symlink(), "Missing Web distribution")
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        name = path.relative_to(directory).as_posix()
+        web_name(name)
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), f"Non-regular Web entry: {name}")
+        if stat.S_ISREG(mode):
+            files[name] = path.read_bytes()
+    verify_web(files, commit, version)
+    return files
+
+
+def promote_web(directory, output, plan):
+    require(plan["tag"] == "v" + plan["version"], "Web tag differs from workspace version")
+    require(re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", plan["tag"]),
+            "Invalid Web release tag")
+    files = read_web(directory, plan["commit"], plan["version"])
+    output.mkdir(exist_ok=True)
+    name = f"feedtorrent-{plan['tag']}-web.tar.gz"
+    require(not (output / name).exists() and not (output / (name + ".sha256")).exists(),
+            "Web release output already exists")
+    with tempfile.TemporaryDirectory(prefix=".web-promotion-", dir=output.parent) as temp:
+        package = Path(temp) / name
+        with tarfile.open(package, "w:gz") as archive:
+            for name_in_web, data in files.items():
+                member = tarfile.TarInfo(name_in_web)
+                member.size, member.mode = len(data), 0o644
+                archive.addfile(member, io.BytesIO(data))
+        checksum = package.with_name(package.name + ".sha256")
+        checksum.write_text(f"{sha(package.read_bytes())}  {package.name}\n")
+        package.replace(output / package.name)
+        checksum.replace(output / checksum.name)
+
+
+def prepare_pages(package, output, commit, version):
+    require(package.name == f"feedtorrent-v{version}-web.tar.gz", "Unexpected Web package name")
+    checksum = package.with_name(package.name + ".sha256").read_text()
+    require(checksum == f"{sha(package.read_bytes())}  {package.name}\n", "Invalid Web checksum")
+    files, names = {}, set()
+    with tarfile.open(package, "r:gz") as archive:
+        for member in archive.getmembers():
+            name = member.name.rstrip("/")
+            web_name(name)
+            require(name not in names and (member.isfile() or member.isdir()),
+                    f"Unsafe or duplicate Web archive entry: {member.name}")
+            names.add(name)
+            if member.isfile():
+                files[name] = archive.extractfile(member).read()
+    verify_web(files, commit, version)
+    require(not output.exists(), "Pages output must not exist")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pages-", dir=output.parent) as temp:
+        stage = Path(temp) / "site"
+        stage.mkdir()
+        for name, data in files.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        stage.replace(output)
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise RuntimeError("Refusing to redirect authenticated GitHub API request")
@@ -177,12 +261,21 @@ def main():
         plan_path.parent.mkdir(exist_ok=True)
         plan_path.write_text(json.dumps(plan, indent=2) + "\n")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"run-id={selected['run_id']}\nartifact-ids={','.join(map(str, selected['artifact_ids']))}\n")
+            output.write(f"run-id={selected['run_id']}\nartifact-ids={','.join(map(str, selected['artifact_ids']))}\n"
+                         f"web-artifact-id={selected['web_artifact_id']}\n")
         print(f"Promoting {commit} from {selected['run_url']}")
     elif sys.argv[1:] == ["packages"]:
         promote_packages(Path("packages"), Path("dist"), json.loads(plan_path.read_text()))
+    elif sys.argv[1:] == ["web"]:
+        promote_web(Path(".runtime/web"), Path("dist"), json.loads(plan_path.read_text()))
+    elif sys.argv[1:] == ["pages"]:
+        version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+        tag = os.environ["RELEASE_TAG"]
+        require(tag == "v" + version, "Pages tag differs from workspace version")
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        prepare_pages(Path("release") / f"feedtorrent-{tag}-web.tar.gz", Path(".runtime/pages"), commit, version)
     else:
-        raise RuntimeError("Usage: python3 dev/ci/promote.py select|packages")
+        raise RuntimeError("Usage: python3 dev/ci/promote.py select|packages|web|pages")
 
 
 if __name__ == "__main__":

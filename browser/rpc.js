@@ -1,0 +1,12 @@
+export class Storage {
+ constructor(){this.worker=new Worker(new URL('./worker.js',import.meta.url),{type:'module'});this.pending=new Map();this.next=0;this.closed=false;
+ this.worker.onmessage=({data})=>{const p=this.pending.get(data.id);if(!p)return;this.pending.delete(data.id);data.error?p.reject(Error(data.error)):p.resolve(data.value);};
+ this.worker.onerror=()=>this.fail(Error('Browser storage worker failed'));this.worker.onmessageerror=()=>this.fail(Error('Browser storage message failed'));
+ }
+ fail(error){this.closed=true;for(const p of this.pending.values())p.reject(error);this.pending.clear();}
+ call(value){if(value.op==='source')return this.source(value.name,value.file,value.signal);if(value.op==='source_blob')return this.sourceBlob(value.name);if(this.closed)return Promise.reject(Error('Browser storage is closed'));return new Promise((resolve,reject)=>{const id=++this.next;this.pending.set(id,{resolve,reject});try{this.worker.postMessage({id,value});}catch(error){this.pending.delete(id);reject(error);}});}
+ async source(name,file,signal){if(!(file instanceof Blob))throw Error('Select a file');let offset=0;do{if(signal?.aborted)throw signal.reason||Error('Import cancelled');const bytes=new Uint8Array(await file.slice(offset,offset+1024*1024).arrayBuffer());if(signal?.aborted)throw signal.reason||Error('Import cancelled');if(!bytes.length&&offset<file.size)throw Error('Selected file became unavailable');await this.call({op:'source_write',name,offset,data:bytes,total:file.size});offset+=bytes.length;}while(offset<file.size);return {source:name,length:file.size};}
+ async sourceBlob(name){const size=await this.call({op:'source_size',name});if(size>32*1024*1024)throw Error('Content metadata exceeds 32 MiB');const parts=[];for(let offset=0;offset<size;offset+=1024*1024)parts.push(await this.call({op:'source_read',name,offset,length:Math.min(1024*1024,size-offset)}));return new Blob(parts);}
+ wasm(value){return this.call({op:'wasm',value});}
+ async close(){try{await this.call({op:'close'});}finally{this.fail(Error('Browser storage is closed'));this.worker.terminate();}}
+}

@@ -1,3 +1,4 @@
+import {execute,assetURL,type CreationCommand} from './services.js';
 import {action,bindAction} from './actions.js';
 import {fileMenu,importFiles,importing} from './file-imports.js';
 import {size} from './reader.js';
@@ -6,15 +7,12 @@ export interface SourceFile {path:string[];source:string;length:number;modified:
 export interface FilesEntry {kind:'files';name:string;files:SourceFile[];linked:boolean;copy:boolean;}
 type Entry=FilesEntry|{kind:'page';page:number}|{kind:'torrent';name:string;data:number[];original?:SourceFile};
 interface Page {id:number;title:string;body:string;entries:Entry[];}
-interface Draft {root:number;pages:Page[];}
+export interface Draft {root:number;pages:Page[];}
 interface DraftView {id:string;revision:number;post:boolean;copy_files:boolean;draft:Draft;phase:string;error:string;done:number;total:number;operation:number;result:string|null;}
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id)! as T;
 function el(tag:string,text='',cls=''){const n=document.createElement(tag);n.textContent=text;n.className=cls;return n;}
 function button(text:string,fn:()=>void,variant='outline'){const b=el('button',text,'btn') as HTMLButtonElement;b.type='button';b.dataset.variant=variant;b.onclick=fn;return b;}
-export async function creationCall(command:unknown,signal?:AbortSignal){
-  const r=await fetch('./api/creation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command),signal});
-  const value=await r.json();if(!r.ok)throw Error(value.error||`Creation failed (${r.status})`);return value;
-}
+export async function creationCall(command:CreationCommand,signal?:AbortSignal){return execute({kind:'creation',command},signal);}
 export class CreationUI {
   private state:Snapshot|null=null;
   private connected=false;
@@ -95,8 +93,7 @@ export class CreationUI {
   private async publish(){const d=this.current;if(!d||this.busy)return;this.busy=true;$<HTMLButtonElement>('creation-password-submit').disabled=true;
     const password=$<HTMLInputElement>('creation-password').value;
     try{await this.flush();const result=await creationCall({action:'bind_post',id:d.id,revision:d.revision,password,confirmation:$<HTMLInputElement>('creation-confirm').value});
-      const r=await fetch('./api/publishing',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'publish',id:result.id,revision:result.revision,password})});
-      if(!r.ok){const value=await r.json();throw Error(value.error||'Publication failed');}
+      await execute({kind:'publishing',command:{action:'publish',id:result.id,revision:result.revision,password}});
       $<HTMLDialogElement>('creation-password-dialog').close();await creationCall({action:'delete_draft',id:d.id,revision:d.revision});this.current=null;location.hash=`#/own/${result.id}/read`;void this.poll();
     }catch(e){$('creation-password-error').textContent=String(e);}finally{this.busy=false;$<HTMLButtonElement>('creation-password-submit').disabled=false;$<HTMLInputElement>('creation-password').value='';$<HTMLInputElement>('creation-confirm').value='';}
   }
@@ -116,10 +113,12 @@ export class CreationUI {
     const route=location.hash.split('/'),active=route[1]==='create';$('creation-view').hidden=!active;
     if(active){for(const id of ['transfer-view','library-catalog','library-detail','own-view','post-view','news-view'])$(id).hidden=true;}
     const share=route[1]==='library'&&/^[0-9a-f]{40}$/.test(route[2]||'')&&!!state?.transfers.some(t=>t.id===route[2]);$('creation-share').hidden=!share;
-    if(share){const link=$<HTMLAnchorElement>('creation-download');link.href=`./api/torrent?id=${route[2]}`;link.download='torrent.torrent';}
+    const link=$<HTMLAnchorElement>('creation-download');
+    if(share){if(link.dataset.torrent!==route[2]){if(link.href.startsWith('blob:'))URL.revokeObjectURL(link.href);link.dataset.torrent=route[2];link.removeAttribute('href');const id=route[2];void assetURL({kind:'torrent',id}).then(url=>{if(link.dataset.torrent===id)link.href=url;else if(url.startsWith('blob:'))URL.revokeObjectURL(url);}).catch(error=>this.error(error));}link.download='torrent.torrent';}
+    else if(link.dataset.torrent){delete link.dataset.torrent;if(link.href.startsWith('blob:'))URL.revokeObjectURL(link.href);link.removeAttribute('href');}
     if(active&&this.current?.id!==route[2]&&this.loading!==route[2]){
       this.loading=route[2];const id=route[2];
-      void this.flush().catch(e=>this.error(e)).then(()=>creationCall({action:'get_draft',id})).then((d:DraftView)=>{if(location.hash!==`#/create/${id}`)return;this.current=d;this.pageId=d.draft.root;this.edits=this.saved=0;this.draw();}).catch(e=>this.error(e)).finally(()=>{if(this.loading===id)this.loading='';});
+      void this.flush().catch(e=>this.error(e)).then(()=>creationCall({action:'get_draft',id})).then((d:DraftView)=>{if(location.hash!==`#/create/${id}`)return;if(d.id!==id)history.replaceState(history.state,'',`#/create/${d.id}`);this.current=d;this.pageId=d.draft.root;this.edits=this.saved=0;this.draw();}).catch(e=>this.error(e)).finally(()=>{if(this.loading===id)this.loading='';});
     }
     this.status();if(connected&&!before)void this.poll();this.drawLists();
     if(this.drafts.some(d=>!d.result&&d.post))$('no-posts').hidden=true;

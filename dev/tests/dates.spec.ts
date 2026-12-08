@@ -42,19 +42,26 @@ test('the common dates row handles local zones, unknown origin and conventional 
   try{
     app=await startApp(join(root,'app'));
     const known=torrent('Known','{"created_at":1794009600,"updated_at":1794009600}',true,1794009600);
+    const revised=torrent('Revised','{"created_at":1794009600,"updated_at":1794009601}');
+    const epoch=torrent('Epoch catalog','{"created_at":0,"updated_at":0}');
+    const invalid=torrent('Invalid dates','{"created_at":300,"updated_at":200}');
     const unknown=torrent('Unknown','{"created_at":null,"updated_at":1794009600}');
     const plain=torrent('Epoch',null,false,0),absent=torrent('No date',null,false),legacy=torrent('Legacy',null);
-    for(const t of [known,unknown,plain,absent,legacy])await add(root,app,t);
+    for(const t of [known,revised,epoch,invalid,unknown,plain,absent,legacy])await add(root,app,t);
     await page.goto(app.url+'/#/library/'+known.id);const row=page.locator('#library-reader .reader-dates');await expect(row).toBeVisible();
-    await expect(row.locator('time')).toHaveCount(2);expect(await row.locator('time').allTextContents()).toEqual([await row.locator('time').first().textContent(),await row.locator('time').first().textContent()]);
+    await expect(row.locator('time')).toHaveCount(1);await expect(row).not.toContainText('Updated');await expect(row.locator('[aria-hidden]')).toHaveCount(0);
     await expect(row.locator('time').first()).toHaveAttribute('datetime','2026-11-07T00:00:00.000Z');
     expect(await row.evaluate(e=>e.nextElementSibling?.classList.contains('reader-body'))).toBe(true);
     for(const width of[1280,320])for(const theme of['light','dark'] as const){await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);await page.screenshot({path:info.outputPath(`dates-${width}-${theme}.png`),animations:'disabled'});}
     const initial=await row.locator('time').first().textContent();
     const zone=await page.evaluate(()=>Intl.DateTimeFormat().resolvedOptions().timeZone)==='Asia/Tokyo'?'America/Los_Angeles':'Asia/Tokyo';
     other=await browser.newContext({timezoneId:zone,viewport:{width:320,height:740}});const changed=await other.newPage();await changed.goto(app.url+'/#/library/'+known.id);await expect(changed.locator('.reader-dates time').first()).toHaveAttribute('datetime','2026-11-07T00:00:00.000Z');await expect(changed.locator('.reader-dates time').first()).not.toHaveText(initial!);
-    await page.goto(app.url+'/#/library/'+unknown.id);await expect(row).toContainText('Created unknown');await expect(row.locator('time')).toHaveCount(1);
+    await page.goto(app.url+'/#/library/'+revised.id);await expect(row).toContainText('Updated');await expect(row.locator('time')).toHaveCount(2);await expect(row.locator('[aria-hidden]')).toHaveCount(1);
+    expect(await row.locator('time').allTextContents()).toEqual([await row.locator('time').first().textContent(),await row.locator('time').first().textContent()]);
+    expect(await row.locator('time').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('datetime')))).toEqual(['2026-11-07T00:00:00.000Z','2026-11-07T00:00:01.000Z']);
+    await page.goto(app.url+'/#/library/'+epoch.id);await expect(row.locator('time')).toHaveCount(1);await expect(row.locator('time')).toHaveAttribute('datetime','1970-01-01T00:00:00.000Z');await expect(row).not.toContainText('Updated');await expect(row.locator('[aria-hidden]')).toHaveCount(0);
+    await page.goto(app.url+'/#/library/'+unknown.id);await expect(row).toContainText('Created unknown');await expect(row).toContainText('Updated');await expect(row.locator('time')).toHaveCount(1);
     await page.goto(app.url+'/#/library/'+plain.id);await expect(row).toContainText('Created');await expect(row).not.toContainText('Updated');await expect(row.locator('time')).toHaveAttribute('datetime','1970-01-01T00:00:00.000Z');
-    for(const t of[absent,legacy]){await page.goto(app.url+'/#/library/'+t.id);await expect(page.locator('#torrent-heading')).toHaveText(t.name);await expect(row).toBeHidden();}
+    for(const t of[absent,legacy,invalid]){await page.goto(app.url+'/#/library/'+t.id);await expect(page.locator('#torrent-heading')).toHaveText(t.name);await expect(row).toBeHidden();}
   }finally{if(other)await other.close();await cleanup(root,app);}
 });

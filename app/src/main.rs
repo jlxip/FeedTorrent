@@ -14,6 +14,7 @@ mod posts;
 mod publishing;
 mod publishing_keys;
 mod resources;
+mod source_preview;
 mod storage;
 mod updates;
 mod webtorrent;
@@ -67,19 +68,7 @@ struct Args {
     #[arg(long, hide = true)]
     dht_bootstrap: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Settings {
-    #[serde(default)]
-    dht_gateway: dht_gateway::Config,
-    download_dir: String,
-    peer_port: u16,
-    #[serde(default = "default_seed")]
-    seed_by_default: bool,
-    #[serde(default = "webtorrent::default_trackers")]
-    webtorrent_trackers: Vec<String>,
-    #[serde(default = "webtorrent::default_stun")]
-    webtorrent_stun_server: String,
-}
+use feedtorrent_core::settings::Settings;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     id: String,
@@ -106,40 +95,12 @@ struct Store {
     #[serde(default)]
     retention: lifecycle::Graph,
 }
-#[derive(Clone, Default, Debug, Serialize)]
-struct TorrentFile {
-    name: String,
-    length: u64,
-    verified: u64,
-    ready: bool,
-}
-#[derive(Clone, Default, Debug, Serialize)]
-struct Transfer {
-    is_private: bool,
-    id: String,
-    name: String,
-    state: String,
-    error: String,
-    warning: String,
-    active: bool,
-    verified: u64,
-    total: u64,
-    progress: f64,
-    down: u64,
-    up: u64,
-    peers: u32,
-    files: Vec<TorrentFile>,
-    save_path: String,
-    held: bool,
-    approval_size: Option<u64>,
-    kind: String,
-    post: Option<String>,
-    pinned: bool,
-    protected_by: Vec<String>,
-    used_by: Vec<String>,
-}
+use feedtorrent_core::transfer::{TorrentFile, Transfer};
 #[derive(Clone, Debug, Serialize)]
 struct Snapshot {
+    initial_post: Option<String>,
+    application_version: &'static str,
+    capabilities: feedtorrent_core::capabilities::Capabilities,
     dht_gateway: dht_gateway::View,
     engine: &'static str,
     image_preferences: images::Preferences,
@@ -162,6 +123,7 @@ struct Snapshot {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    TakeInitialPost,
     #[serde(skip)]
     AdoptCreated {
         data: Vec<u8>,
@@ -327,6 +289,7 @@ struct Job {
 }
 #[derive(Clone)]
 struct App {
+    source_preview: source_preview::Service,
     updates: Arc<updates::Service>,
     creation: Arc<creation::Service>,
     imports: Arc<file_imports::Service>,
@@ -364,6 +327,7 @@ fn default_store() -> Store {
     Store {
         version: 4,
         settings: Settings {
+            browser_gateways: vec![],
             dht_gateway: dht_gateway::Config::default(),
             download_dir: "user/downloads".into(),
             peer_port: 6881,
@@ -463,6 +427,9 @@ impl Engine {
             &store.settings.webtorrent_stun_server,
         )?;
         let view = Snapshot {
+            initial_post: post_state::load(&dir)?.initial_post,
+            application_version: env!("CARGO_PKG_VERSION"),
+            capabilities: feedtorrent_core::capabilities::Capabilities::native(),
             dht_gateway: gateway.view.clone(),
             engine: "libtorrent-rasterbar 2.1.2",
             transfers: vec![],
@@ -721,7 +688,8 @@ impl Engine {
             | Command::FinishPostDelete { .. }
             | Command::AbortPostDelete { .. }
             | Command::FailCleanup { .. } => bail!("Lifecycle command dispatched incorrectly"),
-            Command::InspectSource { .. }
+            Command::TakeInitialPost
+            | Command::InspectSource { .. }
             | Command::NewsPage { .. }
             | Command::CatalogPage { .. }
             | Command::ReadPostHistory { .. }
@@ -912,23 +880,15 @@ impl Engine {
         if self.posts.as_ref().is_none_or(|h| !h.available()) {
             bail!("Post state unavailable; organization preserved");
         }
-        let mut input: Vec<_> = self
-            .posts
-            .as_ref()
-            .map(|h| h.manager.views())
-            .unwrap_or_default()
-            .iter()
-            .map(|f| organization::Input {
-                key: format!("followed:{}", f.id),
-                stamp: f.head.clone().unwrap_or_default(),
-                changed_at: organization::now_us(),
-            })
-            .collect();
-        input.extend(publication.posts.iter().map(|f| organization::Input {
-            key: format!("own:{}", f.id),
-            stamp: format!("{}:{}", f.revision, f.changed_at_us),
-            changed_at: f.changed_at_us,
-        }));
+        let input = feedtorrent_core::migration::organization_inputs(
+            &self
+                .posts
+                .as_ref()
+                .map(|h| h.manager.views())
+                .unwrap_or_default(),
+            &publication,
+            organization::now_us(),
+        );
         self.organization.sync(&self.dir, input)
     }
     fn refresh(&mut self) -> Result<()> {
@@ -1051,9 +1011,9 @@ impl Engine {
                     },
                     kind: r.kind.clone(),
                     post: r.post.clone(),
-                    pinned: self.store.retention.pins.contains(&r.id),
-                    protected_by: self.store.retention.protected_by(&r.id),
-                    used_by: self.store.retention.used_by(&r.id),
+                    pinned: false,
+                    protected_by: Vec::new(),
+                    used_by: Vec::new(),
                 });
             } else {
                 transfers.push(Transfer {
@@ -1069,14 +1029,20 @@ impl Engine {
                     held: r.held,
                     kind: r.kind.clone(),
                     post: r.post.clone(),
-                    pinned: self.store.retention.pins.contains(&r.id),
-                    protected_by: self.store.retention.protected_by(&r.id),
-                    used_by: self.store.retention.used_by(&r.id),
+                    pinned: false,
+                    protected_by: Vec::new(),
+                    used_by: Vec::new(),
                     ..Default::default()
                 });
             }
         }
+        for transfer in &mut transfers {
+            self.store.retention.decorate(transfer);
+        }
         self.view = Snapshot {
+            initial_post: self.view.initial_post.clone(),
+            application_version: env!("CARGO_PKG_VERSION"),
+            capabilities: feedtorrent_core::capabilities::Capabilities::native(),
             dht_gateway: self.gateway.view.clone(),
             engine: "libtorrent-rasterbar 2.1.2",
             transfers,
@@ -1420,6 +1386,26 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
             "text/javascript; charset=utf-8",
             include_bytes!("../../web/dist/updates.js"),
         ),
+        "capabilities.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/capabilities.js"),
+        ),
+        "initial-post.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/initial-post.js"),
+        ),
+        "services.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/services.js"),
+        ),
+        "source-preview.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/source-preview.js"),
+        ),
+        "magnet-url.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/magnet-url.js"),
+        ),
         "main.js" => ("text/javascript", include_bytes!("../../web/dist/main.js")),
         "publishing.js" => (
             "text/javascript",
@@ -1495,6 +1481,7 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
 async fn main() -> Result<()> {
     let args = Args::parse();
     let update_isolated = args.isolated;
+    let preview_bootstrap = args.dht_bootstrap.clone().unwrap_or_default();
     let http_ports = local_http::ports(args.http_port, args.isolated)?;
     resources::prepare()?;
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
@@ -1527,6 +1514,7 @@ async fn main() -> Result<()> {
     if let Some(port) = args.peer_port {
         store.settings.peer_port = port;
     }
+    post_state::initialize(&dir, Path::new(&store.settings.download_dir))?;
     let downloads = ensure_directory(Path::new(&store.settings.download_dir))?;
     let published = ensure_directory(&storage::published(&dir))?;
     if downloads == published {
@@ -1536,6 +1524,9 @@ async fn main() -> Result<()> {
     let address = listener.local_addr()?;
     let origin = format!("http://{address}");
     let first = Snapshot {
+        initial_post: None,
+        application_version: env!("CARGO_PKG_VERSION"),
+        capabilities: feedtorrent_core::capabilities::Capabilities::native(),
         dht_gateway: dht_gateway::View::default(),
         engine: "libtorrent-rasterbar 2.1.2",
         transfers: vec![],
@@ -1594,6 +1585,7 @@ async fn main() -> Result<()> {
                             | Command::ReadPostVersion { .. }
                     );
                     let result = match job.command {
+                        Command::TakeInitialPost => { let result=post_state::take_initial_post(&engine.dir); if result.is_ok(){engine.view.initial_post=None;} result.map(|id|serde_json::json!({"id":id})) },
                         Command::ReadPostVersion{post,catalog,sequence}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.read_post_version(&post,&catalog,sequence.as_deref()).map_err(Into::into)).map(|sequence|serde_json::json!({"sequence":sequence})),
                         Command::ReadPostHistory{post_kind,id}=>engine.read_post_history(&post_kind,&id),
                         Command::ReadPeers{id}=>peers::read(&engine.native, &id),
@@ -1664,6 +1656,7 @@ async fn main() -> Result<()> {
     let updates = updates::Service::new(creation.directory(), update_isolated, address.port())?;
     let mut restarting = updates.restart();
     let app = Arc::new(App {
+        source_preview: source_preview::Service::new(update_isolated, preview_bootstrap),
         updates: updates.clone(),
         imports: file_imports::Service::new(creation.directory())?,
         creation: creation.clone(),
@@ -1728,6 +1721,11 @@ async fn main() -> Result<()> {
         .route("/api/snapshot", get(snapshot))
         .route("/api/image", get(images::resource))
         .route("/api/events", get(events))
+        .route("/api/source-preview", post(source_preview::resolve))
+        .route(
+            "/api/source-preview/{token}",
+            axum::routing::delete(source_preview::cancel),
+        )
         .route("/api/commands", post(command))
         .route(
             "/api/creation",

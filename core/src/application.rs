@@ -1,0 +1,620 @@
+use crate::{
+    capabilities::Capabilities, creation, images, organization, publishing, retention,
+    settings::Settings,
+};
+use anyhow::{bail, Context, Result};
+use feedtorrent_posts::publishing::Draft;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct State {
+    #[serde(skip)]
+    pub recovery: Vec<u64>,
+    pub version: u32,
+    pub library: publishing::Library,
+    pub creation: creation::Library,
+    pub organization: organization::Organization,
+    pub retention: retention::Graph,
+    pub image_preferences: images::Preferences,
+    pub settings: Settings,
+    #[serde(default)]
+    pub recovery_assets: BTreeMap<u64, Value>,
+    #[serde(default)]
+    pub renewals: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub draft_aliases: BTreeMap<String, String>,
+}
+impl State {
+    pub fn web() -> Self {
+        Self {
+            recovery: Vec::new(),
+            version: 2,
+            library: publishing::Library::default(),
+            creation: creation::Library::default(),
+            organization: organization::Organization::default(),
+            retention: retention::Graph::default(),
+            image_preferences: images::Preferences::default(),
+            settings: Settings::web(),
+            recovery_assets: BTreeMap::new(),
+            renewals: BTreeMap::new(),
+            draft_aliases: BTreeMap::new(),
+        }
+    }
+    pub fn validate(&self, caps: &Capabilities) -> Result<()> {
+        if self.version != 2 {
+            bail!("Unsupported application state version");
+        }
+        publishing::validate(&self.library)?;
+        creation::validate(&self.creation)?;
+        self.organization.validate()?;
+        self.retention.validate()?;
+        self.settings.clone().validate(caps)?;
+        for p in self.library.posts.values() {
+            caps.check_draft(&p.draft)?;
+        }
+        for d in self.creation.drafts.values() {
+            caps.check_draft(&d.draft)?;
+        }
+        Ok(())
+    }
+    pub fn restore(&mut self, now: u64, caps: &Capabilities) -> Result<()> {
+        self.validate(caps)?;
+        self.recovery = self.retention.jobs.keys().copied().collect();
+        self.renewals.clear();
+        publishing::recover(&mut self.library, now)?;
+        creation::recover(&mut self.creation)?;
+        Ok(())
+    }
+    pub fn draft_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.draft_aliases.get(id).map(String::as_str).unwrap_or(id)
+    }
+
+    pub fn view(&self) -> Value {
+        json!({"publishing":publishing::view(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
+    }
+    pub fn job(&self, id: &str, operation: u64, remote: Option<Value>) -> Result<Value> {
+        let f = self.library.posts.get(id).context("Own post not found")?;
+        let p = f
+            .pending
+            .as_ref()
+            .filter(|p| p.id == operation)
+            .context("Publication canceled or replaced")?;
+        let remote = remote.map(parse_record).transpose()?;
+        let known = publishing::preflight(f, p, remote.as_ref())?;
+        let previous_root = known
+            .as_ref()
+            .map(|r| {
+                feedtorrent_bep::bep46::TorrentPointer::from_record(
+                    &feedtorrent_bep::bep46::parse_magnet(&f.magnet)?,
+                    r.clone(),
+                )
+                .map(|p| feedtorrent_posts::hex(&p.infohash()))
+            })
+            .transpose()?;
+        let mut job = json!({"id":id,"operation":operation.to_string(),"magnet":f.magnet,"draft":p.draft,"time":p.prepared_at,"previous_refs":f.pages,"previous_root":previous_root,"pages":p.pages,"signed":p.signed.as_ref().map(public_record),"recovery_assets":self.recovery_assets.get(&operation)});
+        if p.signed.is_none() {
+            job["sequence"] = json!(publishing::next_sequence(
+                known.as_ref().map(|r| r.sequence()),
+                remote.as_ref().map(|r| r.sequence)
+            )?
+            .to_string());
+        }
+        Ok(job)
+    }
+    pub fn sources(&self) -> BTreeSet<String> {
+        fn scan(value: &Value, found: &mut BTreeSet<String>) {
+            match value {
+                Value::Object(o) => {
+                    if let Some(source) = o.get("source").and_then(Value::as_str) {
+                        found.insert(source.into());
+                    }
+                    for v in o.values() {
+                        scan(v, found);
+                    }
+                }
+                Value::Array(a) => {
+                    for v in a {
+                        scan(v, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = BTreeSet::new();
+        scan(
+            &serde_json::to_value(self).expect("application state"),
+            &mut found,
+        );
+        found
+    }
+    pub fn reconcile(
+        &mut self,
+        manager: &feedtorrent_posts::PostManager,
+        transfers: &[crate::transfer::Transfer],
+        now: u64,
+    ) -> Result<()> {
+        let view = publishing::view(&self.library, String::new());
+        let inputs = crate::migration::organization_inputs(
+            &manager.views(),
+            &view,
+            now.saturating_mul(1000),
+        );
+        self.organization.synchronize(inputs)?;
+        let input = retention::ReconcileInput {
+            publishing: &view,
+            followed: manager.views(),
+            records: transfers
+                .iter()
+                .map(|t| retention::AssetRecord {
+                    id: t.id.clone(),
+                    kind: t.kind.clone(),
+                })
+                .collect(),
+            stored: transfers.iter().map(|t| t.id.clone()).collect(),
+            recovery: std::mem::take(&mut self.recovery),
+            latest: Some(manager.latest_retention()),
+            edges: manager.retention_edges(),
+            references: manager.retention_references(),
+        };
+        self.retention = retention::reconcile(&self.retention, input)?;
+        Ok(())
+    }
+    pub fn transition(&self, request: Request, context: ContextData<'_>) -> Result<Transition> {
+        let mut state = self.clone();
+        let mut effects = Vec::new();
+        let reply = match request {
+            Request::Publishing { command } => {
+                match &command {
+                    publishing::Command::SaveDraft { draft, .. }
+                    | publishing::Command::CreateFromDraft { draft, .. } => {
+                        context.capabilities.check_draft(draft)?
+                    }
+                    _ => {}
+                }
+                let update = publishing::command(
+                    &state.library,
+                    command,
+                    context.running.clone(),
+                    context.now.saturating_mul(1000),
+                    context.entropy,
+                )?;
+                state.library = update.library;
+                effects.extend(update.effects.into_iter().map(Effect::Publication));
+                update.reply
+            }
+            Request::Creation { command } => match command {
+                creation::Action::List => creation::list(&state.creation),
+                creation::Action::GetDraft { id } => {
+                    json!(creation::get(&state.creation, state.draft_id(&id))?)
+                }
+                creation::Action::CreateDraft => json!(creation::create(
+                    &mut state.creation,
+                    context.entropy[..20].try_into().unwrap()
+                )?),
+                creation::Action::SaveDraft {
+                    id,
+                    revision,
+                    post,
+                    copy_files,
+                    draft,
+                } => {
+                    context.capabilities.check_draft(&draft)?;
+                    if !copy_files && !context.capabilities.external_files {
+                        bail!("This backend requires copied files");
+                    }
+                    let id = state.draft_id(&id).to_owned();
+                    json!(creation::save(
+                        &mut state.creation,
+                        &id,
+                        revision,
+                        post,
+                        copy_files,
+                        draft
+                    )?)
+                }
+                creation::Action::DeleteDraft { id, revision } => {
+                    let id = state.draft_id(&id).to_owned();
+                    creation::delete(&mut state.creation, &id, revision)?;
+                    json!({"ok":true})
+                }
+                creation::Action::CreateTorrent { id, revision } => {
+                    let id = state.draft_id(&id).to_owned();
+                    let draft =
+                        creation::preparing(&mut state.creation, &id, revision, context.creating)?;
+                    effects.push(Effect::CreateTorrent(draft));
+                    json!({"ok":true})
+                }
+                creation::Action::BindPost {
+                    id,
+                    revision,
+                    password,
+                    confirmation,
+                } => {
+                    let id = state.draft_id(&id).to_owned();
+                    let d = creation::get(&state.creation, &id)?.clone();
+                    creation::check(&d, revision)?;
+                    if !d.post {
+                        bail!("Use Create torrent for common torrents");
+                    }
+                    let update = publishing::command(
+                        &state.library,
+                        publishing::Command::CreateFromDraft {
+                            token: id.clone(),
+                            draft: d.draft,
+                            password,
+                            confirmation,
+                        },
+                        context.running.clone(),
+                        context.now.saturating_mul(1000),
+                        context.entropy,
+                    )?;
+                    state.library = update.library;
+                    effects.extend(update.effects.into_iter().map(Effect::Publication));
+                    creation::bound(
+                        &mut state.creation,
+                        &id,
+                        revision,
+                        update.reply["id"]
+                            .as_str()
+                            .context("Missing publication identity")?
+                            .into(),
+                    )?;
+                    update.reply
+                }
+                creation::Action::Cancel { id, operation } => {
+                    let id = state.draft_id(&id).to_owned();
+                    let d = creation::get(&state.creation, &id)?;
+                    if d.operation != operation {
+                        bail!("Creation superseded");
+                    }
+                    effects.push(Effect::CancelCreation { id, operation });
+                    json!({"ok":true})
+                }
+            },
+            Request::CatalogEdges { edges } => {
+                state.retention.catalog_edges(edges)?;
+                json!({"ok":true})
+            }
+            Request::Pin { id } => {
+                state.retention.pin(&id)?;
+                json!({"ok":true})
+            }
+            Request::BeginRemoval { target, revision } => {
+                json!({"job":state.retention.begin(target,&revision)?})
+            }
+            Request::DetachRemoval { job } => {
+                let cleanup = state
+                    .retention
+                    .jobs
+                    .get(&job)
+                    .context("Cleanup unavailable")?
+                    .clone();
+                if let retention::Target::Post { post_kind, id } = &cleanup.target {
+                    if post_kind == "own" && !cleanup.detached {
+                        let update = publishing::command(
+                            &state.library,
+                            publishing::Command::RemovePost { id: id.clone() },
+                            context.running.clone(),
+                            context.now.saturating_mul(1000),
+                            context.entropy,
+                        )?;
+                        state.library = update.library;
+                        effects.extend(update.effects.into_iter().map(Effect::Publication));
+                    } else if post_kind == "followed" {
+                        effects.push(Effect::Unfollow(id.clone()));
+                    }
+                }
+                state.retention.detach(job)?;
+                state.retention.finish_empty(job)?;
+                json!({"ok":true})
+            }
+            Request::CleanupError { job, error } => {
+                state.retention.set_error(job, error)?;
+                json!({"ok":true})
+            }
+            Request::AcknowledgeRemoval { job, id, deleted } => {
+                state.retention.acknowledge(job, &id, deleted)?;
+                json!({"ok":true})
+            }
+            Request::ImportKeys { manifest, password } => {
+                state.library = crate::backup::import_keys(&state.library, manifest, &password)?;
+                json!({"ok":true})
+            }
+            Request::Organize {
+                revision,
+                key,
+                action,
+                parent,
+                before,
+            } => {
+                state
+                    .organization
+                    .change(&revision, &key, &action, parent, before)?;
+                json!({"ok":true})
+            }
+            Request::Preferences { update } => {
+                state.image_preferences.update(update)?;
+                json!({"ok":true})
+            }
+            Request::Configure { mut settings } => {
+                settings.validate(context.capabilities)?;
+                state.settings = settings;
+                effects.push(Effect::Configure);
+                json!({"ok":true})
+            }
+            Request::ImportDraft {
+                owner_kind,
+                id,
+                revision,
+                draft,
+            } => {
+                context.capabilities.check_draft(&draft)?;
+                if owner_kind == "creation" {
+                    let id = state.draft_id(&id).to_owned();
+                    let d = creation::import(&mut state.creation, &id, revision, draft)?;
+                    json!({"draft":d.draft,"revision":d.revision})
+                } else if owner_kind == "own" {
+                    let result = publishing::command(
+                        &state.library,
+                        publishing::Command::SaveDraft {
+                            id,
+                            revision,
+                            draft: draft.clone(),
+                        },
+                        context.running.clone(),
+                        context.now.saturating_mul(1000),
+                        context.entropy,
+                    )?;
+                    state.library = result.library;
+                    json!({"draft":draft,"revision":result.reply["revision"]})
+                } else {
+                    bail!("Invalid import owner");
+                }
+            }
+            Request::Event { event } => match event {
+                Event::Phase {
+                    id,
+                    operation,
+                    phase,
+                } => {
+                    state.library = publishing::phase(&state.library, &id, operation, phase)?;
+                    json!({"ok":true})
+                }
+                Event::Signed {
+                    id,
+                    operation,
+                    record,
+                    pages,
+                    hashes,
+                } => {
+                    state.library = publishing::signed(
+                        &state.library,
+                        &id,
+                        operation,
+                        parse_record(record)?,
+                        serde_json::from_value(pages)?,
+                        hashes,
+                    )?;
+                    json!({"ok":true})
+                }
+                Event::Finished {
+                    id,
+                    operation,
+                    acknowledgements,
+                    error,
+                    transient,
+                    credentials,
+                } => {
+                    let result = if let Some(message) = error {
+                        Err(publishing::Failure { message, transient })
+                    } else {
+                        if acknowledgements == 0 {
+                            bail!("No DHT nodes acknowledged publication");
+                        }
+                        Ok(acknowledgements)
+                    };
+                    let update = publishing::finished(
+                        &state.library,
+                        id.clone(),
+                        operation,
+                        result,
+                        credentials,
+                        context.now,
+                        publishing::DEFAULT_RETRY_MS,
+                    )?;
+                    state.library = update.library;
+                    if update.complete {
+                        state.recovery_assets.remove(&operation);
+                    }
+                    if let Some(at) = update.renew_at {
+                        state.renewals.insert(id, at);
+                    }
+                    json!({"complete":update.complete})
+                }
+                Event::Created {
+                    id,
+                    operation,
+                    hash,
+                    error,
+                } => {
+                    creation::complete(
+                        &mut state.creation,
+                        &id,
+                        operation,
+                        hash.ok_or_else(|| error.unwrap_or_else(|| "Creation failed".into())),
+                    )?;
+                    json!({"ok":true})
+                }
+                Event::StartPublication => {
+                    let ready = publishing::next_job(&state.library, context.running, context.now);
+                    let id = if let Some(id) = ready {
+                        Some(id)
+                    } else if context.running.len() < publishing::MAX_PARALLEL_PUBLICATIONS {
+                        let due = state
+                            .library
+                            .posts
+                            .keys()
+                            .filter(|id| state.renewals.get(*id).is_none_or(|t| *t <= context.now))
+                            .cloned()
+                            .collect();
+                        let renewal =
+                            publishing::next_renewal(&state.library, context.running, &due);
+                        if let Some(id) = &renewal {
+                            let operation = publishing::allocate(&mut state.library)?;
+                            let f = state.library.posts.get_mut(id).unwrap();
+                            f.pending = Some(publishing::pending(f, operation, true, context.now));
+                            f.state = "Queued".into();
+                        }
+                        renewal
+                    } else {
+                        None
+                    };
+                    if let Some(id) = id {
+                        state.library = publishing::preparing(&state.library, &id)?;
+                        let f = &state.library.posts[&id];
+                        json!({"id":id,"operation":f.pending.as_ref().unwrap().id.to_string()})
+                    } else {
+                        Value::Null
+                    }
+                }
+            },
+        };
+        state.validate(context.capabilities)?;
+        Ok(Transition {
+            state,
+            reply,
+            effects,
+        })
+    }
+}
+
+pub struct ContextData<'a> {
+    pub capabilities: &'a Capabilities,
+    pub running: &'a BTreeSet<String>,
+    pub creating: usize,
+    pub now: u64,
+    pub entropy: [u8; 64],
+}
+impl Drop for ContextData<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.entropy.zeroize();
+    }
+}
+pub struct Transition {
+    pub state: State,
+    pub reply: Value,
+    pub effects: Vec<Effect>,
+}
+pub enum Effect {
+    Publication(publishing::CommandEffect),
+    CreateTorrent(creation::DraftView),
+    CancelCreation { id: String, operation: u64 },
+    Unfollow(String),
+    Configure,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Publishing {
+        command: publishing::Command,
+    },
+    CatalogEdges {
+        edges: BTreeMap<String, BTreeSet<String>>,
+    },
+    Pin {
+        id: String,
+    },
+    BeginRemoval {
+        target: retention::Target,
+        revision: String,
+    },
+    DetachRemoval {
+        job: u64,
+    },
+    CleanupError {
+        job: u64,
+        error: String,
+    },
+    AcknowledgeRemoval {
+        job: u64,
+        id: String,
+        deleted: bool,
+    },
+    ImportKeys {
+        manifest: crate::backup::Manifest,
+        password: feedtorrent_keys::Password,
+    },
+    Creation {
+        command: creation::Action,
+    },
+    Organize {
+        revision: String,
+        key: String,
+        action: String,
+        parent: Option<String>,
+        before: Option<String>,
+    },
+    Preferences {
+        update: images::Update,
+    },
+    Configure {
+        settings: Settings,
+    },
+    ImportDraft {
+        owner_kind: String,
+        id: String,
+        revision: u64,
+        draft: Draft,
+    },
+    Event {
+        event: Event,
+    },
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Event {
+    Phase {
+        id: String,
+        operation: u64,
+        phase: String,
+    },
+    Signed {
+        id: String,
+        operation: u64,
+        record: Value,
+        pages: Value,
+        hashes: Vec<String>,
+    },
+    Finished {
+        id: String,
+        operation: u64,
+        #[serde(default)]
+        acknowledgements: u32,
+        error: Option<String>,
+        #[serde(default)]
+        transient: bool,
+        #[serde(default)]
+        credentials: bool,
+    },
+    Created {
+        id: String,
+        operation: u64,
+        hash: Option<String>,
+        error: Option<String>,
+    },
+    StartPublication,
+}
+pub fn parse_record(mut value: Value) -> Result<feedtorrent_posts::SignedRecord> {
+    if let Some(sequence) = value["sequence"].as_str() {
+        value["sequence"] = json!(sequence.parse::<i64>()?);
+    }
+    Ok(serde_json::from_value(value)?)
+}
+pub fn public_record(record: &feedtorrent_posts::SignedRecord) -> Value {
+    let mut value = serde_json::to_value(record).expect("signed record");
+    value["sequence"] = json!(record.sequence.to_string());
+    value
+}

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    net::{SocketAddr, TcpListener},
+    net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -41,36 +41,7 @@ enum Update {
 }
 type Updates = watch::Sender<Update>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    pub enabled: bool,
-    pub allow_publish: bool,
-    pub listen: String,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            allow_publish: false,
-            listen: "127.0.0.1:8793".into(),
-        }
-    }
-}
-impl Config {
-    pub fn address(&self) -> anyhow::Result<SocketAddr> {
-        let address: SocketAddr = self.listen.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Enter an IP address and port, for example 127.0.0.1:8793 or [::1]:8793"
-            )
-        })?;
-        anyhow::ensure!(
-            address.port() != 0,
-            "DHT gateway port must be between 1 and 65535"
-        );
-        Ok(address)
-    }
-}
+pub use feedtorrent_core::settings::Gateway as Config;
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct View {
     pub running: bool,

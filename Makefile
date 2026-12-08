@@ -4,17 +4,28 @@ NATIVE_READY = .tools/native/.ready
 WEB_READY = web/dist/.ready
 WEB_SOURCES = web/. web/vendor web/*.ts web/theme.js web/app.css web/index.html web/tsconfig.json web/vendor/*
 CHECK_ROOT = test -f Makefile && test -f Cargo.toml && grep -q '^name = "feedtorrent"$$' app/Cargo.toml && test -f web/tsconfig.json || { echo 'Run make from the FeedTorrent repository root.' >&2; exit 1; }
-WASM_CHECK = cargo check --locked --offline -p feedtorrent-bep -p feedtorrent-posts --target wasm32-unknown-unknown && node dev/tests/bep-consumer.mjs && node dev/tests/posts-consumer.mjs
+WASM_CHECK = cargo check --locked --offline -p feedtorrent-bep -p feedtorrent-posts -p feedtorrent-core -p feedtorrent-browser --target wasm32-unknown-unknown && node dev/tests/bep-consumer.mjs && node dev/tests/posts-consumer.mjs && node dev/tests/core-conformance.mjs
+BROWSER_TEST = FEEDTORRENT_BROWSER_EXTENDED=1 FEEDTORRENT_BROWSER_NATIVE=1 node dev/tests/browser.mjs && FEEDTORRENT_BROWSER_CROSS=1 node dev/tests/browser.mjs
 UI_TEST = node dev/scripts/ui.mjs
 UI_ARGS =
 UNIT_ARGS = --workspace
-ALL_NATIVE_SUITES = bep44 bep50 network peers tls private edge-cases open-cwd posts publishing key-vault retention organization storage creation images http-ports webtorrent startup replica-identity dht-gateway dht-gateway-write dht-gateway-notify program-version application-updates
+ALL_NATIVE_SUITES = bep44 bep50 network peers tls private edge-cases open-cwd posts publishing key-vault retention organization storage creation images http-ports webtorrent startup first-run replica-identity source-preview dht-gateway dht-gateway-write dht-gateway-notify program-version application-updates
 
 NATIVE_SUITES = $(ALL_NATIVE_SUITES)
 
 all: build
 
-.PHONY: all root build deps native-deps web native licenses run test test-native test-unit test-integration test-integration-body test-build test-platform test-ui test-ports check check-native check-rust check-web check-wasm test-safari test-deps verify-source clean host-wasm host-ui
+.PHONY: browser test-browser runweb web-assets
+web: $(NPM_READY) root
+	node dev/scripts/browser.mjs
+browser: web
+runweb: web
+	node dev/scripts/runweb.mjs $(ARGS)
+
+test-browser: web build test-deps
+	$(BROWSER_TEST)
+
+.PHONY: all root build deps native-deps web native licenses run test test-native test-unit test-integration test-integration-body test-build test-platform test-ui test-ports check check-native check-rust check-web check-wasm test-safari test-deps verify-source clean host-wasm host-ui host-browser
 # GNU Make and BSD make expose requested goals under different names. Keep
 # preparation in a child graph so the preflight finishes before parallel work.
 test-ports:
@@ -38,12 +49,12 @@ $(NATIVE_READY): dev/cmake/webtorrent-admission.cmake backends/libtorrent/src/na
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/native-deps.sh
 	touch "$@"
 
-web: $(WEB_READY)
+web-assets: $(WEB_READY)
 $(WEB_READY): $(WEB_SOURCES) $(NPM_READY) dev/scripts/web.sh
 	@$(CHECK_ROOT)
 	sh dev/scripts/web.sh
 
-native: web native-deps
+native: web-assets native-deps
 	cargo build --locked --release
 licenses: native
 	node dev/scripts/licenses.mjs
@@ -56,17 +67,17 @@ test-deps: $(NPM_READY)
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/test-deps.sh
 
 test: test-ports
-	$(MAKE) test-unit test-integration-body test-build test-platform host-wasm host-ui
+	$(MAKE) test-unit test-integration-body test-build test-platform host-wasm host-ui host-browser
 test-native: test-ports
 	$(MAKE) test-unit test-integration-body test-build test-platform
-test-unit: web native-deps
+test-unit: web-assets native-deps
 	node dev/tests/rtc-admission.mjs
 	node dev/scripts/unit.mjs $(UNIT_ARGS)
 test-build: $(NPM_READY) root
 	node dev/tests/make-entry.mjs
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
-	node --test dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs
+	node --test dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs
 test-integration: test-ports
 	$(MAKE) test-integration-body
 test-integration-body: build test-deps
@@ -76,14 +87,14 @@ test-integration-body: build test-deps
 	@set -e; for suite in $(NATIVE_SUITES); do node "dev/tests/$$suite.mjs"; done
 test-platform: build test-deps
 	@if [ "$$(uname -s)" = OpenBSD ]; then node dev/tests/desktop.mjs; fi
-test-ui: build test-deps
+test-ui: build test-deps web
 	$(UI_TEST) $(UI_ARGS)
 
 check: test-ports
 	$(MAKE) check-rust check-web host-wasm
 check-native: test-ports
 	$(MAKE) check-rust check-web
-check-rust: web native-deps
+check-rust: web-assets native-deps
 	cargo fmt --all -- --check
 	sh dev/scripts/clippy.sh
 check-web: $(NPM_READY) root
@@ -95,9 +106,13 @@ check-wasm: root
 host-wasm: root
 	@if [ "$$(uname -s)" != OpenBSD ]; then $(WASM_CHECK); fi
 host-ui: build test-deps
-	@if [ "$$(uname -s)" != OpenBSD ]; then $(UI_TEST) $(UI_ARGS); fi
+	@if [ "$$(uname -s)" != OpenBSD ]; then $(MAKE) web && $(UI_TEST) $(UI_ARGS); fi
 
 test-safari: build test-deps
 	node dev/tests/safari.mjs
 clean: root
 	rm -rf -- target web/dist
+
+.PHONY: host-browser
+host-browser: build test-deps
+	@if [ "$$(uname -s)" != OpenBSD ]; then $(MAKE) web && $(BROWSER_TEST); fi

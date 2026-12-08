@@ -1,8 +1,9 @@
 //! Browser uploads are staged independently of navigation and committed by revision.
 use super::*;
 use axum::extract::Path as RoutePath;
-use feedtorrent_posts::publishing::{Draft, Entry, SourceFile};
+use feedtorrent_posts::publishing::{Draft, SourceFile};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -17,12 +18,7 @@ struct Owner {
     kind: String,
     id: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    path: Vec<String>,
-    size: u64,
-}
+use feedtorrent_core::imports::Input;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -54,17 +50,6 @@ struct Job {
 pub struct Service {
     root: PathBuf,
     jobs: Mutex<BTreeMap<String, Arc<Job>>>,
-}
-fn safe_path(path: &[String]) -> bool {
-    !path.is_empty()
-        && path.len() <= 64
-        && path.iter().all(|p| {
-            !p.is_empty()
-                && p != "."
-                && p != ".."
-                && !p.contains(['/', '\\'])
-                && !p.chars().any(char::is_control)
-        })
 }
 fn manifest_save(batch: &Batch) -> Result<()> {
     publishing::save(
@@ -276,25 +261,7 @@ pub async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>) -> Res
                 bail!("An application update is waiting; cancel it before starting another import");
             }
             app.imports.cleanup(&app).await?;
-            if input.files.is_empty() || input.files.len() > 100_000 {
-                bail!("Select between 1 and 100000 files");
-            }
-            let mut paths = BTreeSet::new();
-            let mut total = 0u64;
-            for f in &input.files {
-                if !safe_path(&f.path) || !paths.insert(f.path.clone()) {
-                    bail!("Invalid or duplicate relative file path");
-                }
-                total = total.checked_add(f.size).context("Import size overflow")?;
-            }
-            // No file can also be a directory in the same batch.
-            for path in &paths {
-                for end in 1..path.len() {
-                    if paths.contains(&path[..end]) {
-                        bail!("Conflicting file paths");
-                    }
-                }
-            }
+            let total = feedtorrent_core::imports::validate(&input.files)?;
             let (d, _) = draft(&app, &input.owner, input.revision).await?;
             if !d.pages.iter().any(|p| p.id == input.page) {
                 bail!("Page unavailable");
@@ -416,90 +383,15 @@ pub async fn upload(
 }
 /// Conversion happens on a cloned draft; invalid metainfo cannot partially save.
 pub(crate) fn post_entries(draft: &mut Draft) -> Result<()> {
-    use std::io::Read;
-    let mut bytes = draft.pages.iter().try_fold(0u64, |total, page| {
-        let meta = page
-            .entries
-            .iter()
-            .filter_map(|e| {
-                if let Entry::Torrent { data, .. } = e {
-                    Some(data.len() as u64)
-                } else {
-                    None
-                }
-            })
-            .sum::<u64>();
-        total
-            .checked_add(page.body.len() as u64)
-            .and_then(|n| n.checked_add(meta))
-            .context("Draft content exceeds 32 MiB")
-    })?;
-    for page in &mut draft.pages {
-        let mut entries = Vec::new();
-        for entry in &page.entries {
-            if let Entry::Files {
-                name,
-                files,
-                linked,
-                copy,
-            } = entry
-            {
-                let mut ordinary = Vec::new();
-                for file in files {
-                    if file
-                        .path
-                        .last()
-                        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".torrent"))
-                    {
-                        creation::verify_source(file)?;
-                        if file.length > 8 * 1024 * 1024 {
-                            bail!("Torrent metadata exceeds 8 MiB: {}", file.path.join("/"));
-                        }
-                        bytes = bytes
-                            .checked_add(file.length)
-                            .context("Draft content exceeds 32 MiB")?;
-                        if bytes > feedtorrent_posts::publishing::MAX_DRAFT_BYTES as u64 {
-                            bail!("Draft content exceeds 32 MiB");
-                        }
-                        let mut data = Vec::new();
-                        File::open(&file.source)?
-                            .take(8 * 1024 * 1024 + 1)
-                            .read_to_end(&mut data)?;
-                        if data.len() as u64 != file.length {
-                            bail!("Metainfo source changed");
-                        }
-                        creation::verify_source(file)?;
-                        if !matches!(
-                            feedtorrent_bep::bep49::inspect_item(&data),
-                            feedtorrent_bep::bep49::ItemContent::Torrent(_)
-                        ) {
-                            bail!("Invalid .torrent: {}", file.path.join("/"));
-                        }
-                        entries.push(Entry::Torrent {
-                            name: file.path.last().unwrap().clone(),
-                            data,
-                            original: Some(file.clone()),
-                        });
-                    } else {
-                        ordinary.push(file.clone());
-                    }
-                }
-                if !ordinary.is_empty() {
-                    entries.push(Entry::Files {
-                        name: name.clone(),
-                        files: ordinary,
-                        linked: *linked,
-                        copy: *copy,
-                    });
-                }
-            } else {
-                entries.push(entry.clone());
-            }
-        }
-        page.entries = entries;
-    }
-    draft.validate()?;
-    Ok(())
+    feedtorrent_core::imports::post_entries(draft, |file| {
+        creation::verify_source(file)?;
+        let mut data = Vec::new();
+        File::open(&file.source)?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut data)?;
+        creation::verify_source(file)?;
+        Ok(data)
+    })
 }
 pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String>) -> Response {
     response(
@@ -515,30 +407,8 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
             }
             let m = batch.manifest.clone();
             let (mut d, post) = draft(&app, &m.owner, m.revision).await?;
-            let page = d
-                .pages
-                .iter_mut()
-                .find(|p| p.id == m.page)
-                .context("Page unavailable")?;
-            let mut groups: BTreeMap<String, Vec<SourceFile>> = BTreeMap::new();
-            let mut existing = BTreeSet::new();
-            for e in &page.entries {
-                match e {
-                    Entry::Files { files, .. } => {
-                        existing.extend(files.iter().map(|f| f.path.clone()))
-                    }
-                    Entry::Torrent {
-                        original: Some(f), ..
-                    } => {
-                        existing.insert(f.path.clone());
-                    }
-                    _ => {}
-                }
-            }
+            let mut selected = Vec::new();
             for (index, f) in m.files.iter().enumerate() {
-                if !existing.insert(f.path.clone()) {
-                    bail!("File already selected: {}", f.path.join("/"));
-                }
                 let path = batch.path.join(index.to_string());
                 let source = SourceFile {
                     path: f.path.clone(),
@@ -547,16 +417,9 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
                     modified: creation::stamp(&path)?,
                 };
                 creation::verify_source(&source)?;
-                groups.entry(f.path[0].clone()).or_default().push(source);
+                selected.push(source);
             }
-            for (name, files) in groups {
-                page.entries.push(Entry::Files {
-                    name,
-                    files,
-                    linked: false,
-                    copy: true,
-                });
-            }
+            feedtorrent_core::imports::append(&mut d, m.page, selected)?;
             if post {
                 post_entries(&mut d)?;
             }
