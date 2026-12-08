@@ -18,7 +18,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 TARGETS = ("macos-arm64", "linux-amd64", "openbsd-8.0-amd64")
 JOBS = (*TARGETS, "linux-ui-build", "linux-ui-chrome", "linux-ui-firefox",
-        "linux-ui-webkit", "linux-package")
+        "linux-ui-webkit", "linux-package", "macos-build", "macos-native", "macos-ui")
 
 
 def require(condition, message):

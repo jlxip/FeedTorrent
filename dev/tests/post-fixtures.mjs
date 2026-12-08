@@ -135,6 +135,28 @@ export async function postFixture(root) {
               (e, _key, count) => e ? no(e) :
                   count             ? yes() :
                                       no(Error('No DHT confirmations'))));
+      // Mutable put() sends to peers but does not update the publishing node.
+      // A follower may have relayed the previous record into our bootstrap.
+      const query = (q, a) => new Promise((yes, no) => nodes[1]._rpc.query(
+          {host: '127.0.0.1', port: nodes[0].address().port}, {q, a},
+          (e, reply) => e ? no(e) : yes(reply.r)));
+      const key = target(r.k, r.salt);
+      const matches = v => v.seq === r.seq && v.k && v.sig &&
+          Buffer.from(v.k).equals(r.k) && Buffer.from(v.sig).equals(r.sig) &&
+          Buffer.from(bencode.encode(v.v)).equals(Buffer.from(bencode.encode(r.v)));
+      let stored = await query('get', {target: key});
+      if (!matches(stored)) {
+        try {
+          await query('put', {
+            k: r.k, sig: r.sig, salt: r.salt, seq: r.seq, v: r.v, token: stored.token
+          });
+        } catch (e) {
+          // A concurrent follower can store this same record between get and put.
+          if (e.code !== 302) throw e;
+        }
+        stored = await query('get', {target: key});
+      }
+      if (!matches(stored)) throw Error('Bootstrap did not store the published record');
       return r;
     }
     const head = await catalog('Reading list', [

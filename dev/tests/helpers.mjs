@@ -5,6 +5,8 @@ import { resolve, join } from "node:path";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
 import WebTorrent from "webtorrent";
+import {createSocket} from "node:dgram";
+import {createServer} from "node:net";
 import Tracker from "bittorrent-tracker/server";
 import DHT from "bittorrent-dht";
 const fixtureTrackers = new Map();
@@ -130,6 +132,19 @@ export async function startApp(root, extra = [], options = {}) {
     },
   };
 }
+// WebTorrent binds UDP to its chosen TCP port. Reserve both protocols once so
+// an unrelated UDP listener cannot silently disable this independent uTP peer.
+async function peerPort(host) {
+  const udp=createSocket('udp4'),tcp=createServer();let bound=false;
+  try {
+    await new Promise((resolve,reject)=>{udp.once('error',reject);udp.bind(0,()=>{bound=true;resolve();});});
+    const port=udp.address().port;
+    await new Promise((resolve,reject)=>{tcp.once('error',reject);tcp.listen({port,...(host?{host}:{})},resolve);});
+    return host?{host,port}:port;
+  } finally {
+    await Promise.all([tcp.listening?new Promise(resolve=>tcp.close(resolve)):undefined,bound?new Promise(resolve=>udp.close(resolve)):undefined]);
+  }
+}
 export async function reference({
   utp = false,
   torrentHost,
@@ -139,7 +154,7 @@ export async function reference({
   utPex = true,
 } = {}) {
   const client = new WebTorrent({
-    ...(torrentHost ? {torrentPort: {host: torrentHost, port: 0}} : {}),
+    ...(utp ? {torrentPort:await peerPort(torrentHost)} : torrentHost ? {torrentPort: {host: torrentHost, port: 0}} : {}),
     utp,
     dht,
     tracker,

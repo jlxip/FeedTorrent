@@ -75,7 +75,7 @@ class Selection(unittest.TestCase):
             self.select(runs=[])
 
     def test_missing_failed_or_skipped_required_job_is_not_validation(self):
-        for changed in [jobs()[:-1], jobs() + [jobs()[0]]]:
+        for changed in [*[ [job for job in jobs() if job["name"] != name] for name in p.JOBS], jobs() + [jobs()[0]]]:
             with self.assertRaises(RuntimeError):
                 self.select(job_list=changed)
         for conclusion in ["failure", "skipped", "cancelled", None]:

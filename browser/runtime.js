@@ -9,9 +9,14 @@ const uuid=()=>crypto.randomUUID().replaceAll('-','');
 // This adapter owns browser I/O. All application state is an opaque Rust checkpoint.
 export class BrowserApp {
  constructor(){this.storage=new Storage();this.streams=new Set();this.imports=new Map();this.jobs=new Map();this.creating=new Map();this.generation=0;this.closed=false;this.saving=Promise.resolve();this.commands=Promise.resolve();this.coreCommands=Promise.resolve();this.lastWarning='';}
- async start(){if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
-  await new Promise((resolve,reject)=>{this.lock=navigator.locks.request('feedtorrent-browser-owner',{mode:'exclusive',ifAvailable:true},async lock=>{if(!lock){reject(Error('FeedTorrent is already active in another tab. Close it and reload this page.'));return;}resolve();await new Promise(release=>this.release=release);}).catch(reject);});
-  try{await this.storage.call({op:'init'});const saved=await this.storage.call({op:'load'});if(saved&&![1,2].includes(saved.version))throw Error('Unsupported FeedTorrent browser storage version');
+ start(){if(!this.starting)this.starting=this.startOnce();return this.starting;}
+ async acquireOwner(){if(this.owner)return;if(this.acquiring)return this.acquiring;
+  this.acquiring=new Promise((resolve,reject)=>{if(!navigator.locks){reject(Error('This browser does not support Web Locks'));return;}this.lock=navigator.locks.request('feedtorrent-browser-owner',{mode:'exclusive',ifAvailable:true},async lock=>{if(!lock){reject(Error('FeedTorrent is already active in another tab. Close it and retry.'));return;}this.owner=true;resolve();await new Promise(release=>this.release=release);this.owner=false;}).catch(reject);});
+  try{await this.acquiring;}finally{this.acquiring=null;}
+ }
+ async startOnce(){if(this.closed)throw Error('FeedTorrent is closed');if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
+  await this.acquireOwner();if(this.closed)throw Error('FeedTorrent is closed');
+  await this.storage.call({op:'init'});const saved=await this.storage.call({op:'load'});if(saved&&![1,2].includes(saved.version))throw Error('Unsupported FeedTorrent browser storage version');
    this.data=saved||{version:2,application:null,checkpoint:null,transfers:{},retained:{},storage_namespace:uuid()};
    if(!saved){const initial=await this.storage.wasm({op:'initial_post'});this.data.checkpoint=initial.checkpoint;this.data.initial_post=initial.id;}this.data.storage_namespace||=uuid();this.data.retained||={};await this.storage.call({op:'namespace',value:this.data.storage_namespace});
    await this.storage.wasm({op:'restore',checkpoint:this.data.checkpoint,now:Math.floor(performance.now())});
@@ -24,7 +29,6 @@ export class BrowserApp {
    this.recover=()=>{if(document.visibilityState==='visible'){for(const record of Object.values(this.data.transfers))if(record.active&&!this.transfers.live.has(record.id))void this.transfers.open(record).catch(e=>this.transfers.failed(record,e));void this.tick();}};
    addEventListener('online',this.recover);addEventListener('pageshow',this.recover);document.addEventListener('visibilitychange',this.recover);this.timer=setInterval(()=>void this.tick(),1000);
    this.restorations.pump();void this.following.pump();void this.pumpPublications().catch(error=>this.warning(error));void this.collect();return this;
-  }catch(error){this.release?.();await this.storage.close().catch(()=>{});throw error;}
  }
  transferViews(){return this.transfers?Object.values(this.data.transfers).map(r=>this.transfers.view(r)):[];}
  async refreshDomain(){this.domain=await this.storage.wasm({op:'app_view',transfers:this.transferViews()});return this.domain;}
@@ -54,7 +58,7 @@ export class BrowserApp {
  changed(){this.generation++;if(this.emitTimer||this.closed)return;this.emitTimer=setTimeout(()=>{this.emitTimer=null;void this.emit().catch(e=>this.warningOnce(e));},100);}
  warningOnce(error){this.lastWarning=String(error.message||error);for(const stream of this.streams)stream.onerror?.(new Event('error'));}
  async emit(){const snapshot=await this.snapshot();for(const stream of this.streams)stream.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));}
- events(){const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);void this.snapshot().then(s=>target.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)}))).catch(e=>this.warningOnce(e));return target;}
+ events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);void this.snapshot().then(s=>target.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)}))).catch(e=>this.warningOnce(e));return target;}
  async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
  async snapshot(){const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
  async resources(query){const data={};for(;;){const result=await this.storage.wasm({op:'app_query',query,data,transfers:this.transferViews()});if(!result.needs.length)return result.value;
@@ -76,8 +80,8 @@ export class BrowserApp {
    default:throw Error('Unsupported application operation');
   }};const result=this.commands.catch(()=>{}).then(work);this.commands=result.then(()=>{},()=>{});return result;
  }
- async upload(id,index,file,signal,progress){if(signal.aborted)throw signal.reason;await this.fileImport([id,String(index)],{method:'PUT',body:file,signal});progress(file.size);}
- async resource(resource){let blob;switch(resource.kind){
+ async upload(id,index,file,signal,progress){if(this.closed)throw Error('FeedTorrent is closed');if(signal.aborted)throw signal.reason;await this.fileImport([id,String(index)],{method:'PUT',body:file,signal});progress(file.size);}
+ async resource(resource){if(this.closed)throw Error('FeedTorrent is closed');let blob;switch(resource.kind){
   case 'torrent':{const record=this.transfers.record(resource.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');blob=new Blob([record.metainfo],{type:'application/x-bittorrent'});break;}
   case 'backup':blob=this.exports?.get(resource.token);if(!blob)throw Error('Backup expired; prepare it again');this.exports.delete(resource.token);break;
   case 'image':blob=await this.image(resource,false);break;
@@ -169,5 +173,16 @@ export class BrowserApp {
  }
  async download(blob,name){const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
  async storageStatus(){return navigator.storage.estimate();}
- async close(){if(this.closed)return;this.closed=true;clearInterval(this.timer);clearTimeout(this.emitTimer);removeEventListener('online',this.recover);removeEventListener('pageshow',this.recover);document.removeEventListener('visibilitychange',this.recover);if(this.following)this.following.stopped=true;this.previews?.close();this.network?.close();for(const task of this.creating.values())task.canceled=true;await this.transfers?.close();await Promise.allSettled([...this.creating.values()].map(task=>task.promise));await Promise.allSettled([...this.jobs.values()]);await this.coreCommands.catch(()=>{});await this.saving.catch(()=>{});await this.storage.close();this.release?.();}
+ close({retainOwner=false}={}){this.retainOwner||=retainOwner;if(this.closing)return this.closing;this.closed=true;
+  // Fence the Worker before awaiting any producer. Its close message drains prior I/O.
+  const storage=this.storage.close();storage.catch(()=>{});this.network?.close();this.previews?.close();if(this.following)this.following.stopped=true;
+  this.closing=(async()=>{try{
+   await this.starting?.catch(()=>{});
+   clearInterval(this.timer);clearTimeout(this.emitTimer);removeEventListener('online',this.recover);removeEventListener('pageshow',this.recover);document.removeEventListener('visibilitychange',this.recover);this.streams.clear();
+   if(this.following)this.following.stopped=true;this.network?.close();for(const task of this.imports.values())task.cancelled=true;this.imports.clear();for(const task of this.creating.values())task.canceled=true;
+   await Promise.all([this.previews?.close(),this.transfers?.close()]);
+   await Promise.allSettled([...this.creating.values()].map(task=>task.promise));await Promise.allSettled([...this.jobs.values(),...this.restorations?.running.values()||[]]);
+   await this.commands.catch(()=>{});await this.coreCommands.catch(()=>{});await this.saving.catch(()=>{});await storage;
+  }finally{if(!this.retainOwner){this.release?.();await this.lock;}}})();return this.closing;
+ }
 }

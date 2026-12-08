@@ -19,10 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: macos-arm64
-            artifact: feedtorrent-macos-arm64
-            retention: '14'
           - os: ubuntu-24.04
             target: linux-amd64
             artifact: candidate-linux-amd64
@@ -31,6 +27,8 @@ jobs:
     timeout-minutes: 180
     env:
       NATIVE_JOBS: '2'
+      NATIVE_CACHE_TARGET: ${{ matrix.target }}
+      RUST_CACHE_ROLE: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,11 +84,31 @@ jobs:
             .tools/native
             .tools/libtorrent-build/CMakeCache.txt
           key: ${{ steps.native-key.outputs.key }}
+      - name: Identify Rust dependencies
+        id: rust-key
+        run: node dev/ci/rust-cache.mjs key
+      - name: Restore compiled Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Install compatible Rust dependencies
+        run: node dev/ci/rust-cache.mjs restore
       - name: Validate and package
         run: sh dev/ci/run.sh
       - name: Validate portable application core
         if: runner.os == 'Linux'
         run: node dev/tests/core-conformance.mjs
+      - name: Snapshot compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: node dev/ci/rust-cache.mjs snapshot
+      - name: Save compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
       - name: Upload native-validated package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -113,12 +131,310 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
+  macos-build:
+    name: macos-build
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      NATIVE_JOBS: '2'
+      NATIVE_CACHE_TARGET: macos-arm64
+      RUST_CACHE_ROLE: build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare toolchain
+        run: sh dev/ci/prepare.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+          key: downloads-macos-arm64-rust195-node24-${{ hashFiles('Cargo.lock', 'dev/package-lock.json') }}
+      - name: Identify native build
+        id: native-key
+        env:
+          NATIVE_CACHE_TARGET: macos-arm64
+        run: node dev/ci/native-cache-key.mjs
+      - name: Restore libtorrent
+        id: libtorrent-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .tools/native
+            .tools/libtorrent-build/CMakeCache.txt
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Check restored libtorrent
+        if: steps.libtorrent-cache.outputs.cache-hit == 'true'
+        run: |
+          sh dev/scripts/native-deps.sh --verify-source
+          test -s .tools/native/lib/libtorrent-rasterbar.a
+          test -s .tools/native/lib/libdatachannel-static.a
+          test -s .tools/native/lib/libjuice-static.a
+          test -s .tools/native/lib/libusrsctp.a
+          grep -Fqx "webtorrent:BOOL=ON" .tools/libtorrent-build/CMakeCache.txt
+          test -f .tools/native/include/libtorrent/version.hpp
+          grep -Fqx "prefix=$PWD/.tools/native" .tools/native/lib/pkgconfig/libtorrent-rasterbar.pc
+          grep -Fqx "CMAKE_INSTALL_PREFIX:PATH=$PWD/.tools/native" .tools/libtorrent-build/CMakeCache.txt
+          touch .tools/native/.ready
+      - name: Build libtorrent
+        if: steps.libtorrent-cache.outputs.cache-hit != 'true'
+        run: make native-deps
+      - name: Save libtorrent before tests
+        if: steps.libtorrent-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .tools/native
+            .tools/libtorrent-build/CMakeCache.txt
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Identify Rust dependencies
+        id: rust-key
+        run: node dev/ci/rust-cache.mjs key
+      - name: Restore compiled Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Install compatible Rust dependencies
+        run: node dev/ci/rust-cache.mjs restore
+      - name: Build candidate executable and Web
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          make build web
+          node dev/ci/package.mjs
+          node dev/ci/prebuilt.mjs create
+      - name: Share exact test inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-test-inputs
+          path: |
+            target/release/feedtorrent
+            dist/browser/
+            .runtime/ci/prebuilt.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Share candidate package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-macos-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 1
+      - name: Snapshot compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: node dev/ci/rust-cache.mjs snapshot
+      - name: Save compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Retain failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-macos-build
+          path: .runtime/
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  macos-native:
+    name: macos-native
+    needs: macos-build
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      NATIVE_JOBS: '2'
+      NATIVE_CACHE_TARGET: macos-arm64
+      RUST_CACHE_ROLE: native
+      NATIVE_TEST_JOBS: '2'
+      FEEDTORRENT_CI_MACOS_MULTICAST: sudo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare toolchain
+        run: sh dev/ci/prepare.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.npm
+          key: downloads-macos-arm64-rust195-node24-${{ hashFiles('Cargo.lock', 'dev/package-lock.json') }}
+      - name: Identify native build
+        id: native-key
+        env:
+          NATIVE_CACHE_TARGET: macos-arm64
+        run: node dev/ci/native-cache-key.mjs
+      - name: Restore libtorrent
+        id: libtorrent-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .tools/native
+            .tools/libtorrent-build/CMakeCache.txt
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Check restored libtorrent
+        if: steps.libtorrent-cache.outputs.cache-hit == 'true'
+        run: |
+          sh dev/scripts/native-deps.sh --verify-source
+          test -s .tools/native/lib/libtorrent-rasterbar.a
+          test -s .tools/native/lib/libdatachannel-static.a
+          test -s .tools/native/lib/libjuice-static.a
+          test -s .tools/native/lib/libusrsctp.a
+          grep -Fqx "webtorrent:BOOL=ON" .tools/libtorrent-build/CMakeCache.txt
+          test -f .tools/native/include/libtorrent/version.hpp
+          grep -Fqx "prefix=$PWD/.tools/native" .tools/native/lib/pkgconfig/libtorrent-rasterbar.pc
+          grep -Fqx "CMAKE_INSTALL_PREFIX:PATH=$PWD/.tools/native" .tools/libtorrent-build/CMakeCache.txt
+          touch .tools/native/.ready
+      - name: Build libtorrent
+        if: steps.libtorrent-cache.outputs.cache-hit != 'true'
+        run: make native-deps
+      - name: Save libtorrent before tests
+        if: steps.libtorrent-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .tools/native
+            .tools/libtorrent-build/CMakeCache.txt
+          key: ${{ steps.native-key.outputs.key }}
+      - name: Identify Rust dependencies
+        id: rust-key
+        run: node dev/ci/rust-cache.mjs key
+      - name: Restore compiled Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Install compatible Rust dependencies
+        run: node dev/ci/rust-cache.mjs restore
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-test-inputs
+          path: .
+      - name: Validate exact candidate executable
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          chmod +x target/release/feedtorrent
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          make test-deps
+          make check-native test-native-prebuilt
+      - name: Snapshot compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: node dev/ci/rust-cache.mjs snapshot
+      - name: Save compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Retain failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-macos-native
+          path: .runtime/
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  macos-ui:
+    name: macos-ui
+    needs: macos-build
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: downloads-macos-ui-node24-${{ hashFiles('dev/package-lock.json') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-test-inputs
+          path: .
+      - name: Prepare browser tests
+        run: |
+          chmod +x target/release/feedtorrent
+          make test-deps
+          node dev/node_modules/playwright/cli.js install --with-deps chrome webkit
+      - name: Validate exact candidate UI
+        run: |
+          node dev/ci/prebuilt.mjs verify
+          node dev/scripts/ui.mjs --project=webkit
+          node dev/scripts/ui.mjs publication-live.spec.ts news.spec.ts --project=chrome
+          node dev/ci/prebuilt.mjs verify
+      - name: Retain failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-macos-ui
+          path: .runtime/
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  macos-package:
+    name: macos-arm64
+    needs: [macos-build, macos-native, macos-ui]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-macos-arm64
+          path: dist
+      - name: Verify macOS package checksum
+        run: |
+          set -eu
+          cd dist
+          set -- *.sha256
+          test "$#" -eq 1
+          sha256sum -c "$1"
+      - name: Upload validated macOS package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: feedtorrent-macos-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   linux-ui-build:
     name: linux-ui-build
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       NATIVE_JOBS: '2'
+      NATIVE_CACHE_TARGET: linux-amd64
+      RUST_CACHE_ROLE: ui-build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -163,6 +479,17 @@ jobs:
           grep -Fqx "prefix=$PWD/.tools/native" .tools/native/lib/pkgconfig/libtorrent-rasterbar.pc
           grep -Fqx "CMAKE_INSTALL_PREFIX:PATH=$PWD/.tools/native" .tools/libtorrent-build/CMakeCache.txt
           touch .tools/native/.ready
+      - name: Identify Rust dependencies
+        id: rust-key
+        run: node dev/ci/rust-cache.mjs key
+      - name: Restore compiled Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
+      - name: Install compatible Rust dependencies
+        run: node dev/ci/rust-cache.mjs restore
       - name: Build UI test binary
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -188,6 +515,15 @@ jobs:
             target/release/feedtorrent.sha256
           if-no-files-found: error
           retention-days: 1
+      - name: Snapshot compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: node dev/ci/rust-cache.mjs snapshot
+      - name: Save compiled Rust dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/rust-cache
+          key: ${{ steps.rust-key.outputs.key }}
 
   linux-ui:
     name: linux-ui-${{ matrix.browser }}

@@ -1,0 +1,111 @@
+import {test,expect,chromium,firefox,webkit} from '@playwright/test';
+import {createServer} from 'node:http';
+import {readFile,rm} from 'node:fs/promises';
+import {join,resolve,extname,sep} from 'node:path';
+import {temporary,startApp,cleanup} from './helpers.mjs';
+import {firefoxOptions} from './firefox.mjs';
+const preferences=['themeMode','newsHideRead','postTreeFolded','feedTreeFolded','postArchiveOpen','feedArchiveOpen'];
+const snapshot=(page:any)=>page.evaluate(()=>(window as any).feedtorrentServices.execute({kind:'snapshot'}));
+const ready=async(page:any)=>{await expect.poll(()=>page.evaluate(()=>!!(window as any).feedtorrentServices)).toBe(true);await expect(page.locator('#open-button')).toBeEnabled();};
+async function fixture(browserName:string){
+ const root=await temporary(),assets=resolve('dist/browser');
+ const server=createServer(async(req,res)=>{try{
+  const path=new URL(req.url!,'http://localhost').pathname;
+  if(path==='/sub/empty'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><div id="notice" hidden><span></span></div><div id="status"></div><div id="network"></div>');return;}
+  if(path==='/pending-json'){res.writeHead(200,{'Content-Type':'application/json'});res.write('{');return;}
+  if(path.startsWith('/dht/')){res.writeHead(404);res.end('{}');return;}
+  if(!path.startsWith('/sub/'))throw Error('Invalid prefix');
+  const file=resolve(assets,'.'+(path==='/sub/'?'/index.html':path.slice(4)));if(!file.startsWith(assets+sep))throw Error('Invalid path');
+  res.setHeader('Content-Type',({'.html':'text/html','.js':'text/javascript','.wasm':'application/wasm','.css':'text/css'} as any)[extname(file)]||'application/octet-stream');res.end(await readFile(file));
+ }catch{res.writeHead(404);res.end();}});
+ const sockets=new Set<any>();server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+(server.address() as any).port;
+ let context:any;
+ try{context=await ({chromium,firefox,webkit} as any)[browserName].launchPersistentContext(join(root,'profile'),{headless:true,...(browserName==='chromium'?{channel:'chrome'}:browserName==='firefox'?firefoxOptions():{})});}
+ catch(error){for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});throw error;}
+ await context.route('**/*',async(route:any)=>{const u=route.request().url();if(!u.startsWith(base+'/')&&!u.startsWith('blob:'))await route.abort();else await route.continue();});
+ return {base,context,page:context.pages()[0],async close(){await context.close();for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});}};
+}
+const row=(page:any)=>page.evaluate(async()=>{const db=await new Promise<IDBDatabase>((resolve,reject)=>{const r=indexedDB.open('feedtorrent-browser',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});try{return await new Promise<any>((resolve,reject)=>{const r=db.transaction('state').objectStore('state').get('app');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}finally{db.close();}});
+const namespaces=(page:any)=>page.evaluate(async()=>{const names=[];for await(const [name]of (await navigator.storage.getDirectory() as any).entries())names.push(name);return names.sort();});
+const reset=async(page:any)=>{const navigation=page.waitForURL((u:URL)=>u.pathname==='/sub/'&&!u.search&&!u.hash,{waitUntil:'commit'});await page.evaluate(()=>{void (window as any)._full_reset();});await navigation;await ready(page);};
+
+test('Web reset removes owned data, preserves neighbors, rejects another owner and retries partial errors',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;const errors:string[]=[];page.on('pageerror',(e:any)=>errors.push(e.message));
+ try{
+  await page.goto(base+'/sub/?old=1#/library');await ready(page);
+  await page.evaluate(async({preferences,base})=>{
+   const service=(window as any).feedtorrentServices,exec=(kind:string,command:any)=>service.execute({kind,command});
+   const state=await exec('snapshot',undefined);await exec('command',{type:'configure',settings:{...state.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}});
+   const password='reset test password';await exec('publishing',{action:'create_key',password,confirmation:password});await exec('publishing',{action:'create_post',title:'Erase this post'});
+   const {id}=await exec('creation',{action:'create_draft'}),draft=await exec('creation',{action:'get_draft',id});
+   const task=await service.execute({kind:'import_start',owner:{kind:'creation',id},page:draft.draft.root,revision:draft.revision,files:[{path:['erase.bin'],size:3}]});
+   await service.upload(task.id,0,new File([new Uint8Array([9,8,7])],'erase.bin'),new AbortController().signal,()=>{});await service.execute({kind:'import_commit',id:task.id});
+   for(const name of preferences)localStorage.setItem(name,name==='themeMode'?'dark':'true');localStorage.setItem('neighbor','keep');
+   const root=await navigator.storage.getDirectory();await root.getDirectoryHandle('feedtorrent-'+ 'a'.repeat(32),{create:true});await root.getDirectoryHandle('feedtorrent-short',{create:true});
+   await root.getFileHandle('feedtorrent-'+ 'b'.repeat(32),{create:true});const foreign=await root.getDirectoryHandle('neighbor',{create:true}),file=await foreign.getFileHandle('keep',{create:true}),writer=await file.createWritable();await writer.write('foreign bytes');await writer.close();
+   const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('neighbor',1);r.onupgradeneeded=()=>r.result.createObjectStore('keep');r.onsuccess=()=>resolve(r.result);});await new Promise<void>((resolve,reject)=>{const tx=db.transaction('keep','readwrite');tx.objectStore('keep').put('foreign state','key');tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);});db.close();
+  },{preferences,base});
+  const before=await row(page),oldNames=await namespaces(page);expect((await snapshot(page)).publishing.has_key).toBe(true);
+  const other=await context.newPage();await other.goto(base+'/sub/');await expect(other.locator('#status')).toHaveText('Unavailable');
+  expect(await other.evaluate(async()=>{try{await (window as any)._full_reset();return 'unexpected';}catch(e){return String(e);}})).toMatch(/another tab/);expect(await row(page)).toEqual(before);expect(await namespaces(page)).toEqual(oldNames);await other.close();
+  // Fail after one namespace has been deleted, retaining ownership and stopping services.
+  await page.evaluate(()=>{const original=navigator.storage.getDirectory.bind(navigator.storage);(window as any).restoreOPFS=()=>navigator.storage.getDirectory=original;navigator.storage.getDirectory=async()=>{const root=await original();let removed=false;return new Proxy(root,{get(target,key){if(key==='removeEntry')return async(...args:any[])=>{if(removed)throw Error('Injected OPFS reset failure');removed=true;return (target.removeEntry as any)(...args);};const v=(target as any)[key];return typeof v==='function'?v.bind(target):v;}});};});
+  const concurrent=await page.evaluate(async()=>{const a=(window as any)._full_reset(),b=(window as any)._full_reset();return {same:a===b,error:await a.then(()=>'',(e:any)=>String(e))};});expect(concurrent.same).toBe(true);expect(concurrent.error).toContain('Injected OPFS reset failure');await expect(page.locator('#notice')).toContainText('Injected OPFS reset failure');expect(page.url()).toContain('?old=1');
+  expect(await page.evaluate(async()=>{try{await (window as any).feedtorrentServices.execute({kind:'snapshot'});return '';}catch(e){return String(e);}})).toContain('closed');
+  const observer=await context.newPage();await observer.goto(base+'/sub/empty');expect(await observer.evaluate(()=>navigator.locks.request('feedtorrent-browser-owner',{ifAvailable:true},lock=>!!lock))).toBe(false);await observer.close();
+  await page.evaluate(()=>{(window as any).restoreOPFS();const original=indexedDB.deleteDatabase.bind(indexedDB);(window as any).restoreIDB=()=>indexedDB.deleteDatabase=original;indexedDB.deleteDatabase=()=>{const req:any={error:Error('Injected IDB reset failure')};queueMicrotask(()=>req.onerror());return req;};});
+  expect(await page.evaluate(()=>(window as any)._full_reset().then(()=>'',(e:any)=>String(e)))).toContain('Injected IDB reset failure');expect(page.url()).toContain('?old=1');expect((await row(page)).storage_namespace).toBe(before.storage_namespace);
+  await page.evaluate(()=>(window as any).restoreIDB());
+  const blocker=await context.newPage();await blocker.goto(base+'/sub/empty');await blocker.evaluate(async()=>{(window as any).blockedDB=await new Promise(resolve=>{const r=indexedDB.open('feedtorrent-browser');r.onsuccess=()=>resolve(r.result);});});
+  expect(await page.evaluate(()=>(window as any)._full_reset().then(()=>'',(e:any)=>String(e)))).toContain('Close other FeedTorrent tabs');expect(page.url()).toContain('?old=1');
+  await blocker.evaluate(()=>(window as any).blockedDB.close());await blocker.close();await reset(page);
+  const after=await snapshot(page);expect(after.posts).toHaveLength(1);expect(after.publishing.has_key).toBe(false);expect(after.publishing.posts).toHaveLength(0);expect(after.transfers).toHaveLength(0);expect((await row(page)).storage_namespace).not.toBe(before.storage_namespace);expect(await page.evaluate(()=>(window as any).feedtorrentServices.execute({kind:'creation',command:{action:'list'}}))).toMatchObject({drafts:[]});
+  expect(await namespaces(page)).toEqual(expect.arrayContaining(['feedtorrent-short','feedtorrent-'+'b'.repeat(32),'neighbor']));
+  for(const name of oldNames.filter((n:string)=>/^feedtorrent-[a-f0-9]{32}$/.test(n)&&n!=='feedtorrent-'+'b'.repeat(32)))expect(await namespaces(page)).not.toContain(name);
+  expect(await page.evaluate(async preferences=>{const root=await navigator.storage.getDirectory(),db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('neighbor');r.onsuccess=()=>resolve(r.result);});try{return {preferences:preferences.map(n=>localStorage.getItem(n)),local:localStorage.getItem('neighbor'),file:await(await(await root.getDirectoryHandle('neighbor')).getFileHandle('keep')).getFile().then(f=>f.text()),row:await new Promise(resolve=>{const r=db.transaction('keep').objectStore('keep').get('key');r.onsuccess=()=>resolve(r.result);})};}finally{db.close();}},preferences)).toEqual({preferences:preferences.map(()=>null),local:'keep',file:'foreign bytes',row:'foreign state'});
+  await page.reload();await ready(page);expect((await snapshot(page)).posts).toHaveLength(1);expect((await row(page)).initial_post).toBeNull();expect(errors).toEqual([]);
+ }finally{await f.close();}
+});
+
+test('Web reset is available for corrupt stores and while startup owns the lock',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;let release=()=>{};
+ try{
+  await page.goto(base+'/sub/empty');await page.evaluate(async()=>{const db=await new Promise<IDBDatabase>(resolve=>{const r=indexedDB.open('feedtorrent-browser',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);});await new Promise<void>(resolve=>{const tx=db.transaction('state','readwrite');tx.objectStore('state').put(null,'app');tx.oncomplete=()=>resolve();});db.close();});
+  await page.goto(base+'/sub/');await expect(page.locator('#status')).toHaveText('Unavailable');expect(await row(page)).toBeNull();await reset(page);expect((await snapshot(page)).posts).toHaveLength(1);
+  // Hold real Worker initialization in flight; reset must not release ownership or publish services.
+  let requested=false;const gate=new Promise<void>(r=>release=r);await context.route('**/browser/feedtorrent.wasm',async(route:any)=>{requested=true;await gate;await route.continue();});
+  await page.goto(base+'/sub/?magnet=old#/open?magnet=magnet%3A%3Fxt%3Durn%3Abtih%3A'+'a'.repeat(40),{waitUntil:'domcontentloaded'});await expect.poll(()=>requested).toBe(true);
+  await page.evaluate(()=>{(window as any).resetResult=(window as any)._full_reset().catch((e:any)=>{(window as any).resetError=String(e);});});
+  const observer=await context.newPage();await observer.goto(base+'/sub/empty');expect(await observer.evaluate(()=>navigator.locks.request('feedtorrent-browser-owner',{ifAvailable:true},lock=>!!lock))).toBe(false);await observer.close();
+  expect(await page.evaluate(()=>!!(window as any).feedtorrentServices)).toBe(false);await context.unroute('**/browser/feedtorrent.wasm');const navigation=page.waitForURL((u:URL)=>!u.search&&!u.hash,{waitUntil:'commit'});release();await navigation;await ready(page);expect((await snapshot(page)).posts).toHaveLength(1);await expect(page.locator('#open-dialog')).toBeHidden();
+ }finally{release();await f.close();}
+});
+
+test('Web reset fences active import, transfer, preview and publication I/O before deletion',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;let releasePut=()=>{};
+ try{
+  await page.goto(base+'/sub/empty');
+  await page.evaluate(async base=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string),{registerFullReset}=await import('./browser/reset.js' as string);const app=(window as any).testApp=new BrowserApp();registerFullReset(app,(e:any)=>{(window as any).resetError=String(e);});await app.start();
+   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
+   const password='active reset password';await app.execute({kind:'publishing',command:{action:'create_key',password,confirmation:password}});const post=await app.execute({kind:'publishing',command:{action:'create_post',title:'Active publication'}});(window as any).resetPost=post.id;
+   const draft=await app.execute({kind:'publishing',command:{action:'get_post',id:post.id}});draft.draft.pages[0].body='# Active publication';const saved=await app.execute({kind:'publishing',command:{action:'save_draft',id:post.id,revision:draft.revision,draft:draft.draft}});(window as any).resetRevision=saved.revision;
+   const {id}=await app.execute({kind:'creation',command:{action:'create_draft'}}),d=await app.execute({kind:'creation',command:{action:'get_draft',id}}),task=await app.execute({kind:'import_start',owner:{kind:'creation',id},page:d.draft.root,revision:d.revision,files:[{path:['active.bin'],size:3*1024*1024}]});
+   const call=app.storage.call.bind(app.storage);let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);(window as any).releaseImport=release;app.storage.call=async(v:any)=>{if(v.op==='source_write'&&v.offset===1024*1024){(window as any).importWaiting=true;await gate;}return call(v);};
+   (window as any).upload=app.upload(task.id,0,new File([new Uint8Array(3*1024*1024)],'active.bin'),new AbortController().signal,()=>{}).then(()=>false,()=>true);
+   void app.execute({kind:'command',command:{type:'add_magnet',uri:'magnet:?xt=urn:btih:'+'c'.repeat(40)}}).catch(()=>{});
+  },base);
+  await expect.poll(()=>page.evaluate(()=>(window as any).importWaiting)).toBe(true);
+  let putWaiting=false;const putGate=new Promise<void>(r=>releasePut=r);await context.route('**/dht/mutable/**',async(route:any)=>{if(route.request().method()==='PUT'){putWaiting=true;await putGate;await route.abort().catch(()=>{});}else await route.fulfill({status:404,body:'{}'});});
+  await page.evaluate(()=>{const app=(window as any).testApp;void app.execute({kind:'publishing',command:{action:'publish',id:(window as any).resetPost,revision:(window as any).resetRevision,password:'active reset password'}});(window as any).preview=app.execute({kind:'source_preview',uri:'magnet:?xt=urn:btih:'+'c'.repeat(40)}).catch(()=>{});});
+  await expect.poll(async()=>{const post=await page.evaluate(async()=>{const app=(window as any).testApp;return (await app.snapshot()).publishing.posts.find((p:any)=>p.id===(window as any).resetPost);});if(post?.state==='Error')throw Error(post.error);return putWaiting;}).toBe(true);await expect.poll(()=>page.evaluate(()=>(window as any).testApp.previews.active.size)).toBe(1);
+  await page.evaluate(base=>{(window as any).pendingBody=(window as any).testApp.network.request(base+'/pending-json').then(()=>false,()=>true);},base);await expect.poll(()=>page.evaluate(()=>(window as any).testApp.network.controllers.size)).toBe(2);expect(await page.evaluate(()=>(window as any).testApp.transfers.live.size)).toBeGreaterThan(0);
+  // Delay deletion after shutdown to inspect the fence and let the old upload resume.
+  await page.evaluate(()=>{const original=navigator.storage.getDirectory.bind(navigator.storage);let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);(window as any).releaseReset=release;navigator.storage.getDirectory=async()=>{(window as any).deleting=true;await gate;return original();};(window as any).reset=(window as any)._full_reset();});
+  await expect.poll(()=>page.evaluate(()=>(window as any).deleting)).toBe(true);
+  expect(await page.evaluate(async()=>{const app=(window as any).testApp;(window as any).releaseImport();return {uploadRejected:await (window as any).upload,bodyRejected:await (window as any).pendingBody,closed:app.storage.closed,pending:app.storage.pending.size,transfers:app.transfers.live.size,network:app.network.controllers.size,previews:app.previews.active.size,same:app.close()===app.close()};})).toEqual({uploadRejected:true,bodyRejected:true,closed:true,pending:0,transfers:0,network:0,previews:0,same:true});
+  const navigation=page.waitForURL((u:URL)=>u.pathname==='/sub/'&&!u.hash&&!u.search,{waitUntil:'commit'});await page.evaluate(()=>(window as any).releaseReset());await navigation;await ready(page);const state=await snapshot(page);expect(state.publishing.has_key).toBe(false);expect(state.publishing.posts).toHaveLength(0);expect(state.transfers).toHaveLength(0);expect(state.posts).toHaveLength(1);
+ }finally{releasePut();await f.close();}
+});
+
+test('native entry does not expose the browser reset',async({page})=>{const root=await temporary();let app:any;try{app=await startApp(root);await page.goto(app.url);await expect(page.locator('#open-button')).toBeEnabled();expect(await page.evaluate(()=>typeof (window as any)._full_reset)).toBe('undefined');}finally{await cleanup(root,app);}});

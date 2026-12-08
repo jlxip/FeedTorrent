@@ -178,7 +178,7 @@ async function scenarios() {
       tracker: true,
       announce: [tr.udp],
     });
-    assert.equal(ref.client.utp, true);
+    assert.equal(ref.client.utp, true, JSON.stringify(ref.errors));
     const wires = [];
     ref.torrent.on("wire", (wire) => wires.push(wire.type));
     await new Promise((r) => ref.client._connPool.tcpServer.close(r));

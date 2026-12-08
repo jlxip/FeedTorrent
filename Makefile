@@ -12,6 +12,8 @@ UNIT_ARGS = --workspace
 ALL_NATIVE_SUITES = bep44 bep50 network peers tls private edge-cases open-cwd posts publishing key-vault retention organization storage creation images http-ports webtorrent startup first-run replica-identity source-preview dht-gateway dht-gateway-write dht-gateway-notify program-version application-updates
 
 NATIVE_SUITES = $(ALL_NATIVE_SUITES)
+NATIVE_TEST_JOBS ?= 1
+NATIVE_TEST = node dev/scripts/native.mjs --all "$(ALL_NATIVE_SUITES)" --jobs "$(NATIVE_TEST_JOBS)"
 
 all: build
 
@@ -25,7 +27,7 @@ runweb: web
 test-browser: web build test-deps
 	$(BROWSER_TEST)
 
-.PHONY: all root build deps native-deps web native licenses run test test-native test-unit test-integration test-integration-body test-build test-platform test-ui test-ports check check-native check-rust check-web check-wasm test-safari test-deps verify-source clean host-wasm host-ui host-browser
+.PHONY: all root build deps native-deps web native licenses run test test-native-prebuilt test-integration-prebuilt test-native test-unit test-integration test-integration-body test-build test-platform test-ui test-ports check check-native check-rust check-web check-wasm test-safari test-deps verify-source clean host-wasm host-ui host-browser
 # GNU Make and BSD make expose requested goals under different names. Keep
 # preparation in a child graph so the preflight finishes before parallel work.
 test-ports:
@@ -70,6 +72,18 @@ test: test-ports
 	$(MAKE) test-unit test-integration-body test-build test-platform host-wasm host-ui host-browser
 test-native: test-ports
 	$(MAKE) test-unit test-integration-body test-build test-platform
+# CI consumers receive the audited executable before compiling unit tests/examples.
+test-native-prebuilt: test-ports
+	node dev/ci/prebuilt.mjs verify
+	$(MAKE) test-unit
+	$(MAKE) test-integration-prebuilt
+	$(MAKE) test-build
+	@if [ "$$(uname -s)" = OpenBSD ]; then node dev/tests/desktop.mjs; fi
+	node dev/ci/prebuilt.mjs verify
+test-integration-prebuilt: web-assets native-deps test-deps
+	$(NATIVE_TEST) --validate -- $(NATIVE_SUITES)
+	cargo build --locked --release -p feedtorrent-libtorrent -p feedtorrent-pubsub-udp --examples
+	$(NATIVE_TEST) -- $(NATIVE_SUITES)
 test-unit: web-assets native-deps
 	node dev/tests/rtc-admission.mjs
 	node dev/scripts/unit.mjs $(UNIT_ARGS)
@@ -77,14 +91,13 @@ test-build: $(NPM_READY) root
 	node dev/tests/make-entry.mjs
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
-	node --test dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs
+	node --test dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
 test-integration: test-ports
 	$(MAKE) test-integration-body
 test-integration-body: build test-deps
-	@test -n "$(NATIVE_SUITES)" || { echo 'No native suites selected.' >&2; exit 2; }
-	@set -e; for suite in $(NATIVE_SUITES); do case " $(ALL_NATIVE_SUITES) " in *" $$suite "*) ;; *) echo "Unknown native suite: $$suite" >&2; exit 2;; esac; done
+	$(NATIVE_TEST) --validate -- $(NATIVE_SUITES)
 	cargo build --locked --release -p feedtorrent-libtorrent -p feedtorrent-pubsub-udp --examples
-	@set -e; for suite in $(NATIVE_SUITES); do node "dev/tests/$$suite.mjs"; done
+	$(NATIVE_TEST) -- $(NATIVE_SUITES)
 test-platform: build test-deps
 	@if [ "$$(uname -s)" = OpenBSD ]; then node dev/tests/desktop.mjs; fi
 test-ui: build test-deps web

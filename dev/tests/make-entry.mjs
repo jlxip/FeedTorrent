@@ -13,6 +13,7 @@ try {
   const project = join(root, "project"), elsewhere = join(root, "elsewhere"), bin = join(root, "bin");
   for (const dir of ["dev/scripts", "dev/tests", "dev/cmake", "backends/libtorrent/src/native/include/libtorrent/aux_", "dev/node_modules/typescript/bin", "app", "web/vendor", ".runtime"]) await mkdir(join(project, dir), { recursive: true });
   await mkdir(elsewhere); await mkdir(bin);
+  await mkdir(join(project,"dev/ci"));await writeFile(join(project,"dev/ci/prebuilt.mjs"),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"prebuilt:"+process.argv[2]+"\\n");\n');
   await copyFile("Makefile", join(project, "Makefile"));
   await copyFile("dev/scripts/web.sh", join(project, "dev/scripts/web.sh"));
   // Real Make graph and TypeScript emitter, with expensive native tools replaced
@@ -26,6 +27,7 @@ try {
   for (const file of ["basecoat-vega-1.0.2.min.css","lucide-0.468.0.min.js","basecoat-runtime-1.0.2.min.js","basecoat-tabs-1.0.2.min.js","basecoat-sidebar-1.0.2.min.js","basecoat-dropdown-menu-1.0.2.min.js"]) await writeFile(join(project,"web/vendor",file),file);
   await writeFile(join(project,"dev/tests/rtc-admission.mjs"),"// Native policy is covered by its own suite.\n");
   await copyFile("dev/scripts/unit.mjs",join(project,"dev/scripts/unit.mjs"));
+  await copyFile("dev/scripts/native.mjs",join(project,"dev/scripts/native.mjs"));
   await copyFile("dev/scripts/clippy.sh",join(project,"dev/scripts/clippy.sh"));
   await copyFile("dev/scripts/test-ports.mjs",join(project,"dev/scripts/test-ports-real.mjs"));
   await writeFile(join(project,"dev/scripts/test-ports.mjs"),`import{appendFileSync}from"node:fs";import{needsPorts}from"./test-ports-real.mjs";const a=process.argv.slice(2),words=f=>(a[a.indexOf(f)+1]||'').trim().split(/\\s+/);if(needsPorts(words('--goals'),words('--native-suites'))){appendFileSync(process.env.BUILD_LOG,"port-check\\n");if(process.env.PORT_CHECK_RESULT){console.error("Close any open FeedTorrent instances");process.exit(1)}}\n`);
@@ -37,6 +39,7 @@ try {
   const suites=suiteList[1].trim().split(/\s+/);
   for(const name of [...suites,"make-entry","desktop","bep-consumer","posts-consumer","core-conformance","browser"])
     await writeFile(join(project,"dev/tests",name+".mjs"),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:'+name+'\\n");\n');
+  for(const name of ['native-runner','prebuilt','rust-cache','post-fixtures'])await writeFile(join(project,'dev/tests',name+'.test.mjs'),'// Checked independently.\n');
   await writeFile(join(project,'dev/tests/validation-env.py'),'print("validation fixture")\n');
   await writeFile(join(project,'dev/tests/promote.py'),'print("promotion fixture")\n');
   await writeFile(join(project,'dev/tests/package.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:package\\n");\n');
@@ -117,6 +120,9 @@ fi
   await writeFile(join(project,".runtime/fail-cargo"),"");const licenses=await count("licenses");
   assert.throws(()=>make(["run"]));assert.equal(await count("licenses"),licenses);
   await rm(join(project,".runtime/fail-cargo"));
+  await writeFile(log,"");make(["test-native-prebuilt","NATIVE_SUITES=publishing key-vault"]);
+  assert.equal(await count("prebuilt:verify"),2);assert.equal(await count("cargo:build --locked --release"),1,"prebuilt validation builds only examples");assert.equal(await count("licenses"),0);
+  assert((await calls()).includes("cargo:build --locked --release -p feedtorrent-libtorrent -p feedtorrent-pubsub-udp --examples"));
   // Removing an input must invalidate the web stage even though it no longer
   // appears in Make's wildcard list. Keep other prerequisites older than ready.
   for(const dir of ["web","web/vendor"]){

@@ -3,7 +3,7 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 export function needsPorts(goals,suites) {
-  return goals.some(goal=>['test','test-native','test-ports'].includes(goal)) ||
+  return goals.some(goal=>['test','test-native','test-native-prebuilt','test-ports'].includes(goal)) ||
     (goals.includes('test-integration') && suites.includes('http-ports'));
 }
 

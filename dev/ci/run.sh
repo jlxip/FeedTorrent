@@ -2,6 +2,7 @@
 set -eu
 export PATH="$HOME/.cargo/bin:$PATH"
 export NATIVE_JOBS=${NATIVE_JOBS:-2}
+export NATIVE_TEST_JOBS=${NATIVE_TEST_JOBS:-2}
 host=$(uname -s)
 if [ "$host" = Darwin ]; then
   export MACOSX_DEPLOYMENT_TARGET=15.0

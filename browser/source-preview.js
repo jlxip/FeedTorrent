@@ -1,11 +1,11 @@
 import WebTorrent from './webtorrent.js';
 export class SourcePreviews {
- constructor(storage,network,settings){this.storage=storage;this.network=network;this.settings=settings;this.active=new Set();}
+ constructor(storage,network,settings){this.storage=storage;this.network=network;this.settings=settings;this.active=new Map();}
  async resolve(uri,signal){
-  if(this.active.size>=4)throw Error('Preview is busy');
+  if(this.closed)throw Error('FeedTorrent is closed');if(this.active.size>=4)throw Error('Preview is busy');
   const controller=new AbortController(),abort=()=>controller.abort(signal.reason);
   if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
-  this.active.add(controller);const timer=setTimeout(()=>controller.abort(Error('Title unavailable')),30000);
+  let finished;this.active.set(controller,new Promise(resolve=>finished=resolve));const timer=setTimeout(()=>controller.abort(Error('Title unavailable')),30000);
   let client;
   try{
    const inspected=await this.storage.wasm({op:'inspect',uri});controller.signal.throwIfAborted();
@@ -31,8 +31,8 @@ export class SourcePreviews {
   }finally{
    clearTimeout(timer);signal?.removeEventListener('abort',abort);
    if(client)await new Promise(resolve=>client.destroy(()=>resolve()));
-   this.active.delete(controller);
+   this.active.delete(controller);finished();
   }
  }
- close(){for(const controller of this.active)controller.abort(Error('FeedTorrent is closed'));}
+ close(){this.closed=true;for(const controller of this.active.keys())controller.abort(Error('FeedTorrent is closed'));return Promise.all(this.active.values());}
 }
