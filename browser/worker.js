@@ -44,6 +44,7 @@ async function command(v){if(v.op==='init')return init();
  case 'load':return transaction('readonly',(store,done)=>{const req=store.openCursor('app');req.onsuccess=()=>{const row=req.result;if(!row)done(null);else if(!row.value||typeof row.value!=='object'||Array.isArray(row.value))store.transaction.abort();else done(row.value);};});
  case 'save':return transaction('readwrite',store=>store.put(v.state,'app'));
  case 'wasm':{
+  if(v.value.op==='app_restore_prepare'&&v.value.action==='catalog'){try{await prepareSources({pages:[{entries:[{kind:'files',files:v.value.package.files}]}]});return call(v.value);}finally{building=false;closeAll();}}
   if(v.value.op==='build'||v.value.op==='build_torrent'||v.value.op==='import_draft'){try{await prepareSources(v.value.op==='import_draft'?{pages:[{entries:[{kind:'files',files:v.value.files}]}]}:v.value.draft||{pages:[{entries:[{kind:'files',files:v.value.files}]}]});return call(v.value);}finally{building=false;closeAll();}}
   if(v.value.op==='item_file'){await handle(v.value.file.source);try{return call(v.value);}finally{building=false;closeAll();}}
   return call(v.value);
@@ -53,6 +54,21 @@ async function command(v){if(v.op==='init')return init();
  case 'source_write':{const h=await handle(safe(v.name),true);if(v.offset===0)h.truncate(0);if(v.offset+v.data.length>v.total)throw Error('Source length mismatch');if(h.write(v.data,{at:v.offset})!==v.data.length)throw Error('Browser storage write was incomplete');h.flush();return true;}
  case 'source_size':return (await handle(safe(v.name))).getSize();
  case 'source_read':{const h=await handle(safe(v.name)),bytes=new Uint8Array(v.length);if(h.read(bytes,{at:v.offset})!==bytes.length)throw Error('Source file is incomplete');return bytes;}
+ case 'restore_sources':{
+  if(!/^[a-f0-9]{40}$/.test(v.owner))throw Error('Invalid restoration owner');
+  const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),files=[];let offset=0;
+  for(const entry of meta.entries){
+   if(!entry.padding){const name=`sources/restored-${v.owner}-${meta.id}-${entry.index}`;(await handle(name,true)).truncate(0);let written=0;
+    for(let piece=Math.floor(offset/meta.piece_length);piece*meta.piece_length<offset+entry.length;piece++){
+     const bytes=await verifiedPiece(meta,piece),start=piece*meta.piece_length,part=bytes.subarray(Math.max(0,offset-start),Math.min(bytes.length,offset+entry.length-start));
+     if((await handle(name)).write(part,{at:written})!==part.length)throw Error('Browser storage write was incomplete');written+=part.length;
+    }
+    (await handle(name)).flush();files.push({path:entry.path,source:name,length:entry.length,modified:'browser'});
+   }
+   offset+=entry.length;
+  }
+  return files;
+ }
  case 'prepare':return prepareTorrent(v);
  case 'cached':return cached(v);
  case 'read_cached':return readCached(v);

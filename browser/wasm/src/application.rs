@@ -63,8 +63,37 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             let transition=APP.with(|app|app.borrow().transition(request,ContextData{capabilities:&caps,running:&running,creating:n(v,"creating")? as usize,now:n(v,"now")?,entropy:*entropy}))?;
             prepare(transition)?
         }
+        "app_restore_job"=>APP.with(|app|{let app=app.borrow();let id=s(v,"id")?;
+            let Some(job)=app.restorations.get(id) else{return Ok(Value::Null)};
+            let Some(post)=app.library.posts.get(id) else{return Ok(Value::Null)};
+            if post.revision!=job.revision {bail!("Post changed during recovery");}
+            let next=job.wanted.iter().find(|(hash,_)|!job.catalogs.contains_key(*hash)).map(|(hash,data)|json!({"hash":hash,"metainfo":data}));
+            Ok::<_,anyhow::Error>(json!({"id":id,"revision":job.revision,"magnet":post.magnet,"next":next}))
+        })?,
+        "app_restore_prepare"=>{
+            let mut state=APP.with(|app|app.borrow().clone());let id=s(v,"id")?;
+            let post=state.library.posts.get(id).context("Own post not found")?;
+            let job=state.restorations.get_mut(id).context("Post recovery canceled")?;
+            if post.revision!=n(v,"revision")? || job.revision!=post.revision {bail!("Post changed during recovery");}
+            match s(v,"action")? {
+                "begin"=>{let remote=if v["record"].is_null(){None}else{Some(SignedRecord::from_record(&record(&v["record"])?))};job.begin(&post.magnet,remote)?;}
+                "catalog"=>{job.catalog(&post.magnet,serde_json::from_value(v["package"].clone())?,open)?;}
+                "error"=>{job.error=s(v,"error")?.into();job.phase="Post recovery failed".into();job.retry_at=n(v,"now")?.saturating_add(30000);}
+                _=>bail!("Unsupported recovery action"),
+            }
+            let complete=s(v,"action")?!="error" && job.finish(&mut state.library,id)?;
+            if complete{state.restorations.remove(id);}
+            state.validate(&caps)?;
+            prepare(Transition{state,reply:json!({"complete":complete}),effects:Vec::new()})?
+        }
         "app_source_prepare"=>{
             let mut state=APP.with(|app|app.borrow().clone());
+            if let Some(post)=v["owner"].as_str().and_then(|owner|owner.strip_prefix("restoring:")) {
+                let job=state.restorations.get(post).context("Post recovery canceled")?;let id=s(v,"id")?;
+                if !job.wanted.contains_key(id) || state.library.posts.get(post).is_none_or(|p|p.revision!=job.revision) {bail!("Catalog is not referenced by the restored post");}
+                state.retention.claim(&format!("own:{post}"),id,None)?;state.validate(&caps)?;
+                return Ok(Some(prepare(Transition{state,reply:Value::Null,effects:Vec::new()})?));
+            }
             let origin=if let Some(owner)=v["owner"].as_str(){let (kind,id)=owner.split_once(':').context("Invalid source owner")?;Some(match kind{"followed"=>feedtorrent_core::retention::SourceOrigin::Followed{id:id.into()},"own"=>feedtorrent_core::retention::SourceOrigin::Publication{id:id.into(),operation:n(v,"operation")?},_=>bail!("Invalid source owner")})}else if v["origin"].is_null(){None}else{Some(serde_json::from_value::<feedtorrent_core::retention::SourceOrigin>(v["origin"].clone())?)};
             let view=feedtorrent_core::publishing::view(&state.library,String::new());let id=s(v,"id")?;
             let claim=POSTS.with(|p|feedtorrent_core::retention::source_claim(&state.retention,id,origin.as_ref(),Some(&view),p.borrow().suppressed(id),v["catalog_available"].as_bool().unwrap_or(false),v["catalog_reference"].as_bool().unwrap_or(false)))?;
@@ -90,7 +119,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             APP.with(|app|*app.borrow_mut()=transition.state);json!({"effects":effects})
         }
         "app_rollback"=>{CANDIDATE.with(|p|{if p.borrow().as_ref().is_some_and(|p|Some(p.token)==v["token"].as_u64()){p.borrow_mut().take();}});Value::Null}
-        "app_view"=>APP.with(|app|{let app=app.borrow();let mut view=app.view();view["application_version"]=json!(env!("CARGO_PKG_VERSION"));view["capabilities"]=json!(caps);view["sources"]=json!(app.sources());let transfer_views=transfers(v)?.into_iter().map(|mut t|{app.retention.decorate(&mut t);t}).collect::<Vec<_>>();view["transfers"]=json!(transfer_views);view["library_posts"]=POSTS.with(|p|resources::query(&app,&p.borrow(),transfers(v)?,BTreeMap::new(),resources::Query::Library))?["value"].clone();Ok::<_,anyhow::Error>(view)})?,
+        "app_view"=>APP.with(|app|{let app=app.borrow();let mut view=app.view();view["application_version"]=json!(env!("CARGO_PKG_VERSION"));view["capabilities"]=json!(caps);for post in view["publishing"]["posts"].as_array_mut().unwrap(){if let Some(job)=app.restorations.get(post["id"].as_str().unwrap_or("")){let views=transfers(v)?;let totals=views.iter().filter(|t|job.wanted.contains_key(&t.id)).fold((0u64,0u64),|(verified,total),t|(verified.saturating_add(t.verified),total.saturating_add(t.total)));post["restoration"]=json!({"phase":if job.phase=="Downloading post…" && views.iter().filter(|t|job.wanted.contains_key(&t.id)&&t.progress<1.0).all(|t|t.peers==0){"Waiting for peers…"}else{job.phase.as_str()},"error":job.error,"retry_at":job.retry_at,"verified":totals.0,"total":totals.1});}}view["sources"]=json!(app.sources());let transfer_views=transfers(v)?.into_iter().map(|mut t|{app.retention.decorate(&mut t);t}).collect::<Vec<_>>();view["transfers"]=json!(transfer_views);view["library_posts"]=POSTS.with(|p|resources::query(&app,&p.borrow(),transfers(v)?,BTreeMap::new(),resources::Query::Library))?["value"].clone();Ok::<_,anyhow::Error>(view)})?,
         "app_query"=>APP.with(|app|POSTS.with(|p|resources::query(&app.borrow(),&p.borrow(),transfers(v)?,serde_json::from_value(v["data"].clone())?,serde_json::from_value(v["query"].clone())?)))?,
         "app_job"=>APP.with(|app|app.borrow().job(s(v,"id")?,n(v,"operation")?,if v["remote"].is_null(){None}else{Some(v["remote"].clone())}))?,
         "app_unlock"=>{CREDENTIALS.with(|c|{let c=c.borrow();let (vault,password)=c.get(&n(v,"operation")?).context("Publication credentials unavailable")?;drop(vault.unlock(password)?);Ok::<_,anyhow::Error>(())})?;Value::Null}

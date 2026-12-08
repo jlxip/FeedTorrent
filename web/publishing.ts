@@ -24,6 +24,7 @@ export interface OwnPost {
   pending_revision: number | null;
   phase: string;
   next_retry_at: number | null;
+  restoration?:{phase:string;error:string;retry_at:number;verified:number;total:number};
   availability?:{announced:boolean;local_seed:boolean;replicas:number|null};
 }
 export interface PublishingState {
@@ -632,21 +633,22 @@ export class PublishingUI {
     this.indicator();
     $("own-publish").toggleAttribute(
       "disabled",
-      !connected || !f,
+      !connected || !f || !!f.restoration,
     );
     $("own-retry").hidden = !f?.operation || f.next_retry_at === null;
-    const task=importing({kind:'own',id:this.id}),preparing=this.importPreparing.has(this.id);
+    const task=importing({kind:'own',id:this.id}),preparing=this.importPreparing.has(this.id)||!!f.restoration;
     action($('own-publish'),task||f?.operation!=null?'x':'arrow-up',task||f?.operation!=null?'Cancel':'Publish');
     if(task&&session)$('own-draft-status').textContent=`Importing · ${task.done} / ${task.total}`;
     for(const input of $('own-editor').querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input,textarea'))input.disabled=!!task||preparing||!session||!connected;
     for(const id of ['own-add-files','own-new-page'])$(id).toggleAttribute('disabled',!!task||preparing||!session||!connected);
     for(const input of $('own-entries').querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input,button,select'))if(task||preparing)input.disabled=true;
     for (const id of ["own-retry", "own-publish"])
-      $<HTMLButtonElement>(id).disabled = !connected || (id==='own-publish'&&preparing&&!task);
-    const problem = this.session()?.error || state?.publishing.error || "";
+      $<HTMLButtonElement>(id).disabled = !connected || !!f.restoration || (id==='own-publish'&&preparing&&!task);
+    const problem = this.session()?.error || f.restoration?.error || state?.publishing.error || "";
     if ($("own-error").firstElementChild!.textContent !== problem) $("own-error").firstElementChild!.textContent = problem;
     $("own-error").hidden = !problem;
-    if (!task && session && f && session.edits === session.saved)
+    if(f.restoration)$("own-draft-status").textContent=this.restorationLabel(f);
+    if (!f.restoration && !task && session && f && session.edits === session.saved)
       $("own-draft-status").textContent =
         "Draft saved" +
         (f.published_revision > 0 && session.revision > f.published_revision
@@ -694,6 +696,7 @@ export class PublishingUI {
       this.current = 0;
     }
   }
+  private restorationLabel(f:OwnPost){const r=f.restoration!;return r.error?"Post recovery failed":r.phase+(r.total?` · ${Math.floor(100*r.verified/r.total)}%`:"");}
   private indicator() {
     const f = this.post(), session = this.session();
     const indicator = $("own-indicator");
@@ -703,6 +706,9 @@ export class PublishingUI {
     const details: string[] = [];
     if (!this.connected) {
       label = "Server disconnected";
+    } else if(f?.restoration){
+      color=f.restoration.error?"error":"pending";label=this.restorationLabel(f);
+      if(f.restoration.error)details.push(f.restoration.error,`Next retry: ${new Date(f.restoration.retry_at).toLocaleTimeString()}`);
     } else if (problem || f?.state === "Error") {
       color = "error";
       label = "Publication error";
@@ -711,6 +717,8 @@ export class PublishingUI {
       label = f.phase || f.state;
     } else if (f?.state === "Canceled") {
       label = "Publication canceled";
+    } else if(f?.state === "Restored; publishing disabled" && f.sequence!==null && f.revision===f.published_revision && !dirty){
+      label="Restored; publishing disabled";
     } else if (f && f.published_revision > 0 && f.published_revision === f.revision && !dirty) {
       color = "published";
       label = "Published";

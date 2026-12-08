@@ -367,6 +367,43 @@ impl Draft {
 }
 
 /// Verify piece hashes and individual file hashes with bounded host readers.
+/// Recover the builder's fingerprint from an authenticated catalog and its payload.
+pub fn fingerprint_readers<R: std::io::Read>(
+    metainfo: &[u8],
+    root: Option<&MutableKey>,
+    mut open: impl FnMut(&FeedEntry) -> std::io::Result<R>,
+) -> Result<String> {
+    let feed = Feed::from_metainfo(metainfo).map_err(err)?;
+    let mut hash = Sha1::new();
+    hash.update(feed.name().as_bytes());
+    if let Some(key) = root {
+        hash.update(key.public_key());
+        hash.update(key.salt());
+    }
+    let mut buffer = [0; 65536];
+    for entry in feed.entries() {
+        if entry.kind() == EntryKind::Padding || entry.path() == ["metadata", "dates.json"] {
+            continue;
+        }
+        hash.update(serde_json::to_vec(entry.path()).map_err(err)?);
+        hash.update(entry.length().to_be_bytes());
+        let mut reader = open(entry).map_err(err)?;
+        let mut length = 0u64;
+        loop {
+            let count = reader.read(&mut buffer).map_err(err)?;
+            if count == 0 {
+                break;
+            }
+            length += count as u64;
+            hash.update(&buffer[..count]);
+        }
+        if length != entry.length() {
+            return Err(err("Catalog file length mismatch"));
+        }
+    }
+    Ok(hex(&hash.finalize()))
+}
+
 pub fn verify_readers<F, R>(metainfo: &[u8], mut open: F) -> Result<()>
 where
     F: FnMut(&FeedEntry) -> std::io::Result<R>,

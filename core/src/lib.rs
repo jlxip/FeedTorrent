@@ -18,3 +18,5 @@ pub mod source_preview;
 pub mod transfer;
 
 pub use feedtorrent_bep::valid_id;
+
+pub mod restoration;

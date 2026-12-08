@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub restorations: BTreeMap<String, crate::restoration::Job>,
     #[serde(skip)]
     pub recovery: Vec<u64>,
     pub version: u32,
@@ -29,6 +31,7 @@ pub struct State {
 impl State {
     pub fn web() -> Self {
         Self {
+            restorations: BTreeMap::new(),
             recovery: Vec::new(),
             version: 2,
             library: publishing::Library::default(),
@@ -63,6 +66,10 @@ impl State {
         self.validate(caps)?;
         self.recovery = self.retention.jobs.keys().copied().collect();
         self.renewals.clear();
+        crate::restoration::discover(&self.library, &mut self.restorations);
+        for job in self.restorations.values_mut() {
+            job.retry_at = 0;
+        }
         publishing::recover(&mut self.library, now)?;
         creation::recover(&mut self.creation)?;
         Ok(())
@@ -135,6 +142,8 @@ impl State {
         transfers: &[crate::transfer::Transfer],
         now: u64,
     ) -> Result<()> {
+        self.restorations
+            .retain(|id, _| self.library.posts.contains_key(id));
         let view = publishing::view(&self.library, String::new());
         let inputs = crate::migration::organization_inputs(
             &manager.views(),
@@ -166,6 +175,16 @@ impl State {
         let mut effects = Vec::new();
         let reply = match request {
             Request::Publishing { command } => {
+                if let Some(id) = match &command {
+                    publishing::Command::SaveDraft { id, .. }
+                    | publishing::Command::Publish { id, .. }
+                    | publishing::Command::SetActive { id, active: true } => Some(id),
+                    _ => None,
+                } {
+                    if state.restorations.contains_key(id) {
+                        bail!("Wait for post recovery before editing or publishing");
+                    }
+                }
                 match &command {
                     publishing::Command::SaveDraft { draft, .. }
                     | publishing::Command::CreateFromDraft { draft, .. } => {
@@ -181,6 +200,9 @@ impl State {
                     context.entropy,
                 )?;
                 state.library = update.library;
+                state
+                    .restorations
+                    .retain(|id, _| state.library.posts.contains_key(id));
                 effects.extend(update.effects.into_iter().map(Effect::Publication));
                 update.reply
             }
@@ -301,6 +323,7 @@ impl State {
                             context.entropy,
                         )?;
                         state.library = update.library;
+                        state.restorations.remove(id);
                         effects.extend(update.effects.into_iter().map(Effect::Publication));
                     } else if post_kind == "followed" {
                         effects.push(Effect::Unfollow(id.clone()));
@@ -320,6 +343,7 @@ impl State {
             }
             Request::ImportKeys { manifest, password } => {
                 state.library = crate::backup::import_keys(&state.library, manifest, &password)?;
+                crate::restoration::discover(&state.library, &mut state.restorations);
                 json!({"ok":true})
             }
             Request::Organize {
@@ -356,6 +380,9 @@ impl State {
                     let d = creation::import(&mut state.creation, &id, revision, draft)?;
                     json!({"draft":d.draft,"revision":d.revision})
                 } else if owner_kind == "own" {
+                    if state.restorations.contains_key(&id) {
+                        bail!("Wait for post recovery before importing files");
+                    }
                     let result = publishing::command(
                         &state.library,
                         publishing::Command::SaveDraft {
