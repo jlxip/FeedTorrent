@@ -1,5 +1,5 @@
 [workspace]
-members = ["bep", "posts", "backends/libtorrent", "backends/pubsub-udp", "app", "keys", "browser/wasm", "core"]
+members = ["bep", "posts", "backends/libtorrent", "backends/pubsub-udp", "app", "keys", "browser/wasm", "core", "client/wasm"]
 resolver = "2"
 
 [workspace.package]

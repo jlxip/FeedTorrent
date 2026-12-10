@@ -656,6 +656,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "feedtorrent-client"
+version = "0.0.10-alpha"
+dependencies = [
+ "anyhow",
+ "bendy",
+ "ed25519-dalek",
+ "feedtorrent-bep",
+ "serde_json",
+]
+
+[[package]]
 name = "feedtorrent-core"
 version = "0.0.10-alpha"
 dependencies = [

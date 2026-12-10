@@ -219,6 +219,7 @@ jobs:
           path: |
             target/release/feedtorrent
             dist/browser/
+            dist/client/
             .runtime/ci/prebuilt.json
           include-hidden-files: true
           if-no-files-found: error
@@ -388,6 +389,7 @@ jobs:
       - name: Validate exact candidate UI
         run: |
           node dev/ci/prebuilt.mjs verify
+          node dev/ci/client.mjs verify
           node dev/scripts/ui.mjs --project=webkit
           node dev/scripts/ui.mjs publication-live.spec.ts news.spec.ts --project=chrome
           node dev/ci/prebuilt.mjs verify
@@ -506,6 +508,13 @@ jobs:
           path: dist/browser/
           if-no-files-found: error
           retention-days: 14
+      - name: Share reusable browser library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-client-sdk
+          path: dist/client/
+          if-no-files-found: error
+          retention-days: 1
       - name: Share UI test binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -558,6 +567,13 @@ jobs:
         with:
           name: linux-web-static
           path: dist/browser
+      - name: Fetch reusable browser library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-client-sdk
+          path: dist/client
+      - name: Verify reusable browser library
+        run: node dev/ci/client.mjs verify
       - name: Verify UI test binary
         run: |
           sha256sum -c target/release/feedtorrent.sha256

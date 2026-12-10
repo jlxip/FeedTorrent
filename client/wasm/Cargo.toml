@@ -1,0 +1,14 @@
+[package]
+name = "feedtorrent-client"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+feedtorrent-bep = { path = "../../bep" }
+anyhow = "1.0"
+bendy = "=0.6.1"
+ed25519-dalek = "=3.0.0"
+serde_json = "1"

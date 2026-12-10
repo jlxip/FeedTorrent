@@ -21,10 +21,12 @@ test('Sidebar navigation, mobile overlay and breakpoint resize', async ({page, b
     await page.goto(app.url);
     const sidebar = page.locator('#sidebar'), toggle = page.locator('#sections-button');
     const nav = sidebar.locator('nav'), selected = sidebar.locator('a[aria-current="page"]');
+    const closeButton = sidebar.getByRole('button',{name:'Close sections'});
     await expect(page.locator('#post-tree a[data-kind=own]')).toHaveText('Field notes');
     await expect(sidebar).toHaveAttribute('data-sidebar-initialized','true');
     await expect(sidebar).toHaveAttribute('aria-hidden','false');
     await expect(toggle).toBeHidden();
+    await expect(closeButton).toBeHidden();
     await expect.poll(async () => {
       const panel = (await nav.boundingBox())!, main = (await page.locator('.workspace > main').boundingBox())!;
       return main.x >= panel.x + panel.width - 0.5;
@@ -47,9 +49,9 @@ test('Sidebar navigation, mobile overlay and breakpoint resize', async ({page, b
     await expect(toggle).toBeVisible();
     await expect(sidebar).toHaveAttribute('aria-hidden','true');
     await expect(sidebar).toHaveAttribute('inert','');
-    for (const width of [767,320]) {
+    for (const width of [767,390,320]) {
       await page.setViewportSize({width,height:740});
-      for (const close of ['outside','cross','toggle','same route']) {
+      for (const close of ['outside','cross','toggle','escape','same route']) {
         await toggle.click();
         await expect(sidebar).toHaveAttribute('aria-hidden','false');
         await expect(toggle).toHaveAttribute('aria-expanded','true');
@@ -57,12 +59,18 @@ test('Sidebar navigation, mobile overlay and breakpoint resize', async ({page, b
 
         const box = (await nav.boundingBox())!;
         expect(box.width).toBeLessThanOrEqual(width-32+0.5);
+        const route = page.url();
         if (close==='outside') await page.mouse.click(width-4,box.y+100);
-        else if (close==='cross') await sidebar.getByRole('button',{name:'Close sections'}).click();
+        else if (close==='cross') await closeButton.click();
         else if (close==='toggle') await toggle.click();
+        else if (close==='escape') await page.keyboard.press('Escape');
         else await page.locator('#transfers-nav').click();
         await expect(sidebar).toHaveAttribute('aria-hidden','true');
         await expect(toggle).toHaveAttribute('aria-expanded','false');
+        if (close!=='same route') {
+          await expect(page).toHaveURL(route);
+          await expect(toggle).toBeFocused();
+        }
 
         await expect(page.locator('.workspace > main')).not.toHaveAttribute('inert','');
       }
@@ -113,4 +121,89 @@ test('Sidebar navigation, mobile overlay and breakpoint resize', async ({page, b
     expect(errors).toEqual([]);
     expect(external).toEqual([]);
   } finally {await cleanup(root, app);}
+});
+
+
+test('Mobile sidebar close shares New posts row without crowding its count', async ({browser}, info) => {
+  const root = await temporary();
+  let app, context;
+  try {
+    app = await startApp(join(root, 'app'));
+    const password = 'isolated sidebar layout password';
+    await app.api('/api/publishing', {action:'create_key',password,confirmation:password});
+    for (let n=0;n<24;n++) await app.api('/api/publishing', {action:'create_post',title:`Layout post ${n+1}`});
+    context = await browser.newContext({hasTouch:true,viewport:{width:320,height:740}});
+    const page = await context.newPage();
+    await page.goto(app.url+'/#/library');
+    const sidebar=page.locator('#sidebar'), nav=sidebar.locator('nav');
+    const toggle=page.locator('#sections-button'), close=sidebar.getByRole('button',{name:'Close sections'});
+    await expect(page.locator('#post-tree a[data-kind=own]')).toHaveCount(24);
+    for (const width of [320,390,767]) {
+      await page.setViewportSize({width,height:740});
+      await toggle.tap();
+      await expect(sidebar).toHaveAttribute('aria-hidden','false');
+      await expect(close).toBeInViewport();
+      for (const colorScheme of ['light','dark'] as const) {
+        await page.emulateMedia({colorScheme});
+        const layouts=await page.evaluate(() => {
+          const count=document.querySelector<HTMLElement>('#new-count')!;
+          const previous={text:count.textContent,hidden:count.hidden};
+          try {
+            return [null,'1','999999999'].map(value => {
+              count.hidden=value===null;count.textContent=value;
+              const link=document.querySelector<HTMLElement>('#new-nav')!;
+              const close=document.querySelector<HTMLElement>('[aria-label="Close sections"]')!;
+              const nav=document.querySelector<HTMLElement>('#sidebar nav')!;
+              const a=link.getBoundingClientRect(),b=close.getBoundingClientRect(),c=count.getBoundingClientRect();
+              return {top:a.top-nav.getBoundingClientRect().top,centerDelta:Math.abs(a.top+a.height/2-b.top-b.height/2),
+                linkRight:a.right,closeLeft:b.left,width:b.width,height:b.height,
+                countFits:value===null||(count.scrollWidth<=count.clientWidth&&c.right<=a.right),
+                linkFits:link.scrollWidth<=link.clientWidth,noOverflow:document.documentElement.scrollWidth<=innerWidth};
+            });
+          } finally {count.textContent=previous.text;count.hidden=previous.hidden;}
+        });
+        for (const layout of layouts) {
+          expect(layout.top).toBeLessThan(16);
+          expect(layout.centerDelta).toBeLessThan(1);
+          expect(layout.linkRight).toBeLessThanOrEqual(layout.closeLeft);
+          expect(layout.width).toBeCloseTo(44,3);
+          expect(layout.height).toBeCloseTo(44,3);
+          expect(layout.countFits).toBe(true);
+          expect(layout.linkFits).toBe(true);
+          expect(layout.noOverflow).toBe(true);
+        }
+        await page.screenshot({path:info.outputPath(`sidebar-${width}-${colorScheme}.png`),animations:'disabled'});
+      }
+      await close.tap();
+      await expect(sidebar).toHaveAttribute('aria-hidden','true');
+      await expect(page).toHaveURL(app.url+'/#/library');
+      await expect(toggle).toBeFocused();
+    }
+    await page.setViewportSize({width:320,height:360});
+    await toggle.tap();
+    const scroller=nav.locator(':scope > section');
+    await scroller.evaluate(e=>{e.scrollTop=e.scrollHeight;});
+    await expect.poll(()=>scroller.evaluate(e=>e.scrollTop)).toBeGreaterThan(0);
+    await expect(close).not.toBeInViewport();
+    await expect(toggle).toBeInViewport();
+    await toggle.tap();
+    await expect(sidebar).toHaveAttribute('aria-hidden','true');
+    // The existing focus loop discovers the relocated button in DOM order.
+    await scroller.evaluate(e=>{e.scrollTop=0;});
+    await toggle.tap();
+    await expect(page.locator('#new-nav')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(sidebar).toHaveAttribute('aria-hidden','true');
+    await expect(toggle).toBeFocused();
+    await expect(page).toHaveURL(app.url+'/#/library');
+    for (const width of [768,1024]) {
+      await page.setViewportSize({width,height:740});
+      await expect(sidebar).toHaveAttribute('aria-hidden','false');
+      await expect(close).toBeHidden();
+      const boxes=await page.locator('#new-nav').evaluate(e=>({link:e.getBoundingClientRect().width,row:e.parentElement!.getBoundingClientRect().width}));
+      expect(boxes.link).toBeCloseTo(boxes.row,1);
+    }
+  } finally {await context?.close();await cleanup(root,app);}
 });

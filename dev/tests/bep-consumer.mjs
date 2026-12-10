@@ -1,7 +1,7 @@
 import {evidencePath} from './runtime.mjs';
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -52,10 +52,11 @@ fn main() {
   assert_eq!(normalize_magnet_input(" 56F31E2D486209003454E245D11561CD252BE30F ").unwrap(), "magnet:?xt=urn:btih:56f31e2d486209003454e245d11561cd252be30f");
 }
 `);
+  await copyFile(join(repo, "Cargo.lock"), join(root, "Cargo.lock"));
   const options = { cwd: root, encoding: "utf8", env: { ...process.env, CARGO_TARGET_DIR: join(root, "target") } };
   execFileSync("cargo", ["run", "--offline", "--quiet"], options);
   report.checks.push("standalone external Rust consumer signs/verifies BEP44, resolves BEP46 and creates/parses BEP49 and hosts BEP50 through portable contracts");
-  const graph = JSON.parse(execFileSync("cargo", ["metadata", "--offline", "--format-version", "1"], options));
+  const graph = JSON.parse(execFileSync("cargo", ["metadata", "--locked", "--offline", "--format-version", "1"], options));
   const packages=graph.packages.map((p)=>p.name);
   for(const forbidden of ["feedtorrent","feedtorrent-libtorrent","cxx","cxx-build","axum","tokio","feedtorrent-pubsub-udp","getrandom","socket2"]) assert(!packages.includes(forbidden),forbidden);
   for(const required of ["feedtorrent-bep","bendy","sha1","ed25519-dalek","hmac","zeroize"]) assert(packages.includes(required),required);

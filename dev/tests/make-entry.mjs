@@ -50,6 +50,7 @@ try {
   await writeFile(join(project,'dev/tests/test-ports.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:test-ports\\n");\n');
   await writeFile(join(project,'dev/tests/program-version.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:program-version\\n");\n');
   await writeFile(join(project,'dev/tests/webtorrent-fixture.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:webtorrent-fixture\\n");\n');
+  for(const name of ['client','client-artifact','client-replicas','client-seeds'])await writeFile(join(project,'dev/tests/'+name+'.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:'+name+'\\n");\n');
   const log = join(root,"calls"); env.BUILD_LOG=log; env.PATH=bin+":"+env.PATH;
   await writeFile(join(bin,"npm"), '#!/bin/sh\nprintf "npm\\n" >> "$BUILD_LOG"\n', {mode:0o755});
   await writeFile(join(project,"dev/scripts/native-deps.sh"), '#!/bin/sh\nif [ "${1:-}" = --verify-source ]; then printf "verify\\n" >> "$BUILD_LOG"; else mkdir -p .tools/native; printf "native:%s\\n" "$NATIVE_JOBS" >> "$BUILD_LOG"; fi\n');
@@ -67,6 +68,7 @@ if [ "$1" = build ]; then
 fi
 `, {mode:0o755});
   await writeFile(join(project,'dev/scripts/browser.mjs'),'import{appendFileSync,mkdirSync,writeFileSync,existsSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"web-build\\n");if(existsSync(".runtime/fail-web"))process.exit(19);mkdirSync("dist/browser",{recursive:true});writeFileSync("dist/browser/index.html","web");\n');
+  await writeFile(join(project,'dev/scripts/client.mjs'),'import{appendFileSync,mkdirSync,writeFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"client-build\\n");mkdirSync("dist/client",{recursive:true});writeFileSync("dist/client/index.js","client");\n');
   await writeFile(join(project,'dev/scripts/runweb.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"runweb:"+process.argv.slice(2).join(" ")+"\\n");\n');
   await writeFile(join(project,'dev/tests/runweb.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:runweb\\n");\n');
   const make = (args, cwd=project) => execFileSync("make",args,{cwd,env,encoding:"utf8",stdio:["ignore","pipe","pipe"]});
@@ -201,7 +203,7 @@ fi
   await writeFile(join(mirror,"not-a-source.bin"),Buffer.alloc(4096));assert.equal(sourceHash(mirror),managedHash);
   await writeFile(join(mirror,"source.txt"),"two");assert.notEqual(sourceHash(mirror),managedHash);
   await writeFile(log,"");make(["-j2","web","browser","runweb","ARGS=--no-open --port 8081"]);
-  assert.deepEqual(await calls(),["web-build","runweb:--no-open --port 8081"],"web targets share one browser build without native compilation");
+  assert.deepEqual(await calls(),["web-build","client-build","runweb:--no-open --port 8081"],"web targets build both distributions once without native compilation");
   assert.equal(await readFile(join(project,"dist/browser/index.html"),"utf8"),"web");
   await writeFile(log,"");await writeFile(join(project,".runtime/fail-web"),"");assert.throws(()=>make(["runweb"]));assert.deepEqual(await calls(),["web-build"],"a failed browser build must not launch its server");await rm(join(project,".runtime/fail-web"));
   assert.throws(()=>make(["-f",join(project,"Makefile"),"web"],elsewhere));
