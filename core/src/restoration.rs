@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, io::Read};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub operation: u64,
     pub revision: u64,
     pub record: SignedRecord,
     pub phase: String,
@@ -51,6 +53,7 @@ pub fn discover(library: &Library, jobs: &mut BTreeMap<String, Job>) {
         {
             if let Some(record) = &p.record {
                 jobs.entry(id.clone()).or_insert_with(|| Job {
+                    operation: 0,
                     revision: p.revision,
                     record: record.clone(),
                     phase: "Resolving post…".into(),
@@ -62,6 +65,19 @@ pub fn discover(library: &Library, jobs: &mut BTreeMap<String, Job>) {
             }
         }
     }
+}
+pub fn assign_operations(library: &mut Library) -> Result<()> {
+    let ids = library
+        .recoveries
+        .iter()
+        .filter(|(_, job)| job.operation == 0)
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in ids {
+        let operation = crate::publishing::allocate(library)?;
+        library.recoveries.get_mut(&id).unwrap().operation = operation;
+    }
+    Ok(())
 }
 impl Job {
     pub fn root(&self, magnet: &str) -> Result<String> {

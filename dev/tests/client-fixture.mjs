@@ -2,7 +2,7 @@ import {createServer,request} from 'node:http';
 import {createSocket} from 'node:dgram';
 import {readFile} from 'node:fs/promises';
 import {resolve,extname,sep} from 'node:path';
-import {networkInterfaces} from 'node:os';
+import {localIceAddress} from './ice-address.mjs';
 import {createHash,createPrivateKey,createPublicKey,sign} from 'node:crypto';
 import bencode from 'bencode';
 export const secret=createPrivateKey({key:Buffer.concat([Buffer.from('302e020100300506032b657004220420','hex'),Buffer.alloc(32,61)]),format:'der',type:'pkcs8'});
@@ -36,7 +36,7 @@ export async function clientServer(gateway) {
  return {url:'http://127.0.0.1:'+server.address().port,puts,events,uncertain:()=>{uncertain=true;},stop:()=>new Promise(r=>{server.close(r);for(const socket of sockets)socket.destroy();})};
 }
 export async function stunServer() {
- const host=Object.values(networkInterfaces()).flat().find(i=>i.family==='IPv4'&&!i.internal&&!i.address.startsWith('169.254.'))?.address;if(!host)throw Error('A real IPv4 interface is required for local ICE');
+ const host=await localIceAddress();
  const socket=createSocket('udp4');let requests=0;
  socket.on('message',(message,peer)=>{
   if(message.length<20||message.readUInt16BE(0)!==1)return;requests++;

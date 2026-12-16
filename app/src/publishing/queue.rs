@@ -176,6 +176,7 @@ struct Manager {
     views: watch::Sender<View>,
     running: BTreeMap<String, Running>,
     secrets: BTreeMap<u64, Secrets>,
+    recovering: BTreeMap<String, Arc<AtomicBool>>,
     handles: Vec<std::thread::JoinHandle<()>>,
     renewals: BTreeMap<String, Instant>,
     retry_delay: Duration,
@@ -188,7 +189,12 @@ impl Manager {
             &self.lib,
             self.disabled.clone().unwrap_or_else(|| self.error.clone()),
         );
-        value.busy = self.running.keys().cloned().collect();
+        value.busy = self
+            .running
+            .keys()
+            .chain(self.recovering.keys())
+            .cloned()
+            .collect();
         value
     }
     fn commit(&mut self, candidate: Library) -> Result<()> {
@@ -405,7 +411,150 @@ impl Manager {
             Err(e) => self.error = format!("Publishing transition: {e:#}"),
         }
     }
+    fn recovery_step(
+        &mut self,
+        id: &str,
+        revision: u64,
+        job: feedtorrent_core::restoration::Job,
+    ) -> Result<bool> {
+        if self.stopping
+            || !self
+                .lib
+                .recoveries
+                .get(id)
+                .is_some_and(|old| old.revision == revision && old.operation == job.operation)
+        {
+            bail!("Post recovery canceled");
+        }
+        let mut candidate = self.lib.clone();
+        let complete = job.finish(&mut candidate, id)?;
+        if complete {
+            candidate.recoveries.remove(id);
+        } else {
+            candidate.recoveries.insert(id.into(), job);
+        }
+        feedtorrent_core::publishing::validate(&candidate)?;
+        self.commit(candidate)?;
+        Ok(complete)
+    }
+    fn pump_recoveries(&mut self) {
+        if self.stopping || self.disabled.is_some() {
+            return;
+        }
+        for (id, cancel) in &self.recovering {
+            if !self.lib.recoveries.contains_key(id) {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        let ready = self
+            .lib
+            .recoveries
+            .iter()
+            .filter(|(id, job)| job.retry_at <= now_ms() && !self.recovering.contains_key(*id))
+            .map(|(id, job)| (id.clone(), job.clone()))
+            .take(2usize.saturating_sub(self.recovering.len()))
+            .collect::<Vec<_>>();
+        for (id, mut job) in ready {
+            let magnet = self.lib.posts[&id].magnet.clone();
+            let revision = job.revision;
+            let operation = job.operation;
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.recovering.insert(id.clone(), cancel.clone());
+            let tx = self.tx.clone();
+            let native = self.native.clone();
+            let dir = self.dir.clone();
+            self.handles.push(std::thread::spawn(move || {
+                let result = (|| -> Result<()> {
+                    let key = bep46::parse_magnet(&magnet)?;
+                    let remote = match call(&native, Native::Lookup(key), cancel.clone()) {
+                        Ok(NativeReply::Record(record)) => record,
+                        Ok(_) => bail!("Invalid DHT recovery reply"),
+                        Err(error) => {
+                            if matches!(
+                                error.downcast_ref::<native::Failure>(),
+                                Some(native::Failure::Dht(
+                                    feedtorrent_bep::bep44::DhtError::Conflict
+                                ))
+                            ) {
+                                return Err(error);
+                            }
+                            None
+                        }
+                    };
+                    job.begin(&magnet, remote)?;
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            bail!("Post recovery canceled");
+                        }
+                        let (reply, rx) = mpsc::channel();
+                        tx.send(Message::RecoveryStep {
+                            id: id.clone(),
+                            revision,
+                            job: job.clone(),
+                            reply,
+                        })?;
+                        if rx
+                            .recv_timeout(Duration::from_secs(30))?
+                            .map_err(anyhow::Error::msg)?
+                        {
+                            return Ok(());
+                        }
+                        let (hash, metainfo) = job
+                            .wanted
+                            .iter()
+                            .find(|(hash, _)| !job.catalogs.contains_key(*hash))
+                            .map(|(hash, data)| (hash.clone(), data.clone()))
+                            .context("Missing recovery catalog")?;
+                        let NativeReply::Package(mut package) = call(
+                            &native,
+                            Native::RecoverCatalog {
+                                post: id.clone(),
+                                operation,
+                                hash: hash.clone(),
+                                metainfo,
+                            },
+                            cancel.clone(),
+                        )?
+                        else {
+                            bail!("Invalid recovery package");
+                        };
+                        let destination = dir
+                            .join("publishing-assets")
+                            .join(format!("recovered-{id}-{operation}-{hash}"));
+                        fs::create_dir_all(&destination)?;
+                        reject_symlinks(&destination)?;
+                        for (index, source) in package.files.iter_mut().enumerate() {
+                            crate::creation::verify_source(source)?;
+                            let target = destination.join(index.to_string());
+                            {
+                                let temporary = destination.join(format!("{index}.part"));
+                                let _ = fs::remove_file(&temporary);
+                                crate::creation::copy_stream(
+                                    Path::new(&source.source),
+                                    &temporary,
+                                    &cancel,
+                                )?;
+                                fs::rename(temporary, &target)?;
+                            }
+                            source.source = crate::creation::source_path(&target)?
+                                .to_string_lossy()
+                                .into_owned();
+                            source.modified = crate::creation::stamp(&target)?;
+                        }
+                        job.catalog(&magnet, package, |source| File::open(&source.source))?;
+                    }
+                })();
+                let _ = tx.send(Message::RecoveryFinished {
+                    id,
+                    revision,
+                    operation,
+                    error: result.err().map(|error| format!("{error:#}")),
+                });
+            }));
+        }
+    }
     fn pump(&mut self) -> Result<()> {
+        self.pump_recoveries();
         if self.stopping || self.disabled.is_some() || !self.error.is_empty() {
             return Ok(());
         }
@@ -483,6 +632,9 @@ impl Manager {
     }
     fn stop(&mut self) {
         self.stopping = true;
+        for cancel in self.recovering.values() {
+            cancel.store(true, Ordering::Release);
+        }
         for r in self.running.values() {
             r.cancel.store(true, Ordering::Release);
         }
@@ -502,6 +654,39 @@ impl Manager {
     }
     fn message(&mut self, message: Message) {
         match message {
+            Message::RecoveryStep {
+                id,
+                revision,
+                job,
+                reply,
+            } => {
+                let result = self.recovery_step(&id, revision, job);
+                let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+            }
+            Message::RecoveryFinished {
+                id,
+                revision,
+                operation,
+                error,
+            } => {
+                self.recovering.remove(&id);
+                if let Some(error) = error {
+                    let mut candidate = self.lib.clone();
+                    if let Some(job) = candidate
+                        .recoveries
+                        .get_mut(&id)
+                        .filter(|job| job.revision == revision && job.operation == operation)
+                    {
+                        job.error = error;
+                        job.phase = "Post recovery failed".into();
+                        job.retry_at = now_ms().saturating_add(30000);
+                        if let Err(error) = self.commit(candidate) {
+                            self.error = format!("Recovery persistence: {error:#}");
+                        }
+                    }
+                }
+            }
+
             Message::Command(command, reply) => {
                 let writes = !matches!(
                     &command,
@@ -637,6 +822,7 @@ pub(super) fn start(
             views,
             running: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            recovering: BTreeMap::new(),
             handles: vec![],
             renewals: BTreeMap::new(),
             retry_delay,

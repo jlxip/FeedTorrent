@@ -19,7 +19,8 @@ test('touch opens only the info tooltip, long names fit, and the grid has two in
     await expect(tip).toContainText('—');await page.locator('#library-heading').tap();await expect(tip).toBeHidden();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.locator('.transfer-name').tap();await expect(page).toHaveURL(new RegExp('#/library/'+id+'$'));
-    await expect(page.locator('#library-reader .content-status')).toBeVisible();
+    await expect(page.locator('#library-reader .content-totals [role=status]')).toHaveText('Waiting for metadata');
+    await expect(page.locator('#library-reader .content-status')).toBeHidden();
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.locator('#library-back').tap();await expect(page).toHaveURL(/#\/library$/);
     await page.setViewportSize({width:1000,height:740});

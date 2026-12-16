@@ -51,6 +51,12 @@ pub struct Seed {
     pub path: PathBuf,
 }
 pub enum Native {
+    RecoverCatalog {
+        post: String,
+        operation: u64,
+        hash: String,
+        metainfo: Option<Vec<u8>>,
+    },
     Reserve {
         post: String,
         operation: u64,
@@ -70,6 +76,7 @@ pub enum Native {
 }
 pub enum NativeReply {
     Record(Option<SignedRecord>),
+    Package(feedtorrent_core::restoration::Package),
     Stored(u32),
     Ready,
     Location(PathBuf),
@@ -92,10 +99,19 @@ struct Checking {
     deadline: Instant,
     reply: mpsc::Sender<std::result::Result<NativeReply, Failure>>,
 }
+struct Recovering {
+    post: String,
+    operation: u64,
+    hash: String,
+    reply: NativeSender,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+}
 pub struct Bridge {
     rx: mpsc::Receiver<NativeTask>,
     dht: BTreeMap<u64, DhtPending>,
     checking: Vec<Checking>,
+    recovering: Vec<Recovering>,
 }
 impl Bridge {
     pub fn new(rx: mpsc::Receiver<NativeTask>) -> Self {
@@ -103,6 +119,7 @@ impl Bridge {
             rx,
             dht: BTreeMap::new(),
             checking: vec![],
+            recovering: vec![],
         }
     }
     pub fn event(&mut self, event: &DhtEvent, host: &mut posts::PostHost) -> bool {
@@ -139,6 +156,60 @@ impl Bridge {
             let reply = task.reply;
             let cancel = task.cancel;
             match task.command {
+                Native::RecoverCatalog {
+                    post,
+                    operation,
+                    hash,
+                    metainfo,
+                } => {
+                    let result = (|| -> Result<()> {
+                        if !e.publication_view.as_ref().is_some_and(|v| {
+                            v.borrow()
+                                .recovery_ids
+                                .get(&post)
+                                .is_some_and(|ids| ids.contains(&hash))
+                                && v.borrow().recovery_operations.get(&post) == Some(&operation)
+                        }) {
+                            bail!("Post recovery canceled");
+                        }
+                        if let Some(record) = e.store.records.iter().find(|r| r.id == hash) {
+                            if !record.active {
+                                bail!("Catalog is paused; resume it in Library");
+                            }
+                        }
+                        let (bytes, magnet) = match metainfo {
+                            Some(bytes) => (bytes, false),
+                            None => (format!("magnet:?xt=urn:btih:{hash}").into_bytes(), true),
+                        };
+                        let actual = e.reserve_source(
+                            bytes,
+                            magnet,
+                            Some(crate::lifecycle::SourceOrigin::Followed { id: post.clone() }),
+                            "catalog",
+                            true,
+                            false,
+                        )?;
+                        if actual != hash {
+                            bail!("Recovery catalog identity mismatch");
+                        }
+                        e.change_retention(|g| g.claim(&format!("own:{post}"), &hash, None))?;
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => self.recovering.push(Recovering {
+                            post,
+                            operation,
+                            hash,
+                            reply,
+                            cancel,
+                            deadline: Instant::now() + Duration::from_secs(230),
+                        }),
+                        Err(error) => {
+                            let _ = reply.send(Err(Failure::Other(error.to_string())));
+                        }
+                    }
+                }
+
                 Native::Link {
                     post,
                     operation,
@@ -339,5 +410,101 @@ impl Bridge {
             }
         }
         self.checking = pending;
+        let mut pending = Vec::new();
+        for task in self.recovering.drain(..) {
+            if task.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            let result = (|| -> Result<Option<feedtorrent_core::restoration::Package>> {
+                if Instant::now() > task.deadline {
+                    bail!("Waiting for recovery peers timed out");
+                }
+                if !e.publication_view.as_ref().is_some_and(|v| {
+                    v.borrow()
+                        .recovery_ids
+                        .get(&task.post)
+                        .is_some_and(|ids| ids.contains(&task.hash))
+                        && v.borrow().recovery_operations.get(&task.post) == Some(&task.operation)
+                }) {
+                    bail!("Post recovery canceled");
+                }
+                let record = e.record(&task.hash)?;
+                if !record.active {
+                    bail!("Catalog is paused; resume it in Library");
+                }
+                let description = e.native.description(&task.hash)?;
+                if !description.error.is_empty() {
+                    bail!("{}", description.error);
+                }
+                if description.info.is_empty() {
+                    return Ok(None);
+                }
+                if description.info.len() > 8 * 1024 * 1024 {
+                    bail!("Catalog metadata exceeds 8 MiB");
+                }
+                let feed = Feed::from_info(&description.info)?;
+                feed.verify_infohash(feedtorrent_posts::hash(&task.hash)?)?;
+                if e.record(&task.hash)?.held {
+                    e.store
+                        .records
+                        .iter_mut()
+                        .find(|r| r.id == task.hash)
+                        .unwrap()
+                        .held = false;
+                    if let Err(error) = e.persist() {
+                        e.store
+                            .records
+                            .iter_mut()
+                            .find(|r| r.id == task.hash)
+                            .unwrap()
+                            .held = true;
+                        return Err(error);
+                    }
+                    e.native.allow_download(&task.hash)?;
+                    return Ok(None);
+                }
+                let Some(t) = e.view.transfers.iter().find(|t| t.id == task.hash) else {
+                    return Ok(None);
+                };
+                if t.state == "Checking" || t.progress < 1.0 {
+                    return Ok(None);
+                }
+                let mut metainfo = b"d4:info".to_vec();
+                metainfo.extend_from_slice(&description.info);
+                metainfo.push(b'e');
+                let mut files = Vec::new();
+                for entry in feed
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.kind() != EntryKind::Padding)
+                {
+                    let native = e.native.file_at(&task.hash, entry.index())?;
+                    if native.verified != entry.length() {
+                        return Ok(None);
+                    }
+                    let source = e.verified_path(&task.hash, &native.name)?;
+                    files.push(feedtorrent_posts::publishing::SourceFile {
+                        path: entry.path().to_vec(),
+                        length: entry.length(),
+                        modified: crate::creation::stamp(&source)?,
+                        source: source.to_string_lossy().into_owned(),
+                    });
+                }
+                Ok(Some(feedtorrent_core::restoration::Package {
+                    metainfo,
+                    files,
+                }))
+            })();
+            match result {
+                Ok(Some(package)) => {
+                    let _ = task.reply.send(Ok(NativeReply::Package(package)));
+                }
+                Ok(None) => pending.push(task),
+                Err(error) => {
+                    let _ = task.reply.send(Err(Failure::Other(error.to_string())));
+                }
+            }
+        }
+        self.recovering = pending;
     }
 }

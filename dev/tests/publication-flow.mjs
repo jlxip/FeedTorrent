@@ -93,6 +93,11 @@ export async function publicationFlow(){
   assert((await app.api()).transfers.some(t=>t.id===old&&t.pinned));assert.equal((await app.api()).library_posts.length,0);
   pass('Library derives three confirmed roots, excludes subpages from history, preserves verified dates, readonly persistence, Pin and standalone recovery after post removal');
   report.status='pass';
+ }catch(error){
+  report.status='fail';report.error=String(error.stack||error);
+  report.snapshot=await app?.api().catch(e=>String(e));report.logs=app?.logs;
+  report.persisted=await readFile(join(root,'publisher/state/publishing.json'),'utf8').then(JSON.parse).catch(e=>String(e));
+  throw error;
  }finally{
   if(reader)await reader.stop();await cleanup(root,app);await Promise.all(nodes.map(n=>new Promise(r=>n.destroy(r))));
   await writeFile(evidencePath('publication-flow.json'),JSON.stringify(report,null,2)+'\n');

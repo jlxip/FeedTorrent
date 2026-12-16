@@ -1,4 +1,5 @@
 import {execute,assetURL,type CreationCommand} from './services.js';
+import {torrentRoute} from './content.js';
 import {action,bindAction} from './actions.js';
 import {fileMenu,importFiles,importing} from './file-imports.js';
 import {size} from './reader.js';
@@ -43,7 +44,10 @@ export class CreationUI {
     $('creation-delete').onclick=()=>void this.remove();
     $('creation-password-form').onsubmit=e=>{e.preventDefault();void this.publish();};
     $('creation-password-dialog').addEventListener('close',()=>{$<HTMLInputElement>('creation-password').value='';$<HTMLInputElement>('creation-confirm').value='';});
-    $('creation-copy-magnet').onclick=()=>void navigator.clipboard.writeText('magnet:?xt=urn:btih:'+location.hash.split('/')[2]).catch(e=>this.error(e));
+    $('creation-copy-magnet').onclick=()=>{
+      const id=$('creation-download').dataset.torrent;
+      if(id)void navigator.clipboard.writeText('magnet:?xt=urn:btih:'+id).catch(e=>this.error(e));
+    };
     window.addEventListener('hashchange',()=>{void this.flush().catch(e=>this.error(e));this.render(this.state,this.connected);});
     window.addEventListener('beforeunload',()=>{this.unloading=true;this.pollAbort?.abort();});
     window.addEventListener('pageshow',()=>{this.unloading=false;if(this.connected)void this.poll();});
@@ -112,9 +116,10 @@ export class CreationUI {
     const before=this.connected;this.state=state;this.connected=connected;
     const route=location.hash.split('/'),active=route[1]==='create';$('creation-view').hidden=!active;
     if(active){for(const id of ['transfer-view','library-catalog','library-detail','own-view','post-view','news-view'])$(id).hidden=true;}
-    const share=route[1]==='library'&&/^[0-9a-f]{40}$/.test(route[2]||'')&&!!state?.transfers.some(t=>t.id===route[2]);$('creation-share').hidden=!share;
+    const id=route[1]==='library'?(torrentRoute()?.id||route[2]):undefined;
+    const share=id&&state?.transfers.some(t=>t.id===id);$('creation-share').hidden=!share;
     const link=$<HTMLAnchorElement>('creation-download');
-    if(share){if(link.dataset.torrent!==route[2]){if(link.href.startsWith('blob:'))URL.revokeObjectURL(link.href);link.dataset.torrent=route[2];link.removeAttribute('href');const id=route[2];void assetURL({kind:'torrent',id}).then(url=>{if(link.dataset.torrent===id)link.href=url;else if(url.startsWith('blob:'))URL.revokeObjectURL(url);}).catch(error=>this.error(error));}link.download='torrent.torrent';}
+    if(id&&share){if(link.dataset.torrent!==id){if(link.href.startsWith('blob:'))URL.revokeObjectURL(link.href);link.dataset.torrent=id;link.removeAttribute('href');void assetURL({kind:'torrent',id}).then(url=>{if(link.dataset.torrent===id)link.href=url;else if(url.startsWith('blob:'))URL.revokeObjectURL(url);}).catch(error=>this.error(error));}link.download='torrent.torrent';}
     else if(link.dataset.torrent){delete link.dataset.torrent;if(link.href.startsWith('blob:'))URL.revokeObjectURL(link.href);link.removeAttribute('href');}
     if(active&&this.current?.id!==route[2]&&this.loading!==route[2]){
       this.loading=route[2];const id=route[2];

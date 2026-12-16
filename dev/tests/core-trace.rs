@@ -337,6 +337,33 @@ fn run(caps: Capabilities) -> Value {
     let mut config = feedtorrent_posts::Config::default();
     config.mode = feedtorrent_posts::Mode::MirrorAll;
     assert!(Capabilities::web().check_follow(&config).is_err());
+    let signer = Bep44Signer::from_seed(&[7; 32]);
+    let missing_key =
+        feedtorrent_bep::bep44::MutableKey::new(signer.public_key(), vec![99, 0, 255]).unwrap();
+    let missing_record = feedtorrent_posts::SignedRecord::from_record(
+        TorrentPointer::sign(
+            &signer,
+            [23; 20],
+            9007199254740993,
+            missing_key.salt().to_vec(),
+        )
+        .unwrap()
+        .record(),
+    );
+    let prepared = pubcmd(
+        &mut state,
+        json!({"action":"prepare_edit","magnet":bep46::format_magnet(&missing_key),"title":"Omitted from backup","record":serde_json::to_string(&missing_record).unwrap()}),
+        &caps,
+        0,
+    );
+    assert!(prepared.get("error").is_none(), "{prepared}");
+    let missing_id = hex(&missing_key.target());
+    assert_eq!(
+        state.library.recoveries[&missing_id].record.sequence,
+        9007199254740993
+    );
+    assert!(!state.library.posts[&missing_id].active);
+    trace.push(prepared);
     json!({"trace":trace,"final":serde_json::to_string(&state).unwrap()})
 }
 fn output() -> Vec<u8> {

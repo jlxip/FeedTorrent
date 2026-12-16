@@ -105,7 +105,7 @@ export class PublishingUI {
   ) {
     $('own-info').after(settingsButton('own'));
     this.content=new ContentPage(this.reader,host);
-    this.localHistory=new PostHistory((c,refresh)=>this.host.call(c,refresh));this.localHistory.root.id='own-local-history';this.reader.root.insertBefore(this.localHistory.root,this.reader.body);
+    this.localHistory=new PostHistory((c,refresh)=>this.host.call(c,refresh));this.localHistory.root.id='own-local-history';this.reader.toolbar.prepend(this.localHistory.root);
     $("own-title").oninput = () => {
       const p = this.page();
       if (p) {
@@ -136,8 +136,12 @@ export class PublishingUI {
       $<HTMLInputElement>("own-title").select();
     };
     fileMenu($('own-add-files'),files=>void this.importFiles(files));
-    $("own-toggle").onclick = () => {
-      location.hash=this.reading?`#/own/${this.id}`:this.readHref(this.current);
+    $("own-toggle").onclick = async () => {
+      if(!this.reading){location.hash=this.readHref(this.current);return;}
+      const id=this.id,route=location.hash;const control=$<HTMLButtonElement>('own-toggle');control.disabled=true;
+      try{await this.host.call({type:'prepare_post_edit',id});if(this.id===id&&location.hash===route)location.hash=`#/own/${id}`;}
+      catch(error){if(this.id===id)this.error(error);}
+      finally{control.disabled=false;}
     };
     $("own-copy").onclick = async () => {
       try {
@@ -468,12 +472,16 @@ export class PublishingUI {
     $('own-add-files').closest<HTMLElement>('.file-menu')!.hidden=this.reading;
     $("own-new-page").hidden=this.reading;
     const header=this.reader.header,topActions=$('own-top-actions');
+    this.reader.actions.hidden=!this.reading;
     const target=this.reading?header.identity:this.ownHeadingRow;
     if(this.ownIdentity.parentElement!==target){
       const focused=document.activeElement instanceof HTMLElement&&
-        (this.ownIdentity.contains(document.activeElement)||topActions.contains(document.activeElement))?document.activeElement:null;
-      if(this.reading){header.adopt(this.ownIdentity);header.identity.append(topActions);}
-      else{header.restoreIdentity();this.ownHeadingRow.prepend(this.ownIdentity);this.ownHeadingRow.append(topActions);}
+        (this.ownIdentity.contains(document.activeElement)||topActions.contains(document.activeElement)||document.activeElement===$('own-copy'))?document.activeElement:null;
+      if(this.reading){
+        header.adopt(this.ownIdentity);this.reader.toolbar.prepend($('own-copy'));this.reader.actions.append(topActions);
+      }else{
+        header.restoreIdentity();this.ownHeadingRow.prepend(this.ownIdentity);topActions.prepend($('own-copy'));this.ownHeadingRow.append(topActions);
+      }
       this.ownHeadingRow.hidden=this.reading;
       focused?.focus({preventScroll:true});
     }
@@ -546,7 +554,7 @@ export class PublishingUI {
         load:(offset)=>nested.id!==rootId?this.host.call({type:'read_content',id:nested.id,parent:nested.parent,offset},false):this.state?.transfers.some(t=>t.id===nested.id)?this.host.call({type:'read_content',id:nested.id,offset},false):api({action:'inspect_entry',id:this.id,page:p.id,infohash:nested.id}),
         download:nested.id===rootId?()=>this.downloadOwn(entry):undefined});return;
     }
-    this.content.leave();this.reader.breadcrumbs(trail);this.reader.header.update({title:p.title||'Page',id:this.id,connected:this.connected,noTorrent:true,source:'Current draft'});
+    this.content.leave();this.reader.breadcrumbs(trail,href=>this.position.back(href));this.reader.header.update({title:p.title||'Page',id:this.id,connected:this.connected,noTorrent:true,source:'Current draft'});
     const published=this.publishedDates.get(this.id),hasPublished=!!published&&Object.hasOwn(published.dates,String(p.id));
     this.reader.dates(hasPublished?{...published!.dates[p.id],last_published:published!.differs||s.edits!==s.saved}:null);
     const tree=this.bodyCache.get(p.body)||null;
@@ -624,7 +632,10 @@ export class PublishingUI {
       $('own-unavailable').querySelector('h3')!.textContent=state?'Post unavailable':'Loading…';
       return;
     }
-    const session = this.sessions.get(id);
+    let session = this.sessions.get(id);
+    if(session&&f.revision>session.revision&&session.edits===session.saved){
+      this.sessions.delete(id);this.current=0;session=undefined;
+    }
     // The input and its heading must share a draft: delayed snapshots must not
     // reflow the actions after autosave has already reported success.
     const title=session&&(session.edits!==session.saved||session.revision>=f.revision)
@@ -686,15 +697,6 @@ export class PublishingUI {
       this.draw();
     }
     if(session&&(this.reading||routeChanged))this.draw();
-    if (
-      session &&
-      f &&
-      f.revision > session.revision &&
-      session.edits === session.saved
-    ) {
-      this.sessions.delete(id);
-      this.current = 0;
-    }
   }
   private restorationLabel(f:OwnPost){const r=f.restoration!;return r.error?"Post recovery failed":r.phase+(r.total?` · ${Math.floor(100*r.verified/r.total)}%`:"");}
   private indicator() {

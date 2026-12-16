@@ -17,7 +17,7 @@ NATIVE_TEST = node dev/scripts/native.mjs --all "$(ALL_NATIVE_SUITES)" --jobs "$
 
 all: build
 
-.PHONY: browser test-browser runweb web-assets client-web
+.PHONY: browser test-browser runweb webrun web-assets client-web
 client-web: $(NPM_READY) root
 	node dev/scripts/client.mjs
 web: $(NPM_READY) root
@@ -26,6 +26,7 @@ web: $(NPM_READY) root
 browser: web
 runweb: web
 	node dev/scripts/runweb.mjs $(ARGS)
+webrun: runweb
 
 test-browser: web build test-deps
 	$(BROWSER_TEST)

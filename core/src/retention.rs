@@ -141,7 +141,7 @@ impl Graph {
     pub fn blocked(&self, root: &str) -> bool {
         self.jobs
             .values()
-            .any(|j| j.target.root().as_deref() == Some(root))
+            .any(|j| j.target.root().as_deref() == Some(root) || matches!(&j.target,Target::Post{post_kind,id} if post_kind=="own" && root==format!("followed:{id}")))
     }
     pub fn ensure_root(&mut self, root: &str) -> Result<()> {
         Self::check_root(root)?;
@@ -229,7 +229,8 @@ impl Graph {
         let excluded = target.root();
         let mut live = BTreeSet::new();
         for (root, ids) in &self.roots {
-            if Some(root) != excluded.as_ref() {
+            let paired = matches!(target,Target::Post{post_kind,id} if post_kind=="own" && *root==format!("followed:{id}"));
+            if Some(root) != excluded.as_ref() && !paired {
                 live.extend(self.root_assets(root, ids));
             }
         }
@@ -310,7 +311,13 @@ impl Graph {
                 Self::check_root(&root)?;
                 let mut affected =
                     self.root_assets(&root, self.roots.get(&root).context("Post unavailable")?);
-                if post_kind == "followed" {
+                if post_kind == "own" {
+                    let paired = format!("followed:{id}");
+                    if let Some(ids) = self.roots.get(&paired) {
+                        affected.extend(self.root_assets(&paired, ids));
+                    }
+                }
+                if post_kind == "followed" || post_kind == "own" {
                     for job in self.jobs.values() {
                         if matches!(&job.target, Target::Mirror { id: post } if post == id) {
                             affected.extend(job.remaining.iter().cloned());
@@ -410,7 +417,12 @@ impl Graph {
             );
         }
         match &target {
-            Target::Post { .. } => {
+            Target::Post { post_kind, id } => {
+                if post_kind == "own" {
+                    let paired = format!("followed:{id}");
+                    self.roots.remove(&paired);
+                    self.exact_roots.remove(&paired);
+                }
                 let root = target.root().unwrap();
                 self.roots.remove(&root);
                 self.exact_roots.remove(&root);
@@ -1041,4 +1053,36 @@ pub fn scan_catalogs(reader: &crate::content::Reader<'_>) -> BTreeMap<String, BT
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod unified_ownership_tests {
+    use super::*;
+    #[test]
+    fn removing_an_own_post_removes_both_roots_and_keeps_pinned_content() {
+        let id = "1".repeat(40);
+        let file = "2".repeat(40);
+        let pin = "3".repeat(40);
+        let own = format!("own:{id}");
+        let followed = format!("followed:{id}");
+        let mut graph = Graph::default();
+        graph.claim(&own, &file, None).unwrap();
+        graph.claim(&followed, &file, None).unwrap();
+        graph.claim(&followed, &pin, None).unwrap();
+        graph.pin(&pin).unwrap();
+        let target = Target::Post {
+            post_kind: "own".into(),
+            id: id.clone(),
+        };
+        let preview = graph.preview(target.clone()).unwrap();
+        assert!(preview.deleting.contains(&file));
+        assert!(preview.protected.contains(&pin));
+        let job = graph.begin(target, &preview.revision).unwrap();
+        assert!(graph.blocked(&followed));
+        graph.detach(job).unwrap();
+        assert!(!graph.roots.contains_key(&own));
+        assert!(!graph.roots.contains_key(&followed));
+        assert!(graph.may_delete(job, &file));
+        assert!(!graph.may_delete(job, &pin));
+    }
 }

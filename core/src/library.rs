@@ -23,7 +23,7 @@ pub fn project(view: &Snapshot) -> Vec<LibraryPost> {
     for p in &view.publishing.posts {
         // Publishing retention contains built catalogs only; entry torrents live
         // in the separate entries map. Never group the graph's transitive closure.
-        let catalog_ids: Vec<_> = view
+        let mut catalog_ids: Vec<_> = view
             .publishing
             .retention
             .get(&p.id)
@@ -32,6 +32,21 @@ pub fn project(view: &Snapshot) -> Vec<LibraryPost> {
             .filter(|id| local.contains(id.as_str()))
             .cloned()
             .collect();
+        if let Some(followed) = view.posts.iter().find(|f| f.id == p.id) {
+            catalog_ids.extend(
+                followed
+                    .catalogs
+                    .iter()
+                    .filter(|c| {
+                        c.confirmed_catalog
+                            && c.foreign_post.is_none()
+                            && local.contains(c.id.as_str())
+                    })
+                    .map(|c| c.id.clone()),
+            );
+            catalog_ids.sort();
+            catalog_ids.dedup();
+        }
         if !catalog_ids.is_empty() {
             result.push(LibraryPost {
                 post_kind: "own".into(),
@@ -50,6 +65,9 @@ pub fn project(view: &Snapshot) -> Vec<LibraryPost> {
         }
     }
     for p in &view.posts {
+        if view.publishing.posts.iter().any(|own| own.id == p.id) {
+            continue;
+        }
         let catalog_ids: Vec<_> = p
             .catalogs
             .iter()
@@ -83,15 +101,9 @@ impl Reader<'_> {
             bail!("Invalid post identifier")
         }
         let mut stack = Vec::new();
-        let allowed: BTreeSet<String>;
-        let followed = if kind == "followed" {
-            Some(
-                self.view
-                    .posts
-                    .iter()
-                    .find(|p| p.id == id)
-                    .context("Post unavailable")?,
-            )
+        let mut allowed: BTreeSet<String>;
+        let followed = if kind == "followed" || kind == "own" {
+            self.view.posts.iter().find(|p| p.id == id)
         } else {
             None
         };
@@ -134,6 +146,19 @@ impl Reader<'_> {
                 }
             }
             _ => bail!("Invalid post kind"),
+        }
+        if kind == "own" {
+            if let Some(post) = followed {
+                allowed.extend(
+                    post.catalogs
+                        .iter()
+                        .filter(|c| c.confirmed_catalog && c.foreign_post.is_none())
+                        .map(|c| c.id.clone()),
+                );
+                for hash in [&post.head, &post.available].into_iter().flatten() {
+                    stack.push((hash.clone(), false));
+                }
+            }
         }
         let mut seen = BTreeSet::new();
         let mut versions = Vec::new();

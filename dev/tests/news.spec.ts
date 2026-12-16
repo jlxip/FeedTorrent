@@ -23,7 +23,9 @@ test('New posts follows signed roots, reads openings before content and restores
     const initial=(await app.command({type:'news_page',offset:0,anchor:null})).entries[0];
     await news.locator('.news-title').click();
     await expect(page.locator('#post-view')).toBeVisible();
-    await expect(page.locator('#catalog-status')).toContainText('Awaiting approval');
+    await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Awaiting approval');
+    await expect(page.locator('#post-approve')).toBeEnabled();
+    await expect(page.getByText('Download approval required.',{exact:true})).toHaveCount(0);
     await wait(async()=> (await app.api()).news_unread===0,'opening without content counts as read');
     expect(fx.head.requests).toBe(0);
     await app.command({type:'approve_transfer',id:fx.head.id});

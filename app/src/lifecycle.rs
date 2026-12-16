@@ -105,7 +105,16 @@ impl Engine {
             .context("Cleanup unavailable")?
             .clone();
         if let lifecycle::Target::Post { post_kind, id } = &pending.target {
-            if !pending.detached && post_kind == "followed" {
+            if !pending.detached
+                && post_kind == "own"
+                && self
+                    .publication_view
+                    .as_ref()
+                    .is_some_and(|v| v.borrow().posts.iter().any(|p| p.id == *id))
+            {
+                bail!("Post deletion has not committed");
+            }
+            if !pending.detached && self.posts.as_ref().is_some_and(|h| h.manager.followed(id)) {
                 let host = self.posts.as_mut().context("Post service unavailable")?;
                 if !host.available() {
                     bail!("Post state is invalid; files preserved")

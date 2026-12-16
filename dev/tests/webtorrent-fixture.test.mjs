@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {EventEmitter} from 'node:events';
+import {EventEmitter,once} from 'node:events';
+import {spawn} from 'node:child_process';
+import {stopAll,stopApp} from './helpers.mjs';
 import {completeNodeIce,ipv4Candidates,probeTcp} from './webtorrent-fixture.mjs';
 import {createServer} from 'node:net';
 
@@ -35,4 +37,18 @@ test('same-IP SDP retains one chosen interface without rewriting candidates or o
   const lines=['v=0','a=ice-ufrag:keep','a=candidate:1 1 UDP 100 127.0.0.1 10000 typ host','a=candidate:2 1 UDP 200 10.0.134.26 10001 typ host','a=candidate:3 1 UDP 300 192.168.1.2 10002 typ host','a=candidate:4 1 UDP 400 ::1 10003 typ host','a=end-of-candidates',''];
   assert.equal(ipv4Candidates(lines.join('\r\n'),'10.0.134.26'),[lines[0],lines[1],lines[3],lines[6],lines[7]].join('\r\n'));
   assert.equal(ipv4Candidates(lines.join('\r\n')),[...lines.slice(0,5),...lines.slice(6)].join('\r\n'));
+});
+
+test('a signalled app fails teardown without stranding the tracker', {timeout:5000}, async()=>{
+  const child=spawn(process.execPath,['-e','process.kill(process.pid,"SIGTERM")']);
+  await once(child,'close');
+  assert.equal(child.signalCode,'SIGTERM');
+  assert.equal(child.exitCode,null);
+  let closed=false;
+  await assert.rejects(stopAll(
+    {stop:()=>stopApp(child,'fixture output')},
+    {stop:()=>{closed=true;}}
+  ),/SIGTERM: fixture output/);
+  assert(closed);
+  assert.equal(child.listenerCount('exit'),0);
 });

@@ -7,12 +7,12 @@ export function icon(name:string) {
   return svg;
 }
 /** Avoid replacing descendants during polling, including an active pointer press. */
-export function action(control:HTMLElement,name:string|null,label:string,text=false,tooltip=true) {
+export function action(control:HTMLElement,name:string|null,label:string,text=false,tooltip:boolean|string=true) {
   const signature=JSON.stringify([name,label,text,tooltip]);
   if(control.dataset.action===signature)return;
   control.dataset.action=signature;control.setAttribute('aria-label',label);
   control.classList.toggle('icon-action',!text);
-  if(tooltip&&!text)control.dataset.actionTooltip=label;else delete control.dataset.actionTooltip;
+  if(tooltip&&!text)control.dataset.actionTooltip=typeof tooltip==='string'?tooltip:label;else delete control.dataset.actionTooltip;
   control.replaceChildren(...(name?[icon(name)]:[]),...(text?[document.createTextNode(label)]:[]));
 }
 /** A release after a state transition cannot turn a Cancel press into Publish. */
@@ -24,23 +24,85 @@ export function bindAction(control:HTMLElement,intent:()=>string,run:()=>void) {
 }
 export function setupActions() {
   const tip=document.createElement('span');tip.className='action-tooltip';tip.id='action-tooltip';tip.role='tooltip';tip.hidden=true;document.body.append(tip);
-  let current:HTMLElement|null=null;
-  const hide=()=>{current?.removeAttribute('aria-describedby');current=null;tip.hidden=true;};
-  const show=(target:EventTarget|null)=>{
-    const control=target instanceof Element?target.closest<HTMLElement>('[data-action-tooltip]'):null;
-    if(!control||control.hasAttribute('disabled')){hide();return;}
-    hide();current=control;tip.textContent=control.dataset.actionTooltip||'';tip.hidden=false;control.setAttribute('aria-describedby',tip.id);
+  let current:HTMLElement|null=null,held:HTMLElement|null=null;
+  let press:{id:number;x:number;y:number;control:HTMLElement;timer:number}|null=null;
+  const trigger=(target:EventTarget|null)=>target instanceof Element?target.closest<HTMLElement>('[data-action-tooltip]'):null;
+  const supportsHold=(control:HTMLElement)=>!!control.closest('[data-action-hold]');
+  const available=(control:HTMLElement)=>!!control.dataset.actionTooltip&&!control.matches(':disabled')&&control.getClientRects().length>0;
+  const observer=new MutationObserver(()=>{if(current)render(current);});
+  function hide(){
+    observer.disconnect();
+    if(current){
+      const ids=(current.getAttribute('aria-describedby')||'').split(/\s+/).filter(id=>id&&id!==tip.id);
+      if(ids.length)current.setAttribute('aria-describedby',ids.join(' '));else current.removeAttribute('aria-describedby');
+    }
+    current=null;tip.hidden=true;
+  }
+  function render(control:HTMLElement){
+    if(!available(control)){hide();return;}
+    tip.textContent=control.dataset.actionTooltip!;tip.hidden=false;
     const r=control.getBoundingClientRect(),t=tip.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(innerWidth-t.width-8,r.left+(r.width-t.width)/2))+'px';tip.style.top=(r.bottom+t.height+12<innerHeight?r.bottom+6:Math.max(8,r.top-t.height-6))+'px';
-  };
-  document.addEventListener('pointerover',e=>{if((e as PointerEvent).pointerType!=='touch')show(e.target);});
-  document.addEventListener('pointerout',hide);document.addEventListener('focusin',e=>show(e.target));document.addEventListener('focusout',hide);document.addEventListener('pointerdown',hide);
-  // Informational icons also expose their tooltip on touch/click, without navigating.
-  document.addEventListener('click',e=>{
-    const trigger=e.target instanceof Element?e.target.closest('[data-tooltip-tap]'):null;
-    if(trigger)show(trigger);else hide();
+  }
+  function show(control:HTMLElement|null){
+    if(current===control)return;
+    hide();if(!control||!available(control))return;
+    current=control;
+    const description=control.getAttribute('aria-describedby');
+    control.setAttribute('aria-describedby',description?description+' '+tip.id:tip.id);
+    render(control);
+    observer.observe(control,{attributes:true,attributeFilter:['data-action-tooltip','disabled','hidden']});
+  }
+  function cancelPress(){
+    if(!press)return;
+    clearTimeout(press.timer);press=null;
+  }
+  document.addEventListener('pointerover',e=>{if(e.pointerType!=='touch')show(trigger(e.target));});
+  document.addEventListener('pointerout',e=>{if(e.pointerType!=='touch'&&current===trigger(e.target)&&current!==trigger(e.relatedTarget))hide();});
+  document.addEventListener('focusin',e=>show(trigger(e.target)));
+  document.addEventListener('focusout',hide);
+  document.addEventListener('pointerdown',e=>{
+    cancelPress();held=null;hide();
+    const control=trigger(e.target);
+    if(e.pointerType!=='touch'||!e.isPrimary||!control||!supportsHold(control)||!available(control))return;
+    const timer=window.setTimeout(()=>{
+      if(!press||!available(control))return;
+      held=control;show(control);
+    },500);
+    press={id:e.pointerId,x:e.clientX,y:e.clientY,control,timer};
   });
-  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&current?.hasAttribute('data-tooltip-tap')){e.preventDefault();e.stopImmediatePropagation();hide();}},true);
-  document.addEventListener('scroll',hide,true);window.addEventListener('resize',hide);window.addEventListener('hashchange',hide);
+  document.addEventListener('pointermove',e=>{
+    if(press?.id===e.pointerId&&Math.hypot(e.clientX-press.x,e.clientY-press.y)>10)cancelPress();
+  });
+  document.addEventListener('pointerup',e=>{if(press?.id===e.pointerId)cancelPress();});
+  document.addEventListener('pointercancel',e=>{if(press?.id===e.pointerId)cancelPress();});
+  document.addEventListener('contextmenu',e=>{
+    const control=trigger(e.target);
+    if(control&&(control===press?.control||control===held))e.preventDefault();
+  });
+  // A touch hold opens help; consume the click browsers may synthesize on release.
+  document.addEventListener('click',e=>{
+    if(e.target instanceof Node&&held?.contains(e.target)){
+      held=null;e.preventDefault();e.stopImmediatePropagation();
+    }
+  },true);
+  document.addEventListener('click',e=>{
+    const control=trigger(e.target);
+    if(control?.hasAttribute('data-tooltip-tap'))show(control);else hide();
+  });
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){
+      cancelPress();
+      if(current){
+        if(supportsHold(current)||current.hasAttribute('data-tooltip-tap')){
+          e.preventDefault();e.stopImmediatePropagation();
+        }
+        hide();
+      }
+    }
+    if(e.key==='Enter'||e.key===' ')held=null;
+  },true);
+  const dismiss=()=>{cancelPress();hide();};
+  document.addEventListener('scroll',dismiss,true);window.addEventListener('resize',dismiss);window.addEventListener('hashchange',dismiss);
   const actions:Record<string,[string,string,boolean?]>={
     'settings-open':['settings','Settings'],'open-button':['plus','Open'],'sections-button':['menu','Sections'],
     'news-refresh':['refresh-cw','Refresh'],'news-previous':['chevron-left','Previous'],'news-next':['chevron-right','Next'],

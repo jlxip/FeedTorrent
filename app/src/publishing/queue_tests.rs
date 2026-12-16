@@ -74,6 +74,7 @@ fn manager(dir: &Path, lib: Library) -> Manager {
         views,
         running: BTreeMap::new(),
         secrets: BTreeMap::new(),
+        recovering: BTreeMap::new(),
         handles: vec![],
         renewals: BTreeMap::new(),
         retry_delay: Duration::from_secs(30),
@@ -525,6 +526,9 @@ async fn unsigned_timeout_retries_the_snapshot_and_signs_above_canceled_sequence
         let mut lookups = 0;
         for task in rx {
             let result = match task.command {
+                Native::RecoverCatalog { .. } => {
+                    panic!("Unexpected recovery in publication fixture")
+                }
                 Native::Lookup(_) => {
                     lookups += 1;
                     if lookups == 1 {
@@ -634,6 +638,9 @@ async fn cancellation_during_lookup_checking_and_put_ignores_late_native_results
                     continue;
                 }
                 let result = match task.command {
+                    Native::RecoverCatalog { .. } => {
+                        panic!("Unexpected recovery in publication fixture")
+                    }
                     Native::Lookup(_) => NativeReply::Record(None),
                     Native::Location(hash) => {
                         NativeReply::Location(folder.join("payload").join(hash))

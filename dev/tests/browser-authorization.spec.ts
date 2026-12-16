@@ -1,0 +1,99 @@
+import {test,expect,chromium,firefox,webkit} from '@playwright/test';
+import {createServer} from 'node:http';
+import {readFile,rm} from 'node:fs/promises';
+import {join,resolve,extname,sep} from 'node:path';
+import {temporary} from './helpers.mjs';
+import {firefoxOptions} from './firefox.mjs';
+import {identity,signedRecord} from './client-fixture.mjs';
+import {createHash} from 'node:crypto';
+import bencode from 'bencode';
+const hash='42'.repeat(20),pointer=signedRecord(hash,1);
+async function fixture(browserName:string){
+ const root=await temporary(),assets=resolve('dist/browser'),sockets=new Set<any>();let currentPointer=pointer;
+ const server=createServer(async(req,res)=>{try{
+  const path=new URL(req.url!,'http://localhost').pathname;
+  if(path==='/empty'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Authorization fixture</title>');return;}
+  if(path.startsWith('/dht/')){const known=path.endsWith(identity.key)&&req.method==='GET';res.writeHead(known?200:404,{'Content-Type':'application/json'});res.end(JSON.stringify(known?currentPointer:{}));return;}
+  const file=resolve(assets,'.'+(path==='/'?'/index.html':path));if(!file.startsWith(assets+sep))throw Error('Invalid path');
+  res.setHeader('Content-Type',({'.html':'text/html','.js':'text/javascript','.wasm':'application/wasm','.css':'text/css'} as any)[extname(file)]||'application/octet-stream');res.end(await readFile(file));
+ }catch{res.writeHead(404);res.end();}});
+ server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+(server.address() as any).port;
+ let context:any;
+ try{context=await ({chromium,firefox,webkit} as any)[browserName].launchPersistentContext(join(root,'profile'),{headless:true,...(browserName==='chromium'?{channel:'chrome'}:browserName==='firefox'?firefoxOptions():{})});}
+ catch(error){for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});throw error;}
+ await context.route('**/*',async(route:any)=>{if(!route.request().url().startsWith(base+'/')&&!route.request().url().startsWith('blob:'))await route.abort();else await route.continue();});
+ return {base,context,page:context.pages()[0],setPointer(value:any){currentPointer=value;},async close(){await context.close();for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});}};
+}
+
+test('Web transfer permission and payload release are independent of metadata',async({browserName})=>{
+ const f=await fixture(browserName);try{await f.page.goto(f.base+'/empty');const result=await f.page.evaluate(async()=>{
+  const {Transfers}=await import('./browser/transfers.js' as string),engine:any=Object.create(Transfers.prototype);engine.live=new Map();engine.authorizations={};engine.closed=false;
+  const record:any={id:'a'.repeat(40),active:true,payload_enabled:false,permission:'policy',owners:[],warning:'Tracker unavailable'};
+  const before=engine.view(record);engine.authorizations[record.id]='not_requested';const unsolicited=engine.view(record);engine.authorizations[record.id]='required';const unknown=engine.view(record);
+  const torrent:any={ready:true,files:[{path:'body.md',length:10,downloaded:0}],pieces:[1],length:10,done:false,select(){selections++;}};let selections=0;
+  engine.live.set(record.id,torrent);record.meta={total:10};const required=engine.view(record);
+  record.permission='explicit';const explicit=engine.view(record);record.permission='recovery';const recovery=engine.view(record);record.permission='policy';engine.authorizations[record.id]='granted';const automatic=engine.view(record);
+  let release:any;engine.save=()=>new Promise<void>(r=>release=r);const pending=engine.enablePayload(record,torrent),beforeCommit=selections;release();await pending;const afterCommit=selections;
+  record.payload_enabled=false;engine.save=async()=>{throw Error('quota');};let failure='';try{await engine.enablePayload(record,torrent);}catch(e){failure=String(e);}const rolledBack=record.payload_enabled;
+  record.payload_enabled=false;engine.save=()=>new Promise<void>(r=>release=r);const pausing=engine.enablePayload(record,torrent).catch((e:any)=>String(e));record.active=false;release();const pausedFailure=await pausing;
+  const paused=engine.view(record);record.error='Invalid metadata';const invalid=engine.view(record);
+  return {before,unsolicited,unknown,required,explicit,recovery,automatic,beforeCommit,afterCommit,failure,rolledBack,pausedFailure,selections,paused,invalid};
+ });
+ expect(result.unsolicited.state).toBe('Not downloaded');expect(result.before.state).toBe('Waiting for metadata');expect(result.unknown.state).toBe('Waiting for metadata');expect(result.before.warning).toBe('Tracker unavailable');expect(result.before.approval_size).toBeNull();
+ expect(result.required.state).toBe('Awaiting approval');expect(result.explicit.state).toBe('Checking');expect(result.recovery.state).toBe('Checking');expect(result.automatic.state).toBe('Checking');
+ expect(result.beforeCommit).toBe(0);expect(result.afterCommit).toBe(1);expect(result.failure).toContain('quota');expect(result.rolledBack).toBe(false);expect(result.selections).toBe(1);expect(result.pausedFailure).toContain('paused');expect(result.paused.state).toBe('Paused');expect(result.invalid.state).toBe('Error');
+ }finally{await f.close();}
+});
+
+test('Web signed post waits for metadata without requesting approval, including after reload',async({browserName})=>{
+ const f=await fixture(browserName),{page,base}=f;try{
+  await page.goto(base);await expect(page.locator('#open-button')).toBeEnabled();
+  const id=await page.evaluate(async({base,identity})=>{const service=(window as any).feedtorrentServices,s=await service.execute({kind:'snapshot'});await service.execute({kind:'command',command:{type:'configure',settings:{...s.settings,browser_gateways:[base],webtorrent_trackers:[base.replace('http:','ws:')+'/unavailable'],webtorrent_stun_server:''}}});return (await service.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Genesis fixture',mode:'current_catalog',automatic_limit:8*1048576}}})).id;},{base,identity});
+  await page.goto(base+'/#/posts/'+id);
+  await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Waiting for metadata');await expect(page.getByText('Waiting for metadata',{exact:true})).toHaveCount(1);await expect(page.locator('#post-approve')).toBeHidden();
+  await page.reload();await expect(page.locator('#open-button')).toBeEnabled();await expect(page.locator('#post-reader .state')).toHaveText('Waiting for metadata');await expect(page.locator('#post-approve')).toBeHidden();
+  const actual=await page.evaluate(async(hash:string)=>{const s=await (window as any).feedtorrentServices.execute({kind:'snapshot'});return s.transfers.find((t:any)=>t.id===hash);},hash);
+  expect(actual.state).toBe('Waiting for metadata');expect(actual.total).toBe(0);expect(actual.files).toEqual([]);expect(actual.held).toBe(true);
+  const toolbar=page.locator('#post-reader .reader-action-icons'),pin=toolbar.getByRole('button',{name:'Pin',exact:true});
+  await expect(toolbar.getByRole('button',{name:'Show in Folder'})).toHaveCount(0);
+  await expect(pin).toHaveAttribute('aria-pressed','false');await pin.click();
+  await expect(pin).toHaveAttribute('aria-pressed','true');
+  await expect(toolbar.getByRole('button',{name:'Remove',exact:true})).toBeDisabled();
+ }finally{await f.close();}
+});
+
+test('Web v2 permission migration commits atomically and preserves namespace, bytes, keys and drafts',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;try{
+  await page.goto(base+'/empty');
+  const original=await page.evaluate(async()=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=new BrowserApp();await app.start();
+   const password='authorization migration';await app.execute({kind:'publishing',command:{action:'create_key',password,confirmation:password}});await app.execute({kind:'publishing',command:{action:'create_post',title:'Keep this draft'}});await app.close();
+   const {Storage}=await import('./browser/rpc.js' as string),storage=new Storage();try{await storage.call({op:'init'});const state=await storage.call({op:'load'});state.version=2;state.retained={};await storage.call({op:'namespace',value:state.storage_namespace});await storage.call({op:'put',hash:'9'.repeat(40),index:0,data:new Uint8Array([9,8,7])});await storage.call({op:'save',state});return state;}finally{await storage.close();}});
+  const fault=async(route:any)=>{const response=await route.fetch(),source=await response.text();await route.fulfill({response,body:source.replace("case 'save':","case 'save':if(v.state.version===3)throw new DOMException('Migration quota','QuotaExceededError');")});};
+  await context.route('**/browser/worker.js',fault);
+  const failure=await page.evaluate(async()=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=new BrowserApp();try{await app.start();return '';}catch(e){return String(e);}finally{await app.close();}});expect(failure).toMatch(/storage|quota|space/i);
+  const preserved=await page.evaluate(async()=>{const {Storage}=await import('./browser/rpc.js' as string),storage=new Storage();try{await storage.call({op:'init'});return await storage.call({op:'load'});}finally{await storage.close();}});expect(preserved).toEqual(original);
+  await context.unroute('**/browser/worker.js',fault);
+  const migrated=await page.evaluate(async()=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=new BrowserApp();try{await app.start();const snapshot=await app.snapshot(),state=await app.storage.call({op:'load'}),bytes=await app.storage.call({op:'get',hash:'9'.repeat(40),index:0,offset:0,length:3});return {state,bytes:Array.from(bytes),snapshot};}finally{await app.close();}});
+  expect(migrated.state.version).toBe(3);expect(migrated.state.storage_namespace).toBe(original.storage_namespace);expect(migrated.bytes).toEqual([9,8,7]);expect(migrated.snapshot.publishing.has_key).toBe(true);expect(migrated.snapshot.publishing.posts.some((p:any)=>p.title==='Keep this draft')).toBe(true);
+  const permissions=await page.evaluate(async()=>{const {migrateStorage}=await import('./browser/storage-state.js' as string);const old={version:2,transfers:{a:{authorized:true,active:false,owners:[]},b:{authorized:false,active:true,owners:[]}},retained:{c:{authorized:false,active:false,owners:['restoring:own']}},storage_namespace:'a'.repeat(32)};const next=migrateStorage(old,'b'.repeat(32));return {old,next};});
+  expect(permissions.old.transfers.a.authorized).toBe(true);expect(permissions.next.transfers.a.payload_enabled).toBe(true);expect(permissions.next.transfers.a.permission).toBe('policy');expect(permissions.next.transfers.a.active).toBe(false);expect(permissions.next.transfers.b.payload_enabled).toBe(false);expect(permissions.next.retained.c.permission).toBe('recovery');expect(permissions.next.retained.c.active).toBe(false);expect(permissions.next.transfers.a).not.toHaveProperty('authorized');
+ }finally{await f.close();}
+});
+
+
+test('Web invalid post metadata reports Error without releasing its payload',async({browserName})=>{
+ const f=await fixture(browserName);try{
+  const info={length:3,name:'invalid-post','piece length':16384,pieces:createHash('sha1').update('abc').digest()},metainfo=Array.from(bencode.encode({info})),id=createHash('sha1').update(bencode.encode(info)).digest('hex');f.setPointer(signedRecord(id,1));
+  await f.page.goto(f.base+'/empty');
+  await f.page.evaluate(async({base,identity,metainfo})=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=(window as any).testApp=new BrowserApp();await app.start();
+   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
+   // Supply the exact received metainfo at the transport boundary; validation stays real.
+   const add=app.transfers.add.bind(app.transfers);app.transfers.add=(_input:any,options:any)=>add(new Uint8Array(metainfo),options);
+   await app.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Invalid post fixture',mode:'current_catalog',automatic_limit:8*1048576}}});
+  },{base:f.base,identity,metainfo});
+  await expect.poll(()=>f.page.evaluate(async(id:string)=>{const s=await (window as any).testApp.snapshot();return s.transfers.find((t:any)=>t.id===id)?.state;},id)).toBe('Error');
+  const actual=await f.page.evaluate(async(id:string)=>{const app=(window as any).testApp,s=await app.snapshot();return {transfer:s.transfers.find((t:any)=>t.id===id),enabled:app.data.transfers[id].payload_enabled};},id);
+  expect(actual.enabled).toBe(false);expect(actual.transfer.held).toBe(true);expect(actual.transfer.error).not.toBe('');
+  await f.page.evaluate(()=>(window as any).testApp.close());
+ }finally{await f.close();}
+});

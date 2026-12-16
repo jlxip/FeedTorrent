@@ -1,6 +1,23 @@
 use feedtorrent_bep::{bep44::*, bep46};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadAuthorization {
+    Pending,
+    Granted,
+    Required,
+    NotRequested,
+}
+impl DownloadAuthorization {
+    pub fn waiting_state(self) -> &'static str {
+        match self {
+            Self::Required => "Awaiting approval",
+            Self::NotRequested => "Not downloaded",
+            Self::Pending | Self::Granted => "Checking",
+        }
+    }
+}
 pub const DEFAULT_LIMIT: u64 = 8 * 1024 * 1024;
 pub const MAX_METAINFO: usize = 8 * 1024 * 1024;
 pub const POLL_MS: u64 = 15 * 60 * 1000;

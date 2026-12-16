@@ -17,6 +17,8 @@ pub fn export_library(lib: &Library, full: bool) -> Result<Library> {
         bail!("No publishing key to export");
     }
     let mut library = lib.clone();
+    library.local_records.clear();
+    library.recoveries.clear();
     for f in library.posts.values_mut() {
         f.pending = None;
         if !full {

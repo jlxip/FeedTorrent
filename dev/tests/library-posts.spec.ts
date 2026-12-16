@@ -19,6 +19,7 @@ async function fixture(page){
  await page.route('**/api/snapshot',r=>r.fulfill({json:state}));
  await page.route('**/api/commands',async r=>{
   const c=r.request().postDataJSON();commands.push(c);
+  if(c.type==='prepare_post_edit')return r.fulfill({json:{id:c.id}});
   if(c.type==='read_post_history'){
    if(held){const notify=held;held=null;await new Promise<void>(resolve=>{release=resolve;notify();});}
    const rows=(c.post_kind==='own'?[3,2,1]:[4,3]).map(n=>({id:hash(n),name:'Prueba',total:state.transfers.find(t=>t.id===hash(n))?.total||0,created_at:null,updated_at:n===1?null:1794009600+n,state:state.transfers.find(t=>t.id===hash(n))?.state||'Seeding',error:'',ready:!!state.transfers.find(t=>t.id===hash(n))?.files.length,pinned:n===1}));
@@ -60,7 +61,7 @@ test('own card opens draft in reading and local History preserves content throug
   for(const width of [1280,320])for(const theme of ['light','dark'] as const){
    await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');
    expect(await history.locator('div').evaluate(e=>{const r=e.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.bottom<=innerHeight;})).toBe(true);
-   expect(await history.evaluate(e=>Math.abs(e.querySelector('div')!.getBoundingClientRect().left-e.querySelector('summary')!.getBoundingClientRect().left))).toBeLessThanOrEqual(1);
+   expect(await history.evaluate(e=>e.querySelector('div')!.getBoundingClientRect().top>=e.querySelector('summary')!.getBoundingClientRect().bottom)).toBe(true);
    await expect.poll(()=>history.locator('a').first().evaluate(e=>getComputedStyle(e).color===getComputedStyle(document.body).color)).toBe(true);
    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);await page.screenshot({path:info.outputPath(`post-history-${width}-${theme}.png`),animations:'disabled'});
   }
@@ -82,4 +83,20 @@ test('followed History and old direct links survive Back and discard replies fro
   await page.goto(f.app.url+'/#/own/'+f.id+'/read');const own=page.locator('#own-local-history'),waiting=f.hold();await own.locator('summary').click();await waiting;
   await page.goto(f.app.url+'/#/posts/'+f.followed);f.release();await expect(own).toBeHidden();await history.locator('summary').click();await expect(history.locator('a')).toHaveCount(2);await expect(history).not.toContainText('150 B');
  }finally{f.release();await cleanup(f.root,f.app);}
+});
+
+
+test('recognized followed post offers Edit and unifies navigation when its draft is recovered',async({page},info)=>{
+ const f=await fixture(page);
+ try{
+  const own=f.state.publishing.posts[0];f.state.publishing.posts=[];f.state.posts[0].id=f.id;f.state.posts[0].magnet=own.magnet;f.state.editable_posts=[f.id];
+  await page.goto(f.app.url+'/#/posts/'+f.id);const edit=page.locator('#post-edit');await expect(edit).toBeVisible();
+  for(const width of[1280,320]){await page.setViewportSize({width,height:740});await expect(edit).toBeVisible();expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);}
+  f.state.editable_posts=[];await f.publish();await expect(edit).toBeHidden();f.state.editable_posts=[f.id];await f.publish();
+  await page.route('**/api/commands',async route=>{const c=route.request().postDataJSON();if(c.type==='prepare_post_edit')return route.fulfill({status:503,json:{error:'No verified published version yet'}});await route.fallback();});
+  await edit.click();await expect(page.locator('#post-error')).toContainText('No verified published version yet');await expect(edit).toBeEnabled();await expect(page).toHaveURL(new RegExp('#/posts/'+f.id+'$'));
+  await page.unroute('**/api/commands');await page.route('**/api/commands',async route=>{const c=route.request().postDataJSON();if(c.type==='prepare_post_edit'){f.commands.push(c);f.state.publishing.posts=[own];await f.publish();return route.fulfill({json:{id:f.id}});}if(c.type==='read_peers')return route.fulfill({json:{id:c.id,peers:[]}});return route.fulfill({json:{ok:true}});});
+  await edit.click();await expect(page).toHaveURL(new RegExp('#/own/'+f.id+'$'));await expect(page.locator('#own-body')).toHaveValue('Unpublished draft in reading mode');
+  await expect(page.locator('#post-tree a[data-post="'+f.id+'"]')).toHaveCount(1);await page.screenshot({path:info.outputPath('recognized-edit-mobile.png'),animations:'disabled'});
+ }finally{await cleanup(f.root,f.app);}
 });

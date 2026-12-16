@@ -129,6 +129,25 @@ impl Organization {
     pub fn synchronize(&mut self, input: Vec<Input>) -> Result<()> {
         let mut next = self.clone();
         let initial = self.revision == 0;
+        for item in input.iter().filter(|i| i.key.starts_with("own:")) {
+            let alias = item.key.replacen("own:", "followed:", 1);
+            if let Some(index) = next.nodes.iter().position(|n| n.key == alias) {
+                if !next.nodes.iter().any(|n| n.key == item.key) {
+                    next.nodes[index].key = item.key.clone();
+                    if let Some(stamp) = next.stamps.remove(&alias) {
+                        next.stamps.insert(item.key.clone(), stamp);
+                    }
+                    for node in &mut next.nodes {
+                        if node.parent.as_ref() == Some(&alias) {
+                            node.parent = Some(item.key.clone());
+                        }
+                        if node.restore_parent.as_ref() == Some(&alias) {
+                            node.restore_parent = Some(item.key.clone());
+                        }
+                    }
+                }
+            }
+        }
         let missing: Vec<_> = next
             .nodes
             .iter()

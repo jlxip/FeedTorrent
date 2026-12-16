@@ -212,6 +212,34 @@ impl PostManager {
         })
     }
     /// Mutates local state only. The host must persist before confirming success.
+    /// Mark only this exact locally signed publication; older remote news stays unread.
+    pub fn mark_publication_read(&mut self, post: &str, record: &SignedRecord) -> Result<()> {
+        let s = self
+            .state
+            .posts
+            .get(post)
+            .ok_or_else(|| err("Post not found"))?;
+        let key = identity(&s.magnet)?;
+        record.verify(&key)?;
+        if !s.records.iter().any(|r| {
+            r.sequence == record.sequence
+                && r.signature == record.signature
+                && r.value == record.value
+        }) {
+            return Ok(());
+        }
+        let mut changed = false;
+        for n in &mut self.state.news.entries {
+            if n.post == post && n.sequence == record.sequence && !n.read {
+                n.read = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.news_changed();
+        }
+        Ok(())
+    }
     pub fn mark_news_read(&mut self, post: &str, sequence: &str) -> Result<Option<NewsReadUndo>> {
         if !self.followed(post) {
             return Err(err("Post not followed"));

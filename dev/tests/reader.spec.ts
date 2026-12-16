@@ -71,7 +71,10 @@ test('linked torrents and nested catalogs are distinct from included and unident
   await row(0).getByRole('link',{name:'Wiring notes',exact:true}).click();await expect(reader.locator('.reader-body')).toContainText('Child page');await expect(tip).toBeHidden();
   await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
   await page.goBack();await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(2);
+  x.f.catalogs.find(c=>c.id===hash(9))!.state='Not downloaded';await x.publish();
   await page.evaluate(route=>{location.hash=route},'#/posts/'+x.f.id+'/'+hash(9));await expect(reader.locator('.reader-body')).toContainText('New text');await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
+  await expect(reader.locator('.content-totals [role=status]')).toHaveText('Not downloaded');
+  await expect(page.locator('#post-approve')).toBeHidden();
  }finally{await cleanup(x.root,x.app);}
 });
 
@@ -111,11 +114,17 @@ test('followed post magnet stays exact across pages, history, nested content and
    await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});
    await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');
    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
-   const boxes=await page.locator('.post-heading-actions>button,.post-heading-actions>details:not([hidden])').evaluateAll(nodes=>nodes.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom}}));
-   for(let i=0;i<boxes.length;i++){const a=boxes[i];expect(a.x).toBeGreaterThanOrEqual(0);expect(a.right).toBeLessThanOrEqual(width);for(const b of boxes.slice(i+1))expect(a.right<=b.x||b.right<=a.x||a.bottom<=b.y||b.bottom<=a.y).toBe(true)}
+   const icons=page.locator('#post-reader .reader-action-icons .btn:visible');
+   await expect.poll(()=>icons.evaluateAll(nodes=>nodes.every(e=>{
+    const {width:w,height:h}=e.getBoundingClientRect();
+    const expected=innerWidth===320?44:36;return w===expected&&h===expected;
+   }))).toBe(true);
+   const boxes=await icons.evaluateAll(nodes=>nodes.map(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom}}));
+   expect(boxes.length).toBeGreaterThan(0);
+   for(let i=0;i<boxes.length;i++){const a=boxes[i];expect(a.y).toBe(boxes[0].y);expect(a.x).toBeGreaterThanOrEqual(0);expect(a.right).toBeLessThanOrEqual(width);for(const b of boxes.slice(i+1))expect(a.right<=b.x||b.right<=a.x||a.bottom<=b.y||b.bottom<=a.y).toBe(true)}
    await page.screenshot({path:info.outputPath(`post-copy-${width}-${theme}.png`),animations:'disabled'});
   }
-  await page.evaluate(route=>{location.hash=route},'#/posts/'+second.id);await expect(page.locator('#catalog-status')).toHaveText('Resolving post…');await copied(second.magnet);
+  await page.evaluate(route=>{location.hash=route},'#/posts/'+second.id);await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Resolving post…');await copied(second.magnet);
   await context.setOffline(true);await page.evaluate(()=>(window as any).__readerEvents.onerror());await expect(page.locator('#post-refresh')).toBeDisabled();await expect(copy).toBeEnabled();await copied(second.magnet);
  }finally{await context.setOffline(false);await cleanup(x.root,x.app)}
 });
@@ -190,7 +199,7 @@ test('followed reader keeps reading, resolves original names across pages and pi
    await page.screenshot({path:info.outputPath(`reader-${width}-${theme}.png`),animations:'disabled'});
   }
   const help=page.locator('#post-info');await help.hover();await expect(page.locator('#post-help')).toBeVisible();await page.locator('#post-title').click();await expect(page.locator('#post-help')).toBeHidden();
-  await page.evaluate(()=>(window as any).__readerEvents.onerror());await expect(page.locator('#catalog-status')).toHaveText('Server disconnected');
+  await page.evaluate(()=>(window as any).__readerEvents.onerror());await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Server disconnected');
   await expect(page.locator('#post-reader .reader-body')).toContainText('Workshop notes');
   expect(errors).toEqual([]);
  }finally{await cleanup(x.root,x.app);}
@@ -202,8 +211,22 @@ test('pending versions can be approved without replacing the page and late body 
   await page.goto(x.app.url+'/#/posts/'+x.f.id);
   await expect(page.locator('#post-reader .reader-body')).toContainText('Workshop notes');
   x.f.head=hash(2);x.f.available=hash(1);x.f.catalogs[1].ready=false;x.f.catalogs[1].state='Awaiting approval';x.snapshot.transfers.push({...x.snapshot.transfers[0],id:hash(2),held:true,active:false,state:'Awaiting approval',files:[{name:'metadata/body.md',length:100,verified:0,ready:false}]});await x.publish();
-  await expect(page.locator('#post-approve')).toBeVisible();await page.locator('#post-approve').click();
+  const reader=page.locator('#post-reader'),warning=reader.locator('.alert[role=status]');
+  await expect(reader.locator('.content-totals [role=status]')).toHaveText('Seeding');
+  await expect(page.locator('#post-new-version')).toContainText('New version pending');
+  await expect(warning).toHaveText('Download approval required for the new version.');
+  await expect(page.locator('#post-approve')).toBeHidden();
+  await page.locator('#post-approve-other').click();
   expect(x.commands.at(-1)).toMatchObject({type:'approve_transfer',id:hash(2)});
+  const newer=x.snapshot.transfers.at(-1);
+  x.snapshot.transfers.push({...newer,id:hash(1)});await x.publish();
+  await expect(reader.locator('.content-totals [role=status]')).toHaveText('Awaiting approval');
+  await page.locator('#post-approve').click();
+  expect(x.commands.at(-1)).toMatchObject({type:'approve_transfer',id:hash(1)});
+  await expect(warning).toHaveText('Download approval required for the new version.');
+  newer.state='Paused';await x.publish();
+  await expect(page.locator('#post-approve-other')).toBeHidden();
+  await expect(warning).toBeHidden();
   await expect(page.locator('#post-reader .reader-body')).toContainText('Workshop notes');
   let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);let waiting=false;
   await page.route('**/api/commands',async r=>{
@@ -219,27 +242,75 @@ test('pending versions can be approved without replacing the page and late body 
  }finally{await cleanup(x.root,x.app);}
 });
 
-test('following a catalog waits for metadata before offering download approval',async({page})=>{
+test('the primary reader state follows resolution, approval and the live transfer',async({page})=>{
  const x=await followed(page);
  try{
   const catalog=x.f.catalogs[0];catalog.ready=false;catalog.state='Waiting for metadata';catalog.total=0;
   const transfer={...x.snapshot.transfers[0],id:catalog.id,name:catalog.id,state:'Waiting for metadata',held:true,verified:0,total:0,progress:0,files:[],warning:'Tracker unavailable'};
-  x.snapshot.transfers.push(transfer);
+  x.f.available=x.f.head=null;
   await page.goto(x.app.url+'/#/posts/'+x.f.id);
-  const warning=page.locator('#post-reader .content-sharing .alert[role="status"]');
-  await expect(page.locator('#post-reader .state')).toHaveText('Waiting for metadata');
+  const reader=page.locator('#post-reader'),primary=reader.locator('.content-totals [role=status]');
+  const warning=reader.locator('.alert[role=status]'),approve=page.locator('#post-approve');
+  await expect(primary).toHaveText('Resolving post…');
+  await expect(approve).toBeHidden();
+
+  x.f.head=catalog.id;await x.publish();
+  await expect(primary).toHaveText('Waiting for metadata');
+  x.snapshot.transfers.push(transfer);await x.publish();
+  await expect(reader.getByText('Waiting for metadata',{exact:true})).toHaveCount(1);
   await expect(warning).toContainText('Tracker unavailable');
   await expect(warning).not.toContainText('Download approval required.');
-  await expect(page.locator('#post-approve')).toBeHidden();
+  await expect(approve).toBeHidden();
 
+  transfer.state='Checking';await x.publish();
+  await expect(primary).toHaveText('Checking');await expect(approve).toBeHidden();
   catalog.state='Awaiting approval';catalog.total=20*1048576;transfer.state='Awaiting approval';transfer.total=catalog.total;
   transfer.files=[{name:'catalog.torrent',length:catalog.total,verified:0,ready:false}];
   await x.publish();
-  await expect(warning).toContainText('Download approval required.');
-  await expect(page.locator('#post-approve')).toBeEnabled();
-  await page.locator('#post-approve').click();
+  await expect(primary).toHaveText('Awaiting approval');
+  await expect(warning).toHaveText('Tracker unavailable');
+  await expect(approve).toBeEnabled();
+  await approve.click();
   expect(x.commands.at(-1)).toMatchObject({type:'approve_transfer',id:catalog.id});
+
+  Object.assign(transfer,{state:'Downloading',progress:.34,held:false});await x.publish();
+  await expect(primary).toHaveText('Downloading');
+  await expect(reader.locator('.content-totals')).toContainText('34%');
+  await expect(reader.getByRole('progressbar')).toBeVisible();
+  await expect(approve).toBeHidden();
+  await page.evaluate(()=>(window as any).__readerEvents.onerror());
+  await expect(primary).toHaveText('Server disconnected');
+  transfer.state='Paused';transfer.active=false;await x.publish();
+  await expect(primary).toHaveText('Paused');
+  transfer.state='Error';transfer.error='Invalid catalog';await x.publish();
+  await expect(primary).toHaveText('Error');await expect(page.locator('#post-error')).toContainText('Invalid catalog');
+  transfer.state='Seeding';transfer.error='';await x.publish();
+  await expect(primary).toHaveText('Seeding');await expect(page.locator('#post-error')).toBeHidden();
  }finally{await cleanup(x.root,x.app);}
+});
+
+test('nested content reports its initial load and preserves the Markdown notice',async({page})=>{
+ const x=await followed(page),id=hash(4);
+ let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);
+ try{
+  await page.route('**/api/commands',async route=>{
+   const c=route.request().postDataJSON();
+   if(c.type!=='read_content'||c.id!==id)return route.fallback();
+   await gate;
+   return route.fulfill({json:{id,name:'Nested catalog',total:4096,kind:'catalog',files:[],entries:[],count:0,offset:0,body:null,body_state:'pending',body_error:'',error:''}});
+  });
+  await page.setViewportSize({width:320,height:740});
+  await page.goto(x.app.url+'/#/posts/'+x.f.id+'/'+hash(1)+'/torrent/'+id);
+  const reader=page.locator('#post-reader'),primary=reader.locator('.content-totals [role=status]'),markdown=reader.locator('.content-status');
+  await expect(primary).toHaveText('Loading…');await expect(markdown).toBeHidden();
+  release();
+  await expect(primary).toHaveText('Not downloaded');
+  await expect(markdown).toHaveText('Markdown is not downloaded and verified.');
+  x.snapshot.transfers.push({...x.snapshot.transfers[0],id,state:'Downloading',progress:.5});await x.publish();
+  await expect(primary).toHaveText('Downloading');
+  await expect(markdown).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+ }finally{release();await cleanup(x.root,x.app);}
 });
 
 test('own reader derives exact IDs without writes, supports deep pages and never adds an existing torrent',async({page},info)=>{
@@ -266,9 +337,10 @@ test('own reader derives exact IDs without writes, supports deep pages and never
   await expect(page).toHaveURL(new RegExp('#/own/'+id+'/read/1$'));expect(adds).toBe(1);
   await app.command({type:'pause',id:infohash});
   await page.getByRole('link',{name:'Models',exact:true}).click();await expect(page).toHaveURL(new RegExp('#/own/'+id+'/read/1/torrent/'+infohash+'$'));
+  await expect(page.locator('#own-preview .content-totals [role=status]')).toHaveText('Paused');
   expect((await app.api()).transfers.find(t=>t.id===infohash).active).toBe(false);expect(adds).toBe(1);
-  await page.locator('#own-reader-more').click();await page.locator('#own-reader-remove').click();await page.locator('#remove-form button[type=submit]').click();
-  await expect(page).toHaveURL(new RegExp('#/own/'+id+'/read/1/torrent/'+infohash+'$'));await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Download');expect((await app.api()).transfers).toHaveLength(0);
+  await page.locator('#own-reader-remove').click();await page.locator('#remove-form button[type=submit]').click();
+  await expect(page).toHaveURL(new RegExp('#/own/'+id+'/read/1/torrent/'+infohash+'$'));await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Download');await expect(page.locator('#own-preview .content-totals [role=status]')).toHaveText('Not downloaded');expect((await app.api()).transfers).toHaveLength(0);
   expect((await app.api('/api/publishing',{action:'get_post',id})).revision).toBe(value.revision);
   await page.goBack();await expect(page.locator('#own-preview strong')).toHaveText('Current draft');
   for(const width of [1280,320])for(const theme of ['light','dark'] as const){

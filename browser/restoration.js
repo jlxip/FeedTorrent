@@ -2,7 +2,7 @@ export class Restorations {
  constructor(app){this.app=app;this.running=new Map();}
  async job(id){return this.app.storage.wasm({op:'app_restore_job',id});}
  async change(job,action,extra={}){return this.app.serializeCore(async()=>{
-  const candidate=await this.app.storage.wasm({op:'app_restore_prepare',id:job.id,revision:job.revision,action,now:Date.now(),...extra});
+  const candidate=await this.app.storage.wasm({op:'app_restore_prepare',id:job.id,revision:job.revision,operation:job.operation,action,now:Date.now(),...extra});
   await this.app.persistCandidate(candidate);this.app.changed();return candidate.reply;
  });}
  pump(){if(this.app.closed)return;for(const post of this.app.domain.publishing.posts){
@@ -19,11 +19,11 @@ export class Restorations {
    for(;;){
     if(app.closed)return;job=await this.job(id);if(!job)return;if(!job.next)throw Error('Recovery has no pending catalog');
     const {hash,metainfo}=job.next;
-    const record=await app.transfers.add(metainfo?new Uint8Array(metainfo):`magnet:?xt=urn:btih:${hash}`,{authorized:false,pinned:false,owner:'restoring:'+id});
+    const record=await app.transfers.add(metainfo?new Uint8Array(metainfo):`magnet:?xt=urn:btih:${hash}`,{permission:'recovery',pinned:false,owner:'restoring:'+id});
     if(!record.active)throw Error('Catalog is paused; resume it in Library');
     const torrent=await app.transfers.open(record);
     if(!record.meta?.catalog)throw Error('Invalid post catalog');
-    record.authorized=true;await app.save();torrent.select(0,torrent.pieces.length-1);
+    await app.transfers.enablePayload(record,torrent);
     while(!torrent.done){
      if(app.closed)return;if(!await this.job(id))return;
      if(!record.active||torrent.destroyed||record.error)throw Error(record.error||'Catalog transfer stopped; resume it in Library');

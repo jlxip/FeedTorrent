@@ -143,12 +143,12 @@ export class OrganizationUI {
     $<HTMLButtonElement>('post-remove-submit').disabled=this.removeBusy||!this.removePreview||!connected||!state?.ready;
     if(this.drag)return;
     const names=new Map<string,{name:string;href:string}>();
-    for(const f of state?.posts||[])names.set('followed:'+f.id,{name:f.name,href:`#/posts/${f.id}`});
+    for(const f of state?.posts||[])if(!state?.publishing.posts.some(p=>p.id===f.id))names.set('followed:'+f.id,{name:f.name,href:`#/posts/${f.id}`});
     for(const f of state?.publishing.posts||[])names.set('own:'+f.id,{name:f.title,href:`#/own/${f.id}/read`});
     const nodes=(state?.organization?.nodes||[]).filter(n=>names.has(n.key));
     for(const key of names.keys())if(!nodes.some(n=>n.key===key))nodes.push({key,parent:null,archived:false});
     this.items=nodes.map(n=>({...n,...names.get(n.key)!}));
-    const signature=JSON.stringify([this.items,[...this.folded],connected,!!state?.ready]);
+    const signature=JSON.stringify([this.items,[...this.folded],connected,!!state?.ready,state?.editable_posts]);
     // Live draft saves can reorder the tree between pointerdown and click.
     // Keep the current menu/keyboard selection intact until Basecoat closes it.
     // Removal, archiving, disconnect and unavailable state still invalidate it.
@@ -166,7 +166,7 @@ export class OrganizationUI {
             fold.dataset.keepMobileSidebarOpen='';fold.dataset.focus='fold:'+item.key;fold.classList.add('post-fold');fold.hidden=!children;fold.setAttribute('aria-expanded',String(!this.folded.has(item.key)));
             fold.onclick=e=>{e.stopPropagation();if(this.folded.has(item.key))this.folded.delete(item.key);else this.folded.add(item.key);try{localStorage.setItem('postTreeFolded',JSON.stringify([...this.folded]));}catch{}this.render(this.state,this.connected);};
             const link=document.createElement('a');link.href=item.href;link.className='btn post-link';link.dataset.variant='ghost';link.dataset.kind=item.key.startsWith('own:')?'own':'followed';link.dataset.post=item.key.split(':')[1];link.dataset.focus='link:'+item.key;
-            link.draggable=false;link.append(icon(item.key.startsWith('own:')),el('span',item.name));
+            link.draggable=false;link.append(icon(item.key.startsWith('own:')||!!state?.editable_posts?.includes(item.key.split(':')[1])),el('span',item.name));
             row.onpointerdown=e=>this.startDrag(e,item.key,row);
             row.ontouchstart=e=>this.startTouch(e,item.key,row);
             row.ondragstart=e=>e.preventDefault();

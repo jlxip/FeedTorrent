@@ -1,3 +1,4 @@
+import {keysWithoutPosts} from './ownership-fixture.mjs';
 import {publicationFlow} from './publication-flow.mjs';
 import {evidencePath} from './runtime.mjs';
 import { decryptVault, encryptVault } from "./key-vault-fixture.mjs";
@@ -86,20 +87,22 @@ try {
     settings: { ...before, seed_by_default: false },
   });
   const initialRevision = revision;
-  await pub({ action: "publish", id, revision, password: pw });
+  const published = async (operation, sequence) => {
+    const f = (await app.api()).publishing.posts.find((post) => post.id === id);
+    if (!f) return false;
+    if (f.operation != null) {
+      assert.equal(f.operation, operation);
+      if (f.phase === "Retrying" && f.next_retry_at != null) return false;
+    }
+    if (f.error) throw Error(f.error);
+    return f.state === "Published" && f.operation == null &&
+      f.published_sequence === sequence && f.sequence === sequence && f;
+  };
+  const first = await pub({ action: "publish", id, revision, password: pw });
   draft.pages[0].body += "\n\nUnpublished note.";
   revision = (await pub({ action: "save_draft", id, revision, draft }))
     .revision;
-  const own = await wait(
-    async () => {
-      const s = await app.api(),
-        f = s.publishing.posts.find((f) => f.id === id);
-      if (f?.error) throw Error(f.error);
-      return f?.state === "Published" && f;
-    },
-    "first publication",
-    90000,
-  );
+  const own = await wait(() => published(first.operation, "0"), "first publication", 90000);
   let saved = JSON.parse(
     await readFile(join(root, "publisher/state/publishing.json")),
   );
@@ -255,12 +258,8 @@ try {
   draft.pages[1].body = "# Harbour\n\nSecond revision.";
   revision = (await pub({ action: "save_draft", id, revision, draft }))
     .revision;
-  await pub({ action: "publish", id, revision, password: pw });
-  await wait(async () => {
-    const f = (await app.api()).publishing.posts[0];
-    if (f.error) throw Error(f.error);
-    return f.state === "Published" && f.sequence === "1";
-  }, "nested revision");
+  const nested = await pub({ action: "publish", id, revision, password: pw });
+  await wait(() => published(nested.operation, "1"), "nested revision");
   saved = JSON.parse(
     await readFile(join(root, "publisher/state/publishing.json")),
   );
@@ -315,6 +314,13 @@ try {
   assert.equal(recoveredLibrary.state, "Published");
   assert.equal(recoveredLibrary.error, "");
   await app.stop();
+  // Restart changes the peer port. A renewed BEP46 record doesn't imply
+  // that the new endpoint is discoverable for every page of the post.
+  const announced = new Set();
+  const observeCatalog = (peer, infoHash) => {
+    announced.add(`${peer.port}:${infoHash.toString("hex")}`);
+  };
+  for (const node of nodes) node.on("announce", observeCatalog);
   const putsBeforeRestart = recoveryPuts;
   app = await startApp(join(root, "publisher"), args);
   resources.push(app);
@@ -329,6 +335,14 @@ try {
       && persisted.posts[id].state === "Published";
   }, "reactivated publication remains healthy after restart");
   for (const node of nodes) node.off("put", observeRecovery);
+  const publisherPort = (await app.api()).listen_port;
+  const pages = Object.values(recoveryAfter.posts[id].published.pages);
+  assert.equal(pages.length, 2);
+  await wait(
+    () => pages.every(page => announced.has(`${publisherPort}:${page.hash}`)),
+    "restarted publisher announced both catalogs on its current port",
+  );
+  for (const node of nodes) node.off("announce", observeCatalog);
   assert.deepEqual(JSON.parse(await readFile(join(root, "publisher/state/publishing.json"))).posts[id].record,
     recoveryBefore.posts[id].record);
   // Restore the fixture's original inactive policy before the backup/password
@@ -342,6 +356,39 @@ try {
     assert.equal(r.status, 200);
     const bytes = Buffer.from(await r.arrayBuffer());
     await writeFile(join(root, full ? "full.tar" : "keys.tar"), bytes);
+    if(!full){
+      const missing=await startApp(join(root,'missing-owned-post'),args);resources.push(missing);
+      const imported=await fetch(missing.url+'/api/publishing/import',{method:'POST',headers:{Cookie:missing.cookie,Origin:missing.url,'Content-Type':'application/x-tar','X-FeedTorrent-Password':Buffer.from(pw).toString('hex')},body:keysWithoutPosts(bytes)});assert.equal(imported.status,200,await imported.text());
+      assert.equal((await missing.api()).publishing.posts.length,0);
+      await missing.command({type:'follow_post',uri:own.magnet,config:{name:'Welcome missing from backup',mode:'current_catalog',automatic_limit:8*1024*1024}});
+      await wait(async()=>{const s=await missing.api();return s.editable_posts.includes(id)&&s.posts.find(p=>p.id===id)?.available;},'native recognized ownership and verified published content');
+      assert.equal((await missing.api()).publishing.posts.length,0,'recognizing a key must not prepare a draft');
+      const accepted=await missing.command({type:'prepare_post_edit',id});assert.equal(accepted.id,id);
+      let recovery;
+      try {
+        await wait(async () => {
+          recovery = await missing.api();
+          return recovery.publishing.posts.some(p => p.id === id && !p.restoration);
+        }, "native recovered omitted post");
+      } catch (error) {
+        report.status = "failed";
+        report.recovery = {
+          publisherPort,
+          restoration: recovery?.publishing.posts.find(p => p.id === id)?.restoration,
+          transfers: recovery?.transfers.map(({id, state, progress, peers, error}) =>
+            ({id, state, progress, peers, error})),
+        };
+        console.error("Omitted post recovery", JSON.stringify(report.recovery));
+        throw error;
+      }
+      const restored=await missing.api('/api/publishing',{action:'get_post',id});assert.deepEqual(restored.draft.pages.map(p=>({title:p.title,body:p.body})),(await pub({action:'get_post',id})).draft.pages.map(p=>({title:p.title,body:p.body})));
+      const state=await missing.api();assert.equal(state.posts.filter(p=>p.id===id).length,1);assert.equal(state.library_posts.filter(p=>p.id===id).length,1);assert.equal(state.publishing.posts[0].active,false);
+      restored.draft.pages[0].body+=' Local unpublished work';await missing.api('/api/publishing',{action:'save_draft',id,revision:restored.revision,draft:restored.draft});
+      await missing.command({type:'prepare_post_edit',id});assert.match((await missing.api('/api/publishing',{action:'get_post',id})).draft.pages[0].body,/Local unpublished work/);
+      await missing.deletePost('own',id);await missing.stop();
+      const restarted=await startApp(join(root,'missing-owned-post'),args);resources.push(restarted);const deleted=await restarted.api();assert.equal(deleted.publishing.posts.length,0);assert.equal(deleted.posts.length,0);
+      pass('native omitted-backup post: capability by key, lazy recovery, exact published pages, one entry, draft preservation and deletion without resurrection');
+    }
     const restored = await startApp(
       join(root, full ? "full-restore" : "key-restore"),
       args,

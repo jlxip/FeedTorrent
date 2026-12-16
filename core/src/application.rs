@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restorations: BTreeMap<String, crate::restoration::Job>,
     #[serde(skip)]
     pub recovery: Vec<u64>,
@@ -66,8 +66,12 @@ impl State {
         self.validate(caps)?;
         self.recovery = self.retention.jobs.keys().copied().collect();
         self.renewals.clear();
-        crate::restoration::discover(&self.library, &mut self.restorations);
-        for job in self.restorations.values_mut() {
+        self.library.recoveries.append(&mut self.restorations);
+        let mut jobs = std::mem::take(&mut self.library.recoveries);
+        crate::restoration::discover(&self.library, &mut jobs);
+        self.library.recoveries = jobs;
+        crate::restoration::assign_operations(&mut self.library)?;
+        for job in self.library.recoveries.values_mut() {
             job.retry_at = 0;
         }
         publishing::recover(&mut self.library, now)?;
@@ -142,7 +146,8 @@ impl State {
         transfers: &[crate::transfer::Transfer],
         now: u64,
     ) -> Result<()> {
-        self.restorations
+        self.library
+            .recoveries
             .retain(|id, _| self.library.posts.contains_key(id));
         let view = publishing::view(&self.library, String::new());
         let inputs = crate::migration::organization_inputs(
@@ -181,7 +186,7 @@ impl State {
                     | publishing::Command::SetActive { id, active: true } => Some(id),
                     _ => None,
                 } {
-                    if state.restorations.contains_key(id) {
+                    if state.library.recoveries.contains_key(id) {
                         bail!("Wait for post recovery before editing or publishing");
                     }
                 }
@@ -201,7 +206,8 @@ impl State {
                 )?;
                 state.library = update.library;
                 state
-                    .restorations
+                    .library
+                    .recoveries
                     .retain(|id, _| state.library.posts.contains_key(id));
                 effects.extend(update.effects.into_iter().map(Effect::Publication));
                 update.reply
@@ -323,8 +329,9 @@ impl State {
                             context.entropy,
                         )?;
                         state.library = update.library;
-                        state.restorations.remove(id);
+                        state.library.recoveries.remove(id);
                         effects.extend(update.effects.into_iter().map(Effect::Publication));
+                        effects.push(Effect::Unfollow(id.clone()));
                     } else if post_kind == "followed" {
                         effects.push(Effect::Unfollow(id.clone()));
                     }
@@ -343,7 +350,10 @@ impl State {
             }
             Request::ImportKeys { manifest, password } => {
                 state.library = crate::backup::import_keys(&state.library, manifest, &password)?;
-                crate::restoration::discover(&state.library, &mut state.restorations);
+                let mut jobs = std::mem::take(&mut state.library.recoveries);
+                crate::restoration::discover(&state.library, &mut jobs);
+                state.library.recoveries = jobs;
+                crate::restoration::assign_operations(&mut state.library)?;
                 json!({"ok":true})
             }
             Request::Organize {
@@ -380,7 +390,7 @@ impl State {
                     let d = creation::import(&mut state.creation, &id, revision, draft)?;
                     json!({"draft":d.draft,"revision":d.revision})
                 } else if owner_kind == "own" {
-                    if state.restorations.contains_key(&id) {
+                    if state.library.recoveries.contains_key(&id) {
                         bail!("Wait for post recovery before importing files");
                     }
                     let result = publishing::command(

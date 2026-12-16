@@ -9,19 +9,12 @@ import type {Command, ContentData, Snapshot, Transfer, PostEntry, PostHistoryDat
 
 const node=(tag:string,text='',cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e;};
 const button=(label:string)=>{const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=label;return b;};
-function glyph(kind:'pause'|'play'|'more'){
-  const e=document.createElementNS('http://www.w3.org/2000/svg','svg');
-  for(const [k,v] of Object.entries({viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':'2','stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true',focusable:'false'}))e.setAttribute(k,v);
-  e.innerHTML=kind==='pause'?'<path d="M9 4H5v16h4zM19 4h-4v16h4z"/>':kind==='play'?'<path d="m6 3 14 9-14 9z"/>':'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>';
-  return e;
-}
-type Menu=HTMLElement&{close:(focus?:boolean)=>void;refresh:()=>void};
 export interface ContentHost {openMagnet:(uri:string)=>Promise<void>;call:(command:Command,refresh?:boolean)=>Promise<any>;remove:(id:string)=>void;download?:(id:string,command:Command)=>Promise<unknown>;follow?:(magnet:string)=>void;pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;}
 export interface Summary {
   is_private?:boolean;title:string;id?:string;t?:Transfer;connected:boolean;total?:number|null;error?:string;warning?:string;info?:string;source?:string;
   download?:()=>Promise<unknown>;action?:(c:Command)=>Promise<unknown>;remove?:()=>void;noTorrent?:boolean;busy?:boolean;
   pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;protectedNames?:string[];
-  approval?:{id:string;ready:boolean};
+  status?:string;otherApproval?:string;
 }
 export class ContentHeader {
   readonly peerList=new PeerList();
@@ -32,49 +25,42 @@ export class ContentHeader {
   private sharing=node('section','','content-sharing');private controls=node('div','','content-controls');private meter=node('div','','content-meter');
   private totals=node('div','','content-totals');private status=node('span','','state');private percent=node('span');private amount=node('span','','muted');
   private bar=node('div','','progress');private fill=node('span');private toggle=button('');
-  private menu=node('div','','dropdown-menu') as Menu;private more=button('');private folder=button('Show in Folder');private remove=button('Remove');
-  private pin=button('Pin');private pinInfo=button('ⓘ');private pinTip=node('span','','field-tooltip pin-tooltip');
-  private down=node('span');private up=node('span');private peers=node('span');private error=node('div','','alert');private warning=node('div','','alert');private approve=button('Download once');
+  private folder=button('');private pin=button('');private remove=button('');
+  private down=node('span');private up=node('span');private peers=node('span');private error=node('div','','alert');private warning=node('div','','alert');private approve=button('Download once');private approveOther=button('Download new version once');
   private value:Summary={title:'',connected:false,noTorrent:true};private failure='';private id='';private pending=false;private generation=0;
-  constructor(private prefix:string,identity?:HTMLElement){
+  constructor(prefix:string,private toolbar:HTMLElement,identity?:HTMLElement){
     this.peerList.setCounter(this.peers);action(this.approve,'arrow-down','Download once',true);
     this.gear=settingsButton(prefix);
     this.title.id=prefix+'-heading';this.title.tabIndex=-1;
     this.info.id=prefix+'-info';this.info.className='btn help-control';this.info.dataset.variant='ghost';this.info.dataset.size='icon-sm';
     this.help.id=prefix+'-help';this.help.hidden=true;this.help.setAttribute('role','tooltip');this.info.dataset.help=this.help.id;this.info.setAttribute('aria-describedby',this.help.id);
     this.defaultIdentity.append(this.title,this.info,this.gear,this.help);this.identity.append(this.defaultIdentity);
-    this.sharing.setAttribute('aria-label','Torrent activity');this.totals.append(this.status,this.percent,this.amount);
+    this.sharing.setAttribute('aria-label','Torrent activity');this.status.setAttribute('role','status');this.totals.append(this.status,this.percent,this.amount);
     this.bar.setAttribute('role','progressbar');this.bar.setAttribute('aria-valuemin','0');this.bar.setAttribute('aria-valuemax','1');this.bar.append(this.fill);this.meter.append(this.totals,this.bar);
     this.toggle.id=prefix+'-toggle';this.toggle.dataset.size='icon-sm';this.toggle.classList.add('content-toggle');
-    this.more.id=prefix+'-more';this.more.dataset.variant='ghost';this.more.dataset.size='icon-sm';this.more.setAttribute('aria-label','More torrent actions');this.more.setAttribute('aria-haspopup','menu');this.more.setAttribute('aria-expanded','false');this.more.append(glyph('more'));
-    const pop=node('div','','content-popover'),items=node('div');pop.setAttribute('data-popover','');pop.setAttribute('aria-hidden','true');items.id=prefix+'-menu';items.setAttribute('role','menu');items.setAttribute('aria-labelledby',this.more.id);this.more.setAttribute('aria-controls',items.id);
-    this.folder.hidden=capabilities()?.file_action==='download';this.folder.id=prefix+'-folder';this.remove.id=prefix+'-remove';
-    for(const b of [this.folder,this.remove]){b.setAttribute('role','menuitem');b.type='button';}this.remove.dataset.variant='destructive';
-    const pinRow=node('div','','pin-menu-row');pinRow.setAttribute('role','none');
-    this.pin.id=prefix+'-pin';this.pin.setAttribute('role','menuitemcheckbox');this.pin.setAttribute('aria-checked','false');
-    this.pinInfo.id=prefix+'-pin-info';this.pinInfo.setAttribute('role','menuitem');this.pinInfo.setAttribute('aria-label','About Pin');this.pinInfo.dataset.help=prefix+'-pin-help';this.pinInfo.setAttribute('aria-describedby',prefix+'-pin-help');
-    this.pinTip.id=prefix+'-pin-help';this.pinTip.hidden=true;this.pinTip.setAttribute('role','tooltip');this.pinTip.textContent='Keep in Library even if the original post is deleted.';
-    this.root.append(this.pinTip);pinRow.append(this.pin,this.pinInfo);items.append(this.folder,pinRow,this.remove);pop.append(items);this.menu.append(this.more,pop);
-    this.controls.append(this.meter,this.toggle,this.menu);const rates=node('div','','content-rates muted');rates.append(this.down,this.up,this.peers);
+    for(const [control,id] of [[this.folder,'folder'],[this.pin,'pin'],[this.remove,'remove']] as const){
+      control.id=prefix+'-'+id;control.dataset.variant='ghost';control.hidden=true;
+    }
+    this.pin.classList.add('reader-pin');this.remove.classList.add('reader-remove');
+    action(this.folder,'folder-open','Show in Folder');action(this.remove,'trash-2','Remove');
+    this.toolbar.append(this.folder,this.pin,this.remove);
+    this.controls.append(this.meter,this.toggle);const rates=node('div','','content-rates muted');rates.append(this.down,this.up,this.peers);
     this.error.id=prefix+'-error';this.error.dataset.variant='destructive';this.error.setAttribute('role','alert');this.error.append(node('section'));
     this.warning.setAttribute('role','status');this.warning.append(node('section'));this.approve.id=prefix+'-approve';
-    this.sharing.append(this.controls,rates,this.peerList.root,this.error,this.warning,this.approve);this.root.append(this.identity,this.sharing);
-    // WebKit touch may omit click on non-interactive text. Let Basecoat close
-    // this menu on an outside touch, without changing its mouse/key handling.
-    document.addEventListener('pointerdown',event=>{if(event.pointerType==='touch'&&!this.menu.contains(event.target as Node))this.menu.close?.(false);});
+    this.approveOther.id=prefix+'-approve-other';action(this.approveOther,'arrow-down','Download new version once',true);
+    this.sharing.append(this.controls,rates,this.peerList.root,this.error,this.warning,this.approve,this.approveOther);this.root.append(this.identity,this.sharing);
     this.toggle.onclick=()=>{const m=this.value;if(m.t)void this.run(()=>m.action?.({type:m.t!.active?'pause':'resume',id:m.t!.id}));else if(m.download)void this.run(m.download);};
-    // Close through Basecoat before pending disables menu items or a modal takes focus.
-    this.folder.onclick=()=>{const value=this.value;this.menu.close?.();if(value.t)void this.run(()=>value.action?.({type:'reveal',id:value.t!.id,file:null}));};
-    this.remove.onclick=()=>{const remove=this.value.remove;this.menu.close?.();queueMicrotask(()=>remove?.());};
-    const positionPinHelp=()=>{const box=this.more.getBoundingClientRect();this.pinTip.style.left=`${Math.max(8,Math.min(innerWidth-272,box.right-256))}px`;this.pinTip.style.top=`${Math.max(8,Math.min(innerHeight-120,box.bottom+8))}px`;};
-    this.pinInfo.addEventListener('mouseenter',positionPinHelp);this.pinInfo.addEventListener('focus',positionPinHelp);
-    this.pinInfo.onclick=()=>queueMicrotask(()=>{this.menu.close?.();this.more.focus();positionPinHelp();this.pinTip.hidden=false;});
-    this.pin.onclick=()=>{const t=this.value.t;this.menu.close?.();if(t)void this.run(()=>this.value.pin?.(t.id,!t.pinned));};
-    this.approve.onclick=()=>{const id=this.value.approval?.ready?this.value.approval.id:this.value.t?.id;if(id)void this.run(()=>this.value.action?.({type:'approve_transfer',id}));};
+    this.folder.onclick=()=>{const value=this.value;if(value.t)void this.run(()=>value.action?.({type:'reveal',id:value.t!.id,file:null}));};
+    this.pin.onclick=()=>{const {t,pin}=this.value;if(t&&pin)void this.run(()=>pin(t.id,!t.pinned));};
+    this.remove.onclick=()=>this.value.remove?.();
+    this.approve.onclick=()=>this.approveTransfer(this.value.t?.id);
+    this.approveOther.onclick=()=>this.approveTransfer(this.value.otherApproval);
     if(identity)this.adopt(identity);
   }
-  init(){window.basecoat.init('dropdown-menu');}
-  mountStatus(element:HTMLElement){this.sharing.append(element);}
+  mountBodyStatus(element:HTMLElement){this.sharing.append(element);}
+  private approveTransfer(id:string|undefined){
+    if(id)void this.run(()=>this.value.action?.({type:'approve_transfer',id}));
+  }
   adopt(identity:HTMLElement){
     if(this.identity.firstElementChild===identity)return;
     this.identity.replaceChildren(identity);
@@ -83,11 +69,11 @@ export class ContentHeader {
   }
   restoreIdentity(){this.defaultIdentity.append(this.info,this.gear,this.help);this.identity.replaceChildren(this.defaultIdentity);}
   private async run(fn:()=>Promise<unknown>|unknown){
-    if(!this.value.connected||this.value.busy||this.pending)return;const generation=this.generation,focused=this.root.contains(document.activeElement)?document.activeElement as HTMLElement:null;this.failure='';this.pending=true;this.draw();
+    if(!this.value.connected||this.value.busy||this.pending)return;const generation=this.generation,focused=(this.root.contains(document.activeElement)||this.toolbar.contains(document.activeElement))?document.activeElement as HTMLElement:null;this.failure='';this.pending=true;this.draw();
     try{await fn();}catch(e){if(generation===this.generation)this.failure=String(e);}finally{if(generation===this.generation){this.pending=false;this.draw();if(focused&&(document.activeElement===document.body||document.activeElement===focused))focused.focus({preventScroll:true});}}
   }
   update(value:Summary){
-    const context=location.hash+'/'+(value.id||'');if(this.id!==context){this.id=context;this.generation++;this.pending=false;this.failure='';this.pinTip.hidden=true;this.menu.close?.(false);for(const tip of this.identity.querySelectorAll<HTMLElement>('[role=tooltip]'))tip.hidden=true;}
+    const context=location.hash+'/'+(value.id||'');if(this.id!==context){this.id=context;this.generation++;this.pending=false;this.failure='';for(const tip of this.identity.querySelectorAll<HTMLElement>('[role=tooltip]'))tip.hidden=true;}
     this.value=value;this.draw();
   }
   private draw(){
@@ -98,30 +84,42 @@ export class ContentHeader {
     this.sharing.hidden=!!m.noTorrent;
     this.peerList.update(m.noTorrent?null:t?.id||null,m.connected);
     const total=t?.files.length?t.approval_size??t.total:m.total;
-    this.status.textContent=!m.connected?'Server disconnected':t?.state||'Not downloaded';
+    const status=!m.connected?'Server disconnected':t?.state||m.status||'';
+    if(this.status.textContent!==status)this.status.textContent=status;
+    this.status.hidden=!status;
     this.percent.textContent=t?`${Math.floor(Math.max(0,Math.min(1,t.progress))*100)}%`:total!==undefined&&total!==null?'0%':'';
     this.amount.textContent=`${size(t?.verified||0)} / ${size(total)}`;
     this.bar.hidden=!t||t.progress>=1||!t.active||!m.connected||t.held||t.state!=='Downloading';
     this.bar.setAttribute('aria-label',`${m.title} download progress`);this.bar.setAttribute('aria-valuenow',String(t?.progress||0));this.fill.style.width=`${Math.max(0,Math.min(1,t?.progress||0))*100}%`;
     const label=t?(t.active?'Pause':'Resume'):'Download';this.toggle.dataset.label=label;action(this.toggle,t?(t.active?'pause':'play'):'arrow-down',label);
     this.toggle.hidden=!t&&!m.download;this.toggle.disabled=!enabled||(!t&&!m.download)||!!(t?.held&&!t.active);
-    this.more.hidden=!t;this.more.disabled=!enabled;this.folder.disabled=!enabled||!t;this.remove.disabled=!enabled||!t||!!t.protected_by?.length;
-    this.pin.disabled=!enabled||!t;this.pin.setAttribute('aria-checked',String(!!t?.pinned));
+    this.folder.hidden=!t||!!m.noTorrent||!m.action||capabilities()?.file_action==='download';
+    this.pin.hidden=!t||!!m.noTorrent||!m.pin;
+    this.remove.hidden=!t||!!m.noTorrent||!m.remove;
+    this.folder.disabled=!enabled;this.pin.disabled=!enabled;this.remove.disabled=!enabled||!!t?.protected_by?.length;
+    this.pin.setAttribute('aria-pressed',String(!!t?.pinned));
     const inherited=!t?.pinned&&!!t?.protected_by?.length;
-    this.pinTip.textContent='Keep in Library even if the original post is deleted.'+(inherited?' Protected by Pin on '+(m.protectedNames||['another catalog']).join(', ')+'. Unpin that catalog first.':'');
+    const pinHelp='Keep in Library even if the original post is deleted.'+(inherited?' Protected by Pin on '+(m.protectedNames||['another catalog']).join(', ')+'. Unpin that catalog first.':'');
+    action(this.pin,'pin','Pin',false,pinHelp);
     this.remove.setAttribute('aria-description',t?.protected_by?.length?'Protected by Pin. Unpin its source before deleting.':'');
     this.down.textContent=`↓ ${m.connected?size(t?.down||0)+'/s':'—'}`;this.up.textContent=`↑ ${m.connected?size(t?.up||0)+'/s':'—'}`;
-    const approvalReady=!!(m.approval?.ready||(t?.held&&t.files.length));
-    const error=[m.error,t?.error,this.failure].filter(Boolean).join('\n'),warning=[m.warning,t?.warning,approvalReady?'Download approval required.':''].filter(Boolean).join('\n');
-    this.error.firstElementChild!.textContent=error;this.error.hidden=!error;this.warning.firstElementChild!.textContent=warning;this.warning.hidden=!warning;
-    this.approve.hidden=!approvalReady;this.approve.disabled=!enabled;this.menu.refresh?.();
+    const error=[...new Set([m.error,t?.error,this.failure].filter(Boolean))].join('\n');
+    const warning=[m.warning,t?.warning,m.otherApproval?'Download approval required for the new version.':''].filter(Boolean).join('\n');
+    if(this.error.firstElementChild!.textContent!==error)this.error.firstElementChild!.textContent=error;
+    if(this.warning.firstElementChild!.textContent!==warning)this.warning.firstElementChild!.textContent=warning;
+    this.error.hidden=!error;this.warning.hidden=!warning;
+    this.approve.hidden=!(t?.state==='Awaiting approval'&&t.files.length);this.approve.disabled=!enabled;
+    this.approveOther.hidden=!m.otherApproval;this.approveOther.disabled=!enabled;
   }
 }
 
 export class ContentReader extends Reader {
   readonly header:ContentHeader;
+  readonly actions=node('div','','reader-actions');
+  readonly toolbar=node('div','','reader-action-icons');
   constructor(root:HTMLElement,prefix:string,identity?:HTMLElement,headerPrefix=prefix){
-    super(root,prefix);this.header=new ContentHeader(headerPrefix,identity);root.insertBefore(this.header.root,this.body);this.header.init();
+    super(root,prefix);this.toolbar.dataset.actionHold='';this.actions.append(this.toolbar);root.prepend(this.actions);
+    this.header=new ContentHeader(headerPrefix,this.toolbar,identity);root.insertBefore(this.header.root,this.body);
   }
 }
 /** Local published roots, fetched only while the post's History is open. */
@@ -176,22 +174,22 @@ export const torrentRoute=()=>{
   return {id:parts[at+1],parent:parts.slice(0,at).reverse().find(p=>/^[0-9a-f]{40}$/.test(p)),base:parts.slice(0,at).join('/')};
 };
 export interface PageOptions {
-  id:string;parent?:string;post?:string;state:Snapshot|null;connected:boolean;crumbs:Crumb[];position?:ReaderHistory;info?:string;link?:(href:string)=>string;historyLink?:(id:string)=>string;
+  id:string;parent?:string;post?:string;state:Snapshot|null;connected:boolean;crumbs:Crumb[];position?:ReaderHistory;info?:string;catalogState?:string;otherApproval?:string;error?:string;link?:(href:string)=>string;historyLink?:(id:string)=>string;
   load?:(offset:number)=>Promise<ContentData>;download?:(data:ContentData)=>Promise<unknown>;signature?:string;source?:string;shown?:(data:ContentData)=>Promise<unknown>;entryDownload?:(entry:PostEntry)=>Promise<unknown>;
 }
 export class ContentPage {
   private options:PageOptions|null=null;private data:ContentData|null=null;private key='';private signature='';private loading=false;private request=0;private error='';private offset=0;private adding=new Set<string>();
-  private status=node('p','','content-status muted');private pager=node('nav','','catalog-pages');private previous=button('Previous');private next=button('Next');private range=node('span','','muted');
+  private bodyStatus=node('p','','content-status muted');private pager=node('nav','','catalog-pages');private previous=button('Previous');private next=button('Next');private range=node('span','','muted');
   private history=node('details','','reader-history') as HTMLDetailsElement;private historyLinks=node('div');
   constructor(private reader:ContentReader,private host:ContentHost){
     reader.header.peerList.setReader(id=>host.call({type:'read_peers',id},false));
-    action(this.previous,'chevron-left','Previous');action(this.next,'chevron-right','Next');this.previous.dataset.variant=this.next.dataset.variant='ghost';reader.header.mountStatus(this.status);this.status.setAttribute('role','status');this.pager.setAttribute('aria-label','Contents pages');this.pager.append(this.previous,this.range,this.next);reader.root.append(this.pager);
+    action(this.previous,'chevron-left','Previous');action(this.next,'chevron-right','Next');this.previous.dataset.variant=this.next.dataset.variant='ghost';reader.header.mountBodyStatus(this.bodyStatus);this.bodyStatus.setAttribute('role','status');this.pager.setAttribute('aria-label','Contents pages');this.pager.append(this.previous,this.range,this.next);reader.root.append(this.pager);
     this.previous.onclick=()=>this.move(-100);this.next.onclick=()=>this.move(100);
-    const summary=node('summary','','btn');summary.dataset.variant='ghost';action(summary,'history','History');this.history.append(summary,this.historyLinks);this.historyLinks.setAttribute('aria-label','Catalog history');reader.root.insertBefore(this.history,reader.body);
+    const summary=node('summary','','btn');summary.dataset.variant='ghost';action(summary,'history','History');this.history.append(summary,this.historyLinks);this.historyLinks.setAttribute('aria-label','Catalog history');reader.toolbar.prepend(this.history);
     document.addEventListener('pointerdown',e=>{if(!this.history.contains(e.target as Node))this.history.open=false;});
     document.addEventListener('keydown',e=>{if(e.key==='Escape')this.history.open=false;});
   }
-  leave(){this.request++;this.key='';this.signature='';this.options=null;this.loading=false;this.pager.hidden=true;this.status.hidden=true;this.history.hidden=true;this.history.open=false;}
+  leave(){this.request++;this.key='';this.signature='';this.options=null;this.loading=false;this.pager.hidden=true;this.bodyStatus.hidden=true;this.history.hidden=true;this.history.open=false;}
   crumbs():Crumb[]{return this.options?[...this.options.crumbs,{name:this.data?.name||this.options.state?.transfers.find(t=>t.id===this.options!.id)?.name||'Torrent',href:this.key}]:[];}
   render(o:PageOptions){
     const key=location.hash;if(this.key!==key){this.request++;this.key=key;this.data=null;this.history.open=false;this.error='';this.signature='';this.loading=false;this.offset=o.position?.saved()?.offset||0;}
@@ -208,13 +206,17 @@ export class ContentPage {
   }
   private draw(){
     const o=this.options;if(!o)return;const registered=o.state?.transfers.find(t=>t.id===o.id),missing=!registered&&!o.parent&&!o.load&&!!o.state?.ready;
-    const d=missing?null:this.data,t=o.parent&&!d?undefined:registered,title=missing||this.error&&!d?'Torrent unavailable':d?.name||t?.name||'Loading…';
+    const d=missing?null:this.data,t=o.parent&&!d?undefined:registered;
+    const title=missing||this.error&&!d?'Torrent unavailable':d?.name||t?.name||'Torrent';
+    const status=missing?'':(!this.error&&registered?.state)||o.catalogState||(d?.error||this.error&&!d?'Error':d?'Not downloaded':'Loading…');
     const download=d&&(!d.error)&&(o.download||d.source||d.source_uri)?()=>o.download?o.download(d):this.download(o.id,d.source?{type:'add_torrent',data:d.source}:{type:'add_magnet',uri:d.source_uri!},o.parent||o.id):undefined;
-    this.reader.header.update({is_private:d?.is_private,title,id:o.id,t,connected:o.connected,total:d?.total,error:this.error||d?.error,source:o.source,info:o.info,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
+    this.reader.header.update({is_private:d?.is_private,title,id:o.id,t,status,otherApproval:o.otherApproval,connected:o.connected,total:d?.total,error:this.error||d?.error||o.error,source:o.source,info:o.info,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
     this.reader.breadcrumbs([...o.crumbs,{name:title,href:o.link?.(location.hash)||location.hash}],href=>o.position?.back(href));
     this.reader.dates(d);
     this.reader.content(`${o.id}/${d?.body_state}`,d?.body||null,target=>()=>void this.relative(target),torrentImages(o.id,o.post,o.state));
-    this.status.hidden=false;this.status.textContent=this.loading&&!d?'Loading…':!o.connected?'Server disconnected':d?.body_state==='metadata'?'Waiting for metadata.':d?.body_state==='pending'?'Markdown is not downloaded and verified.':'';this.status.hidden=!this.status.textContent;
+    const bodyStatus=o.connected&&d?.body_state==='pending'?'Markdown is not downloaded and verified.':'';
+    if(this.bodyStatus.textContent!==bodyStatus)this.bodyStatus.textContent=bodyStatus;
+    this.bodyStatus.hidden=!bodyStatus;
     const entries:ReaderEntry[]=d?.kind==='catalog'&&t?(d.entries||[]).map(e=>{
       const entry:ReaderEntry={key:String(e.index),name:e.name,kind:e.kind,size:e.total??(e.kind==='file'?e.length:null),error:e.error};
       if(e.kind==='torrent'||e.kind==='catalog'){entry.href=o.link?.(torrentLink(e.infohash!))||torrentLink(e.infohash!);entry.disabled=!e.infohash;

@@ -112,6 +112,7 @@ struct Snapshot {
     warning: String,
     ready: bool,
     posts: Vec<feedtorrent_posts::PostView>,
+    editable_posts: Vec<String>,
     post_error: String,
     post_time_ms: u64,
     news_unread: usize,
@@ -124,6 +125,9 @@ struct Snapshot {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     TakeInitialPost,
+    PreparePostEdit {
+        id: String,
+    },
     #[serde(skip)]
     AdoptCreated {
         data: Vec<u8>,
@@ -441,6 +445,7 @@ impl Engine {
             warning: String::new(),
             ready: false,
             posts: vec![],
+            editable_posts: vec![],
             post_error: String::new(),
             post_time_ms: 0,
             news_unread: 0,
@@ -688,7 +693,8 @@ impl Engine {
             | Command::FinishPostDelete { .. }
             | Command::AbortPostDelete { .. }
             | Command::FailCleanup { .. } => bail!("Lifecycle command dispatched incorrectly"),
-            Command::TakeInitialPost
+            Command::PreparePostEdit { .. }
+            | Command::TakeInitialPost
             | Command::InspectSource { .. }
             | Command::NewsPage { .. }
             | Command::CatalogPage { .. }
@@ -880,6 +886,16 @@ impl Engine {
         if self.posts.as_ref().is_none_or(|h| !h.available()) {
             bail!("Post state unavailable; organization preserved");
         }
+        if let Some(host) = self.posts.as_mut() {
+            let now = host.now();
+            feedtorrent_core::ownership::synchronize(
+                &publication,
+                &mut host.manager,
+                now,
+                organization::now_us() / 1000,
+            )?;
+            host.persist(&self.dir)?;
+        }
         let input = feedtorrent_core::migration::organization_inputs(
             &self
                 .posts
@@ -967,7 +983,12 @@ impl Engine {
                         && !n.files.is_empty()
                         && n.state != "Checking"
                     {
-                        "Awaiting approval".into()
+                        self.posts
+                            .as_ref()
+                            .map_or("Checking", |host| {
+                                host.manager.download_authorization(&r.id).waiting_state()
+                            })
+                            .into()
                     } else if !r.active && n.error.is_empty() {
                         "Paused".into()
                     } else if r.active
@@ -1062,6 +1083,7 @@ impl Engine {
                 .map(|v| v.borrow().clone())
                 .unwrap_or_default(),
             ready: true,
+            editable_posts: vec![],
             posts: self
                 .posts
                 .as_ref()
@@ -1081,6 +1103,22 @@ impl Engine {
                 .map(|h| h.error.clone())
                 .unwrap_or_default(),
         };
+        self.view.editable_posts =
+            feedtorrent_core::ownership::editable(&self.view.publishing, &self.view.posts);
+        for post in &mut self.view.publishing.posts {
+            if let Some(progress) = &mut post.restoration {
+                let ids = self.view.publishing.recovery_ids.get(&post.id);
+                for transfer in self
+                    .view
+                    .transfers
+                    .iter()
+                    .filter(|t| ids.is_some_and(|ids| ids.contains(&t.id)))
+                {
+                    progress.verified = progress.verified.saturating_add(transfer.verified);
+                    progress.total = progress.total.saturating_add(transfer.total);
+                }
+            }
+        }
         self.view.library_posts = library::project(&self.view);
         Ok(())
     }
@@ -1244,6 +1282,20 @@ async fn command(
         if let Ok(key) = feedtorrent_bep::bep46::parse_magnet(uri) {
             return Json(serde_json::json!({"ok":true,"kind":"post","magnet":feedtorrent_bep::bep46::format_magnet(&key),"id":feedtorrent_posts::hex(&key.target())})).into_response();
         }
+    }
+    if let Command::PreparePostEdit { .. } = &command {
+        return match engine_call(&app, command).await {
+            Ok(source) => match serde_json::from_value::<publishing::Command>(
+                serde_json::json!({"action":"prepare_edit","magnet":source["magnet"],"title":source["title"],"record":source["record"]}),
+            ) {
+                Ok(command) => match app.publishing.call(command).await {
+                    Ok(value) => Json(value).into_response(),
+                    Err(error) => api_error(StatusCode::BAD_REQUEST, error),
+                },
+                Err(error) => api_error(StatusCode::BAD_REQUEST, error),
+            },
+            Err(error) => api_error(StatusCode::BAD_REQUEST, error),
+        };
     }
     if let Command::DeletePost {
         post_kind,
@@ -1538,6 +1590,7 @@ async fn main() -> Result<()> {
         warning: String::new(),
         ready: false,
         posts: vec![],
+        editable_posts: vec![],
         post_error: String::new(),
         post_time_ms: 0,
         news_unread: 0,
@@ -1585,6 +1638,13 @@ async fn main() -> Result<()> {
                             | Command::ReadPostVersion { .. }
                     );
                     let result = match job.command {
+                        Command::PreparePostEdit{id} => (|| -> Result<serde_json::Value> {
+                            let publication=engine.publication_view.as_ref().context("Publishing unavailable")?.borrow();
+                            if let Some(post)=publication.posts.iter().find(|p|p.id==id){return Ok(serde_json::json!({"magnet":post.magnet,"title":post.title,"record":null}));}
+                            let manager=&engine.posts.as_ref().context("Post service unavailable")?.manager;
+                            let post=manager.views().into_iter().find(|p|p.id==id).context("Post unavailable")?;
+                            Ok(serde_json::json!({"magnet":post.magnet,"title":post.name,"record":manager.latest_record(&id)?.map(|record|serde_json::to_string(&record)).transpose()?}))
+                        })(),
                         Command::TakeInitialPost => { let result=post_state::take_initial_post(&engine.dir); if result.is_ok(){engine.view.initial_post=None;} result.map(|id|serde_json::json!({"id":id})) },
                         Command::ReadPostVersion{post,catalog,sequence}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.read_post_version(&post,&catalog,sequence.as_deref()).map_err(Into::into)).map(|sequence|serde_json::json!({"sequence":sequence})),
                         Command::ReadPostHistory{post_kind,id}=>engine.read_post_history(&post_kind,&id),

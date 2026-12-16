@@ -1157,3 +1157,185 @@ fn reading_versions_require_a_unique_signed_root_or_matching_selection() {
         None
     );
 }
+
+#[test]
+fn authorization_waits_for_policy_without_requesting_user_approval() {
+    let b = catalog(&[b"pending".to_vec()], Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    let w = stage(&mut m, &id, &b, 1);
+    let h = hex(&b.feed.infohash());
+    assert_eq!(m.download_authorization(&h), DownloadAuthorization::Pending);
+    m.transfer(&h, "Awaiting approval".into(), false);
+    assert_eq!(m.views()[0].catalogs[0].state, "Waiting for metadata");
+    metadata(&mut m, w, &b, false);
+    assert_eq!(m.download_authorization(&h), DownloadAuthorization::Granted);
+    assert_eq!(m.views()[0].catalogs[0].state, "Checking");
+    assert!(acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Approve { .. })));
+}
+
+#[test]
+fn authorization_limit_boundaries_include_catalog_padding() {
+    let b = catalog(&[b"x".to_vec()], Default::default());
+    let total = b.feed.total_length();
+    assert!(total > 1);
+    for (limit, expected) in [
+        (total - 1, DownloadAuthorization::Required),
+        (total, DownloadAuthorization::Granted),
+        (total + 1, DownloadAuthorization::Granted),
+    ] {
+        let (mut m, id) = setup(Mode::CurrentCatalog, Some(limit));
+        let w = stage(&mut m, &id, &b, 1);
+        metadata(&mut m, w, &b, false);
+        assert_eq!(m.download_authorization(&hex(&b.feed.infohash())), expected);
+        assert_eq!(m.views()[0].catalogs[0].state, expected.waiting_state());
+    }
+}
+
+#[test]
+fn explicit_permission_precedes_metadata_and_does_not_skip_validation() {
+    let b = catalog(&[b"explicit".to_vec()], Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, Some(1));
+    let w = stage(&mut m, &id, &b, 1);
+    let h = hex(&b.feed.infohash());
+    m.approve_once(&h).unwrap();
+    assert_eq!(m.download_authorization(&h), DownloadAuthorization::Granted);
+    assert_eq!(m.views()[0].catalogs[0].state, "Waiting for metadata");
+    assert!(m
+        .metadata(
+            w,
+            Description {
+                id: h,
+                ..Default::default()
+            },
+            vec![0],
+            false
+        )
+        .is_err());
+    assert_eq!(m.views()[0].catalogs[0].state, "Error");
+}
+
+#[test]
+fn historical_catalog_does_not_request_approval_and_policy_changes_are_immediate() {
+    let first = catalog(&[b"old".to_vec()], Default::default());
+    let next = catalog(&[b"new".to_vec()], Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, Some(1));
+    let w = stage(&mut m, &id, &first, 1);
+    metadata(&mut m, w, &first, false);
+    let old = hex(&first.feed.infohash());
+    assert_eq!(
+        m.download_authorization(&old),
+        DownloadAuthorization::Required
+    );
+    m.configure(
+        &id,
+        Config {
+            automatic_limit: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        m.download_authorization(&old),
+        DownloadAuthorization::Granted
+    );
+    assert_eq!(m.views()[0].catalogs[0].state, "Checking");
+    let w = stage(&mut m, &id, &next, 2);
+    metadata(&mut m, w, &next, false);
+    assert_eq!(
+        m.download_authorization(&old),
+        DownloadAuthorization::NotRequested
+    );
+    assert_eq!(
+        m.views()[0]
+            .catalogs
+            .iter()
+            .find(|c| c.id == old)
+            .unwrap()
+            .state,
+        "Not downloaded"
+    );
+}
+
+#[test]
+fn one_applicable_subscription_can_grant_shared_torrent_permission() {
+    let b = catalog(&[b"shared".to_vec()], Default::default());
+    let (mut m, strict) = setup(Mode::CurrentCatalog, Some(1));
+    let w = stage(&mut m, &strict, &b, 1);
+    metadata(&mut m, w, &b, false);
+    acts(&mut m);
+    let other_key =
+        feedtorrent_bep::bep44::MutableKey::new(signer().public_key(), vec![3]).unwrap();
+    let lenient = m
+        .follow(
+            &format_magnet(&other_key),
+            Config {
+                automatic_limit: None,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    acts(&mut m);
+    m.receive_record(
+        &lenient,
+        TorrentPointer::sign(&signer(), b.feed.infohash(), 1, vec![3])
+            .unwrap()
+            .record()
+            .clone(),
+        1,
+    )
+    .unwrap();
+    let w = acts(&mut m)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Stage { work, post, .. } if post == lenient => Some(work),
+            _ => None,
+        })
+        .unwrap();
+    metadata(&mut m, w, &b, false);
+    let h = hex(&b.feed.infohash());
+    assert_eq!(m.download_authorization(&h), DownloadAuthorization::Granted);
+    assert!(m.views().iter().all(|p| p.catalogs[0].state == "Checking"));
+    m.configure(
+        &lenient,
+        Config {
+            automatic_limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        m.download_authorization(&h),
+        DownloadAuthorization::Required
+    );
+    m.suppress(&h).unwrap();
+    assert_eq!(
+        m.download_authorization(&h),
+        DownloadAuthorization::NotRequested
+    );
+}
+
+#[test]
+fn unrequested_history_is_not_a_pending_download_even_without_metadata() {
+    let old = catalog(&[b"old unknown".to_vec()], Default::default());
+    let next = catalog(&[b"next unknown".to_vec()], Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    stage(&mut m, &id, &old, 1);
+    stage(&mut m, &id, &next, 2);
+    let h = hex(&old.feed.infohash());
+    assert_eq!(
+        m.download_authorization(&h),
+        DownloadAuthorization::NotRequested
+    );
+    assert_eq!(
+        m.views()[0]
+            .catalogs
+            .iter()
+            .find(|c| c.id == h)
+            .unwrap()
+            .state,
+        "Not downloaded"
+    );
+}

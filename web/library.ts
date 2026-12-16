@@ -55,6 +55,7 @@ export class LibraryUI {
   private leaving:ReturnType<typeof setTimeout>|undefined;
   constructor(private host:Host) {
     this.content=new ContentPage(this.reader,host);
+    this.reader.toolbar.prepend($('creation-share'));
     this.version=new ReadingVersion(c=>this.host.call(c,false),()=>this.drawDetail());
     $('library-back').onclick=e=>{
       if(e.button===0&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&history.state?.libraryFrom){e.preventDefault();history.back();}
@@ -211,7 +212,7 @@ export class LibraryUI {
     tip.querySelector('.tooltip-down')!.textContent=this.connected&&t?`↓ ${bytes(t.down)}/s`:'↓ —';
     tip.querySelector('.tooltip-up')!.textContent=this.connected&&t?`↑ ${bytes(t.up)}/s`:'↑ —';
     tip.querySelector('.tooltip-peers')!.textContent=this.connected&&t?`${t.peers} peers`:'— peers';
-    const message=[t?.error||item.post?.error,t?.warning|| (t?.held&&t.files.length?'Download approval required.':'')].filter(Boolean).join('\n');
+    const message=[t?.error||item.post?.error,t?.warning|| (t?.state==='Awaiting approval'&&t.files.length?'Download approval required.':'')].filter(Boolean).join('\n');
     const warning=tip.querySelector<HTMLElement>('.tooltip-message')!;warning.textContent=message;warning.hidden=!message;
     tip.querySelector<HTMLElement>('.tooltip-offline')!.hidden=this.connected;this.positionTooltip();
   }

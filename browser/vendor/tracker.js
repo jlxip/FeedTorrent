@@ -75,8 +75,12 @@ class WebSocketTracker extends Tracker {
       // Don't include offers with 'stopped' or 'completed' event
       this._send(params)
     } else {
-      // Limit the number of offers that are generated, since it can be slow
-      const numwant = Math.min(opts.numwant, 5)
+      // Once connected, keep looking for additional peers without filling
+      // the page with unanswered offers to peers we already have.
+      const limit = this._discovery.connected.size
+        ? (Object.keys(this.peers).length ? 0 : 1)
+        : 5
+      const numwant = Math.min(opts.numwant, limit)
 
       this._generateOffers(numwant, (offers, capacityBlocked) => {
         if (recovery && capacityBlocked) this._recoveryAttempts = Math.max(0, this._recoveryAttempts - 1)
@@ -333,9 +337,16 @@ class WebSocketTracker extends Tracker {
 
     let peer
     if (data.offer && data.peer_id) {
+      // The torrent rejects duplicate wires only after SCTP connects. Repeated
+      // offers can fill the page's RTC budget before that happens. Keep parallel
+      // ICE paths available until one actually connects for this torrent.
+      const id = bin2hex(data.peer_id)
+      for (const live of this._discovery.connected) {
+        if (live.id === id && !live.destroyed) return
+      }
       debug('creating peer (from remote offer)')
       peer = this._createPeer()
-      if (!peer || !this._acceptPeer(peer, bin2hex(data.peer_id))) return
+      if (!peer || !this._acceptPeer(peer, id)) return
       peer.once('signal', answer => {
         const params = {
           action: 'announce',

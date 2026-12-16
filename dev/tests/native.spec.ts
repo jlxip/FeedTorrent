@@ -21,7 +21,7 @@ async function magnet(page, uri) {
 }
 async function remove(page, id, files = false) {
   if (!page.url().endsWith("/" + id)) await page.locator(`[data-id="${id}"] .transfer-name`).click();
-  await page.locator("#torrent-more").click();await page.locator("#torrent-remove").click();
+  await page.locator("#torrent-remove").click();
   await expect(page.locator("#delete-files")).not.toBeChecked();
   if (files) await page.locator("#delete-files").check();
   await page.locator("#remove-form button[type=submit]").click();

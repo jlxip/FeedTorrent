@@ -123,7 +123,10 @@ test('compact peers preserve rows and scroll, wrap IPv6, retain errors and show 
     }
     f.snapshot.transfers[0].error='Disk full (ENOSPC)';f.snapshot.transfers[0].warning='Tracker unavailable';await f.publish();
     await expect(page.locator('#torrent-error')).toContainText('ENOSPC');await expect(list).toBeVisible();await expect(page.locator('#library-reader .alert').last()).toContainText('Tracker unavailable');
-    f.snapshot.transfers[0].held=true;await f.publish();await expect(page.locator('#torrent-approve')).toBeVisible();f.snapshot.transfers[0].held=false;await f.publish();
+    const transfer=f.snapshot.transfers[0],approve=page.locator('#torrent-approve');
+    transfer.held=true;await f.publish();await expect(approve).toBeHidden();
+    transfer.state='Awaiting approval';transfer.error='';await f.publish();await expect(approve).toBeVisible();
+    transfer.state='Downloading';transfer.held=false;await f.publish();await expect(approve).toBeHidden();
     f.fail(true);await expect(list).toContainText('Peer list unavailable');await expect(page.locator('#library-reader .content-rates')).toContainText('— peers');f.fail(false);f.peers.splice(0);await expect(list).toContainText('No known peers');await expect(page.locator('#library-reader .content-rates')).toContainText('0 / 0 peers');
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Resume');await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Pause');
     expect(errors).toEqual([]);expect(outside).toEqual([]);console.log(info.project.name,browser.version());

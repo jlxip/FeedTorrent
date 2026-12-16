@@ -6,6 +6,8 @@ use feedtorrent_bep::{
 };
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[path = "authorization.rs"]
+mod authorization;
 #[path = "latest.rs"]
 mod latest;
 #[path = "news.rs"]
@@ -228,6 +230,9 @@ impl PostManager {
                 .ok_or_else(|| err("Post not found"))?
                 .magnet,
         )
+    }
+    pub fn latest_record(&self, id: &str) -> Result<Option<SignedRecord>> {
+        Ok(self.known(id)?.as_ref().map(SignedRecord::from_record))
     }
     fn known(&self, id: &str) -> Result<Option<MutableRecord>> {
         let s = self
@@ -712,7 +717,7 @@ impl PostManager {
         work: WorkId,
         description: Description,
         info: Vec<u8>,
-        already_authorized: bool,
+        payload_enabled: bool,
     ) -> Result<()> {
         if !description.error.is_empty() && self.pending.contains_key(&work) {
             self.fail(work, description.error.clone());
@@ -725,7 +730,7 @@ impl PostManager {
             return self.metadata_failure(&post, &id, "Metadata infohash mismatch");
         }
         if role == Role::Content {
-            return self.content_metadata(&post, &id, description.total, already_authorized);
+            return self.content_metadata(&post, &id, description.total, payload_enabled);
         }
         let result: Result<Feed> = (|| {
             let catalog = Feed::from_info(&info).map_err(err)?;
@@ -756,17 +761,17 @@ impl PostManager {
         let v = self.visits.get_mut(&(post.clone(), id.clone())).unwrap();
         v.meta = Some(catalog);
         v.foreign = foreign.clone();
-        v.approved = already_authorized;
+        v.approved = payload_enabled;
         v.stage = true;
         v.error.clear();
         v.state = if foreign.is_some() {
             "External post"
         } else if self.state.suppressed.contains(&id) {
             "Paused or removed"
-        } else if already_authorized {
+        } else if payload_enabled {
             "Downloading"
         } else {
-            "Awaiting approval"
+            "Checking"
         }
         .into();
         if foreign.is_none() {
@@ -774,7 +779,7 @@ impl PostManager {
                 let next = hex(&link.infohash());
                 self.visit(&post, &next, Origin::Link(link.uri().into()), false);
             }
-            if !already_authorized && self.desired(&post, &id) && self.allowed(&post, &id, total) {
+            if !payload_enabled && self.desired(&post, &id) && self.allowed(&post, &id, total) {
                 self.queue_approval(&post, &id);
             }
         }
@@ -1365,7 +1370,23 @@ impl PostManager {
             id: id.into(),
             name,
             total,
-            state: v.state.clone(),
+            state: if v.error.is_empty()
+                && v.foreign.is_none()
+                && !self.state.suppressed.contains(id)
+                && !matches!(v.state.as_str(), "Paused" | "Error")
+                && !v.approved
+            {
+                let authorization = self.download_authorization(id);
+                if authorization == DownloadAuthorization::NotRequested {
+                    authorization.waiting_state().into()
+                } else if v.meta.is_none() {
+                    "Waiting for metadata".into()
+                } else {
+                    authorization.waiting_state().into()
+                }
+            } else {
+                v.state.clone()
+            },
             error: v.error.clone(),
             ready: v.ready,
             previous,

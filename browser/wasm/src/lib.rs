@@ -437,6 +437,12 @@ pub fn dispatch(v: Value) -> Result<Value> {
         match op {
             "restore"=>{*p=if v["checkpoint"].is_null(){PostManager::new()}else{PostManager::restore(s(&v,"checkpoint")?.as_bytes())?};for post in p.views(){feedtorrent_core::capabilities::Capabilities::web().check_follow(&Config{name:post.local_name,mode:post.mode,automatic_limit:post.automatic_limit})?;}p.start(now);},
             "state"=>return Ok(json!({"posts":p.views(),"news_unread":p.news_unread(),"news_revision":p.news_revision()})),
+            "download_authorizations"=>{
+                let ids=v["ids"].as_array().context("Missing transfer IDs")?;
+                let mut decisions=serde_json::Map::new();
+                for id in ids {let id=id.as_str().context("Invalid transfer ID")?;decisions.insert(id.into(),serde_json::to_value(p.download_authorization(id))?);}
+                return Ok(Value::Object(decisions));
+            },
             "dirty"=>return Ok(json!(p.dirty())),
             "checkpoint"=>return Ok(json!(String::from_utf8(p.checkpoint()?)?)),
             "actions"=>{let checkpoint=s(&v,"checkpoint")?;if p.checkpoint()?!=checkpoint.as_bytes(){return Ok(json!([]));}p.acknowledge_checkpoint();return Ok(Value::Array(p.drain_actions().into_iter().map(action).filter(|a|!a.is_null()).collect()));},
@@ -447,9 +453,11 @@ pub fn dispatch(v: Value) -> Result<Value> {
             "tick"=>{p.tick(now);p.observe_news(v["wall"].as_u64().unwrap_or(0))?;},
             "lookup"=>{let result=if v["error"].is_string(){Err(feedtorrent_posts::Error(s(&v,"error")?.into()))}else if v["record"].is_null(){Ok(None)}else{Ok(Some(record(&v["record"])?))};if v["renewal"].as_bool()==Some(true){p.renewal_lookup_result(work,result.map_err(|e|RenewalError::Failed(e.to_string())),now);}else{p.lookup_result(work,result,now);}},
             "renewed"=>{let result=if v["error"].is_string(){Err(RenewalError::Failed(s(&v,"error")?.into()))}else{Ok(RenewalConfirmation{target:unhex(s(&v,"target")?)?.try_into().map_err(|_|anyhow!("Invalid target"))?,acknowledged_nodes:n(&v,"acks")? as u32})};p.renewal_result(work,result,now);},
-            "metadata"=>{let bytes=data(&v,"data")?;let description=describe(&bytes).context("Invalid public torrent metadata")?;let bep49::ItemContent::Torrent(item)=bep49::inspect_item(&bytes)else{bail!("Invalid torrent")};p.metadata(work,description,item.info().to_vec(),v["authorized"].as_bool().unwrap_or(false))?;},
+            "metadata"=>{let bytes=data(&v,"data")?;let description=describe(&bytes).context("Invalid public torrent metadata")?;let bep49::ItemContent::Torrent(item)=bep49::inspect_item(&bytes)else{bail!("Invalid torrent")};p.metadata(work,description,item.info().to_vec(),v["payload_enabled"].as_bool().unwrap_or(false))?;},
             "item"=>{let bytes=data(&v,"data")?;let description=describe(&bytes);p.item(work,bytes,description)?;},
             "item_file"=>{let file:SourceFile=serde_json::from_value(v["file"].clone())?;p.item_from_reader(work,open(&file)?,describe)?;},
+            "can_release"=>return Ok(json!(p.can_approve(s(&v,"post")?,s(&v,"id")?))),
+            "cancel"=>p.cancel(work),
             "approved"=>p.approved(work),
             "fail"=>p.fail(work,s(&v,"error")?.into()),
             "transfer"=>p.transfer(s(&v,"id")?,s(&v,"state")?.into(),v["ready"].as_bool().unwrap_or(false)),

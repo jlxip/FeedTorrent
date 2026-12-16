@@ -289,12 +289,12 @@ impl PostHost {
                         if !d.error.is_empty() {
                             bail!("{}", d.error)
                         }
-                        let authorized = !e.record(target)?.held;
+                        let payload_enabled = !e.record(target)?.held;
                         // Durable original bytes let a restart reconstruct pending
                         // references without depending on an online metadata peer.
                         atomic(&storage::sidecar(e.record(target)?, "info")?, &info)?;
                         self.manager
-                            .metadata(work, description(d), info, authorized)?;
+                            .metadata(work, description(d), info, payload_enabled)?;
                         Ok(())
                     })()),
                     Ok(None) => {

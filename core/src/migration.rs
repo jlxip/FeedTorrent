@@ -305,6 +305,7 @@ pub fn organization_inputs(
 ) -> Vec<organization::Input> {
     let mut input = posts
         .iter()
+        .filter(|f| !publication.posts.iter().any(|p| p.id == f.id))
         .map(|f| organization::Input {
             key: format!("followed:{}", f.id),
             stamp: f.head.clone().unwrap_or_default(),

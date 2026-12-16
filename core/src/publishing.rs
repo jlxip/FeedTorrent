@@ -24,6 +24,14 @@ pub struct View {
     pub entries: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     pub busy: BTreeSet<String>,
+    #[serde(skip)]
+    pub records: BTreeMap<String, SignedRecord>,
+    #[serde(skip)]
+    pub local_records: BTreeMap<String, SignedRecord>,
+    #[serde(skip)]
+    pub recovery_ids: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub recovery_operations: BTreeMap<String, u64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct OwnView {
@@ -43,6 +51,16 @@ pub struct OwnView {
     pub pending_revision: Option<u64>,
     pub phase: String,
     pub next_retry_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restoration: Option<RestorationView>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct RestorationView {
+    pub phase: String,
+    pub error: String,
+    pub retry_at: u64,
+    pub verified: u64,
+    pub total: u64,
 }
 // Derived response data only; never part of the saved draft or signed catalogs.
 pub fn reader_torrent_ids(draft: &Draft) -> Vec<serde_json::Value> {
@@ -147,6 +165,10 @@ pub struct Library {
     pub posts: BTreeMap<String, Owned>,
     #[serde(default = "first_operation")]
     pub next_operation: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recoveries: BTreeMap<String, crate::restoration::Job>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_records: BTreeMap<String, SignedRecord>,
 }
 impl Default for Library {
     fn default() -> Self {
@@ -155,6 +177,8 @@ impl Default for Library {
             vault: None,
             posts: BTreeMap::new(),
             next_operation: 1,
+            recoveries: BTreeMap::new(),
+            local_records: BTreeMap::new(),
         }
     }
 }
@@ -184,6 +208,11 @@ pub enum Command {
     },
     GetPost {
         id: String,
+    },
+    PrepareEdit {
+        magnet: String,
+        title: String,
+        record: Option<String>,
     },
     RemovePost {
         id: String,
@@ -372,6 +401,28 @@ pub fn validate(lib: &Library) -> Result<()> {
     if let Some(vault) = &lib.vault {
         vault.validate()?;
     }
+    if lib.recoveries.len() > lib.posts.len() || lib.local_records.len() > lib.posts.len() {
+        bail!("Invalid publication recovery/provenance");
+    }
+    for (id, job) in &lib.recoveries {
+        let post = lib.posts.get(id).context("Recovery post unavailable")?;
+        if job.revision != post.revision
+            || post.active
+            || post.pending.is_some()
+            || post.draft != Draft::new(post.title.clone())
+        {
+            bail!("Post changed during recovery");
+        }
+        if job.operation >= lib.next_operation {
+            bail!("Invalid recovery operation");
+        }
+        job.root(&post.magnet)?;
+    }
+    for (id, record) in &lib.local_records {
+        let post = lib.posts.get(id).context("Local publication unavailable")?;
+        let key = bep46::parse_magnet(&post.magnet)?;
+        TorrentPointer::from_record(&key, record.verify(&key)?)?;
+    }
     let mut operations = BTreeSet::new();
     for (id, f) in &lib.posts {
         let key = bep46::parse_magnet(&f.magnet)?;
@@ -457,6 +508,22 @@ pub fn view(lib: &Library, error: String) -> View {
         retention,
         entries,
         busy: BTreeSet::new(),
+        records: lib
+            .posts
+            .iter()
+            .filter_map(|(id, p)| p.record.clone().map(|r| (id.clone(), r)))
+            .collect(),
+        local_records: lib.local_records.clone(),
+        recovery_operations: lib
+            .recoveries
+            .iter()
+            .map(|(id, j)| (id.clone(), j.operation))
+            .collect(),
+        recovery_ids: lib
+            .recoveries
+            .iter()
+            .map(|(id, j)| (id.clone(), j.wanted.keys().cloned().collect()))
+            .collect(),
         has_key: lib.vault.is_some(),
         public_key: lib
             .vault
@@ -469,6 +536,13 @@ pub fn view(lib: &Library, error: String) -> View {
             .values()
             .map(|f| OwnView {
                 id: f.id.clone(),
+                restoration: lib.recoveries.get(&f.id).map(|job| RestorationView {
+                    phase: job.phase.clone(),
+                    error: job.error.clone(),
+                    retry_at: job.retry_at,
+                    verified: 0,
+                    total: 0,
+                }),
                 title: f.title.clone(),
                 magnet: f.magnet.clone(),
                 revision: f.revision,
@@ -535,6 +609,14 @@ pub fn command(
     now_us: u64,
     entropy: [u8; 64],
 ) -> Result<Transition> {
+    if let Command::SaveDraft { id, .. }
+    | Command::Publish { id, .. }
+    | Command::SetActive { id, active: true } = &command
+    {
+        if library.recoveries.contains_key(id) {
+            bail!("Wait for post recovery before editing or publishing");
+        }
+    }
     let mut controller = Controller {
         lib: library.clone(),
         effects: Vec::new(),
@@ -554,6 +636,19 @@ impl Controller {
     fn command(&mut self, command: Command) -> Result<Value> {
         let lib = &mut self.lib;
         match command {
+            Command::PrepareEdit {
+                magnet,
+                title,
+                record,
+            } => {
+                *lib = crate::ownership::prepare(
+                    lib,
+                    magnet.clone(),
+                    title,
+                    record.map(|raw| serde_json::from_str(&raw)).transpose()?,
+                )?;
+                Ok(serde_json::json!({"id":hex(&bep46::parse_magnet(&magnet)?.target())}))
+            }
             Command::CreateFromDraft {
                 token,
                 draft,
@@ -718,6 +813,8 @@ impl Controller {
                 let operation = f.pending.as_ref().map(|p| p.id);
                 let mut candidate = lib.clone();
                 candidate.posts.remove(&id);
+                candidate.recoveries.remove(&id);
+                candidate.local_records.remove(&id);
                 // Commit before canceling: a failed write preserves the draft and job.
 
                 *lib = candidate;
@@ -929,7 +1026,8 @@ pub fn signed(
     p.signed = Some(record.clone());
     p.pages = pages.clone();
     p.phase = "Publishing".into();
-    f.record = Some(record);
+    f.record = Some(record.clone());
+    c.local_records.insert(id.to_owned(), record);
     f.signed_revision = p.revision;
     f.pages = pages;
     for h in hashes {

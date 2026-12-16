@@ -85,8 +85,8 @@ export async function startApp(root, extra = [], options = {}) {
   });
   const url = await wait(
     () => {
-      if (child.exitCode !== null)
-        throw Error(`App exited ${child.exitCode}: ${logs}`);
+      if (child.exitCode !== null || child.signalCode !== null)
+        throw Error(`App exited ${child.signalCode ?? child.exitCode}: ${logs}`);
       return logs.match(/FeedTorrent (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     },
     "app startup",
@@ -121,17 +121,22 @@ export async function startApp(root, extra = [], options = {}) {
       const p=await api('/api/commands',{type:'preview_removal',target:{kind:'post',post_kind,id}});
       return api('/api/commands',{type:'delete_post',post_kind,id,revision:p.revision});
     },
-    stop: async () => {
-      if (child.exitCode !== null) return;
-      const end = once(child, "exit");
-      child.kill("SIGTERM");
-      const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
-      const [code, signal] = await end;
-      clearTimeout(timer);
-      if (code !== 0) throw Error(`App stopped ${code}/${signal}: ${logs}`);
-    },
+    stop: () => stopApp(child, logs),
   };
 }
+
+export async function stopApp(child, logs) {
+  // A signal leaves exitCode null even after the only exit event has fired.
+  if (child.exitCode === null && child.signalCode === null) {
+    const end = once(child, "exit");
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+    try { await end; } finally { clearTimeout(timer); }
+  }
+  if (child.exitCode !== 0)
+    throw Error(`App stopped ${child.signalCode ?? child.exitCode}: ${logs}`);
+}
+
 // WebTorrent binds UDP to its chosen TCP port. Reserve both protocols once so
 // an unrelated UDP listener cannot silently disable this independent uTP peer.
 async function peerPort(host) {
@@ -348,8 +353,16 @@ export async function reverse(app, ref, root, { utp = false } = {}) {
     await downloader.stop();
   }
 }
+export async function stopAll(...resources) {
+  let failure;
+  for (const resource of resources) {
+    try { await resource?.stop(); } catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
+}
+
 export async function cleanup(root, ...resources) {
-  for (const r of resources.reverse()) if (r) await r.stop();
+  await stopAll(...resources.reverse());
   await rm(root, { recursive: true, force: true });
 }
 

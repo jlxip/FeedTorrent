@@ -10,6 +10,7 @@ pub mod library;
 pub mod metadata;
 pub mod migration;
 pub mod organization;
+pub mod ownership;
 pub mod publishing;
 pub mod resources;
 pub mod retention;

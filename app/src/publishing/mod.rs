@@ -88,6 +88,18 @@ enum Message {
         hashes: Vec<String>,
         reply: mpsc::Sender<std::result::Result<(), String>>,
     },
+    RecoveryStep {
+        id: String,
+        revision: u64,
+        job: feedtorrent_core::restoration::Job,
+        reply: mpsc::Sender<std::result::Result<bool, String>>,
+    },
+    RecoveryFinished {
+        id: String,
+        revision: u64,
+        operation: u64,
+        error: Option<String>,
+    },
     Finished {
         id: String,
         operation: u64,
@@ -554,6 +566,9 @@ mod tests {
             let mut first = true;
             for task in rx {
                 let reply = match task.command {
+                    Native::RecoverCatalog { .. } => {
+                        panic!("Unexpected recovery in publication fixture")
+                    }
                     Native::Lookup(_) => Ok(NativeReply::Record(None)),
                     Native::Location(id) => {
                         let p = folder.join("payload").join(id);
@@ -770,6 +785,9 @@ mod tests {
             let mut lookup_failed = false;
             for task in rx {
                 let result = match task.command {
+                    Native::RecoverCatalog { .. } => {
+                        panic!("Unexpected recovery in publication fixture")
+                    }
                     Native::Lookup(_) => {
                         if puts == 1 && !lookup_failed {
                             lookup_failed = true;

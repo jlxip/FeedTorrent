@@ -56,7 +56,7 @@ test('Library replaces Transfers, preserves legacy history and opens manual magn
       await page.screenshot({path:info.outputPath(`library-${width}-${theme}.png`),animations:'disabled'});
     }
     await row.locator('.transfer-name').click();
-    await page.locator('#torrent-more').click();await expect(page.locator('#torrent-remove')).toBeDisabled();await page.locator('#torrent-pin').click();
+    await expect(page.locator('#torrent-remove')).toBeDisabled();await page.locator('#torrent-pin').click();
     await expect(page.locator('#remove-title')).toHaveText('Unpin and delete?');
     await expect(page.locator('#delete-files')).toBeHidden();
     await page.locator('#remove-form button[type=submit]').click();

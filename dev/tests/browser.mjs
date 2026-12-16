@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import {keysWithoutPosts} from './ownership-fixture.mjs';
 import {createServer} from 'node:http';
 import {createSocket} from 'node:dgram';
-import {networkInterfaces} from 'node:os';
+import {localIceAddress} from './ice-address.mjs';
 import {readFile,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {resolve,join,extname,sep} from 'node:path';
 import {createHash,createPublicKey,verify} from 'node:crypto';
@@ -9,7 +10,7 @@ import {chromium,firefox,webkit} from '@playwright/test';
 import Tracker from 'bittorrent-tracker/server';
 import bencode from 'bencode';
 import {firefoxOptions} from './firefox.mjs';
-import {startApp,complete} from './helpers.mjs';
+import {startApp,complete,stopAll} from './helpers.mjs';
 import {signaling} from './webtorrent-fixture.mjs';
 const root=resolve('dist/browser'),run=await mkdtemp(resolve('.runtime/browser-527-'));
 const records=new Map(),puts=[],requests=[],signalTrace=[];let failPut=false,corruptGet=false,badAck=false,injectAfterGet=null;
@@ -30,7 +31,7 @@ const server=createServer(async(req,res)=>{try{
 const sockets=new Set();server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>sockets.delete(socket));});
 const tracker=new Tracker({http:false,udp:false,ws:{noServer:true},stats:false,interval:1000});tracker.on('warning',()=>{});tracker.on('error',()=>{});server.on('upgrade',(req,socket,head)=>tracker.ws.handleUpgrade(req,socket,head,ws=>{ws.on('message',data=>{try{const m=JSON.parse(data),descriptions=[...(m.offers||[]).map(o=>o.offer),m.offer,m.answer].filter(Boolean);signalTrace.push({peer:Buffer.from(m.peer_id||'','binary').toString('hex'),hash:Buffer.from(m.info_hash||'','binary').toString('hex'),event:m.event,offers:m.offers?.length,offer:!!m.offer,answer:!!m.answer,candidates:descriptions.flatMap(d=>d.sdp.split('\r\n').filter(l=>l.startsWith('a=candidate:')))});}catch{}});tracker.ws.emit('connection',ws,req);}));
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port,base='http://127.0.0.1:'+port,signal='ws://127.0.0.1:'+port+'/tracker';
-const stun=createSocket('udp4');let stunRequests=0;stun.on('message',(message,peer)=>{if(message.length<20||message.readUInt16BE(0)!==1||message.readUInt32BE(4)!==0x2112a442)return;stunRequests++;const reply=Buffer.alloc(32);reply.writeUInt16BE(0x0101,0);reply.writeUInt16BE(12,2);message.copy(reply,4,4,20);reply.writeUInt16BE(0x0020,20);reply.writeUInt16BE(8,22);reply[25]=1;reply.writeUInt16BE(peer.port^0x2112,26);const ip=peer.address.split('.').map(Number);for(let i=0;i<4;i++)reply[28+i]=ip[i]^message[4+i];stun.send(reply,peer.port,peer.address);});const stunHost=Object.values(networkInterfaces()).flat().find(i=>i.family==='IPv4'&&!i.internal&&!i.address.startsWith('169.254.'))?.address;assert(stunHost,'A real IPv4 interface is required for cross-engine ICE');await new Promise(resolve=>stun.bind(0,stunHost,resolve));const stunServer=stunHost+':'+stun.address().port;
+const stun=createSocket('udp4');let stunRequests=0;stun.on('message',(message,peer)=>{if(message.length<20||message.readUInt16BE(0)!==1||message.readUInt32BE(4)!==0x2112a442)return;stunRequests++;const reply=Buffer.alloc(32);reply.writeUInt16BE(0x0101,0);reply.writeUInt16BE(12,2);message.copy(reply,4,4,20);reply.writeUInt16BE(0x0020,20);reply.writeUInt16BE(8,22);reply[25]=1;reply.writeUInt16BE(peer.port^0x2112,26);const ip=peer.address.split('.').map(Number);for(let i=0;i<4;i++)reply[28+i]=ip[i]^message[4+i];stun.send(reply,peer.port,peer.address);});const stunHost=await localIceAddress();await new Promise(resolve=>stun.bind(0,stunHost,resolve));const stunServer=stunHost+':'+stun.address().port;
 const engines=process.env.FEEDTORRENT_BROWSER_ENGINES?.split(',')||['chromium','firefox','webkit'];
 const results=[];
 function publicationPut(post,sequence){const uri=new URL(post.magnet),key=uri.searchParams.get('xs').slice('urn:btpk:'.length),salt=uri.searchParams.get('s')||'';const record=puts.findLast(p=>p.key===key&&p.salt===salt&&p.sequence===sequence);assert(record,`Missing PUT for ${post.id} sequence ${sequence}`);return record;}
@@ -72,7 +73,7 @@ async function migration(browser,name){
   page=await context.newPage();await page.goto(base+'/peer');
   await page.evaluate(async({state,sources,pieces})=>{const {Storage}=await import('./browser/rpc.js'),storage=new Storage();try{await storage.call({op:'init'});await storage.call({op:'namespace',value:state.storage_namespace});for(const source of sources)await storage.call({op:'source',name:source.name,file:new Blob([new Uint8Array(source.data)])});for(const piece of pieces)await storage.call({op:'put',hash:piece.hash,index:piece.index,data:new Uint8Array(piece.data)});await storage.call({op:'save',state});}finally{await storage.close();}},fixture);
   // Abort exactly the real migration write inside the storage Worker. No product fault hook.
-  const fault=async route=>{const response=await route.fetch(),source=await response.text();assert(source.includes("case 'save':"));await route.fulfill({response,body:source.replace("case 'save':","case 'save':if(v.state.version===2)throw new DOMException('Injected migration quota','QuotaExceededError');")});};
+  const fault=async route=>{const response=await route.fetch(),source=await response.text();assert(source.includes("case 'save':"));await route.fulfill({response,body:source.replace("case 'save':","case 'save':if(v.state.version===3)throw new DOMException('Injected migration quota','QuotaExceededError');")});};
   await context.route('**/browser/worker.js',fault);await page.goto(base);await page.locator('#notice').waitFor({state:'visible'});assert.match(await page.locator('#notice').textContent(),/storage|space|quota/i);
   const preserved=await page.evaluate(async()=>{const {Storage}=await import('./browser/rpc.js'),storage=new Storage();try{await storage.call({op:'init'});const saved=await storage.call({op:'load'});await storage.call({op:'namespace',value:saved.storage_namespace});return {version:saved.version,post:Object.values(saved.library.posts)[0],source:Array.from(new Uint8Array(await(await storage.call({op:'source_blob',name:Object.values(saved.library.posts)[0].draft.pages[0].entries.find(e=>e.kind==='files').files[0].source})).arrayBuffer()))};}finally{await storage.close();}});
   assert.equal(preserved.version,1);assert.deepEqual(preserved.post.pending.record,old.library.posts[fixture.post].pending.record);assert.deepEqual(preserved.source,fixture.sources[0].data);
@@ -134,7 +135,24 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
    const metainfo=await page.evaluate(async id=>{const r=await window.browserTestRequest('./api/torrent?id='+id);return Array.from(new Uint8Array(await r.arrayBuffer()));},common.id);
    c=await browser.newContext({acceptDownloads:true,ignoreHTTPSErrors:true});c.setDefaultTimeout(15000);const other=await open(c);await configure(other);
    const restoreTo=async(target,bytes,password)=>target.evaluate(async({bytes,password})=>{const response=await window.browserTestRequest('./api/publishing/import',{method:'POST',headers:{'X-FeedTorrent-Password':Array.from(new TextEncoder().encode(password),b=>b.toString(16).padStart(2,'0')).join('')},body:new Blob([new Uint8Array(bytes)])});const result=await response.json();if(!response.ok)throw Error(result.error);return result;},{bytes,password});
-   let recoveryPuts=0;c.on('request',request=>{if(request.method()==='PUT'&&new URL(request.url()).pathname.startsWith('/dht/mutable/'))recoveryPuts++;});
+   const omittedContext=await browser.newContext({acceptDownloads:true,ignoreHTTPSErrors:true});
+   try{
+    const omitted=await open(omittedContext);await configure(omitted);await restoreTo(omitted,Array.from(keysWithoutPosts(pack)),password);
+    assert.equal((await snapshot(omitted)).publishing.posts.length,0);
+    await call(omitted,'commands',{type:'follow_post',uri:post.magnet,config:{name:'Welcome!',mode:'current_catalog',automatic_limit:8*1024*1024}});
+    await until(()=>snapshot(omitted),s=>s.editable_posts.includes(post.id)&&s.posts.some(p=>p.id===post.id&&p.available),'omitted post ownership');
+    assert.equal((await snapshot(omitted)).publishing.posts.length,0);await omitted.goto(base+'/#/posts/'+post.id);await omitted.locator('#post-edit').click();
+    await until(()=>snapshot(omitted),s=>s.publishing.posts.some(p=>p.id===post.id&&!p.restoration),'omitted post recovery');
+    const draft=await call(omitted,'publishing',{action:'get_post',id:post.id});assert.match(draft.draft.pages[0].body,/Updated version/);
+    assert.equal((await snapshot(omitted)).library_posts.filter(p=>p.id===post.id).length,1);
+    await omitted.locator('#own-body:enabled').waitFor();await omitted.locator('#own-body').fill('Local unpublished work');
+    await until(()=>call(omitted,'publishing',{action:'get_post',id:post.id}),p=>p.draft.pages[0].body==='Local unpublished work','omitted draft save');
+    await omitted.goto(base+'/#/posts/'+post.id);await omitted.locator('#post-edit').click();assert.equal((await call(omitted,'publishing',{action:'get_post',id:post.id})).draft.pages[0].body,'Local unpublished work');
+    await omitted.reload();await until(()=>omitted.evaluate(()=>!!window.feedtorrentServices),Boolean,'omitted reload');assert.equal((await snapshot(omitted)).posts.filter(p=>p.id===post.id).length,1);
+    console.log(name,'omitted backup post: key recognition, lazy Edit recovery, one entry and local draft preservation PASS');
+   }finally{await omittedContext.close();}
+   const knownSignedRecords=new Set(puts.map(p=>JSON.stringify([p.key,p.salt,p.sequence,p.signature,p.value]))),recoveryRelays=[];
+   c.on('request',request=>{const url=new URL(request.url());if(request.method()==='PUT'&&url.pathname.startsWith('/dht/mutable/')){const body=request.postDataJSON();recoveryRelays.push(JSON.stringify([url.pathname.split('/').at(-1),url.searchParams.get('salt')||'',body.sequence,body.signature,body.value]));}});
    const restore=(bytes,password)=>restoreTo(other,bytes,password);
    await assert.rejects(restore(pack,'wrong'),/password|damaged/);assert.equal((await snapshot(other)).publishing.has_key,false);let releaseLookup;const lookupGate=new Promise(resolve=>releaseLookup=resolve);await c.route('**/dht/mutable/**',async route=>{await lookupGate;await route.continue().catch(()=>{});});
    await restore(pack,password);assert.equal((await snapshot(other)).publishing.public_key,before.publishing.public_key);assert.equal((await snapshot(other)).publishing.posts[0].active,false);
@@ -142,11 +160,11 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
    await assert.rejects(call(other,'publishing',{action:'save_draft',id:post.id,revision:post.revision,draft:{root:1,pages:[{id:1,title:'Forbidden edit',body:'overwritten',entries:[]}]}}),/recovery/);
    await other.reload();await until(()=>other.evaluate(()=>!!window.feedtorrentServices),Boolean,'pending keys recovery reload');assert((await snapshot(other)).publishing.posts[0].restoration);releaseLookup();await c.unroute('**/dht/mutable/**');
    const recovered=await until(()=>snapshot(other),v=>v.publishing.posts.find(p=>p.id===post.id)&&!v.publishing.posts.find(p=>p.id===post.id).restoration,'keys-only post recovery',60000);
-   const restoredPost=recovered.publishing.posts.find(p=>p.id===post.id);assert.equal(restoredPost.active,false);assert.equal(restoredPost.sequence,'1');assert.equal(recoveryPuts,0,'key recovery profile must not publish');
+   const restoredPost=recovered.publishing.posts.find(p=>p.id===post.id);assert.equal(restoredPost.active,false);assert.equal(restoredPost.sequence,'1');assert(recoveryRelays.every(record=>knownSignedRecords.has(record)),'recovery may renew known signatures but must not author a publication');
    const restoredDraft=await call(other,'publishing',{action:'get_post',id:post.id});assert.match(restoredDraft.draft.pages[0].body,/Updated version/);assert(restoredDraft.draft.pages[0].entries.some(e=>e.kind==='files'&&e.files.some(f=>f.path.at(-1)==='payload.bin')));assert(restoredDraft.draft.pages[0].entries.some(e=>e.kind==='torrent'&&e.name==='Linked payload.torrent'));assert.equal(restoredDraft.draft_differs,false);
    await until(()=>other.locator('#own-indicator').getAttribute('aria-label'),v=>v==='Restored; publishing disabled','restored indicator');assert.notEqual(await other.locator('#own-indicator').getAttribute('data-state'),'published');
    await other.reload();await until(()=>other.evaluate(()=>!!window.feedtorrentServices),Boolean,'completed keys recovery reload');assert.equal((await snapshot(other)).publishing.posts[0].restoration,undefined);assert.deepEqual((await call(other,'publishing',{action:'get_post',id:post.id})).draft,restoredDraft.draft);
-   console.log(name,'keys-only import: pending indicator, edit fence, reload, latest signed content, raw files, linked torrent, no publish PASS');
+   console.log(name,'keys-only import: pending indicator, edit fence, reload, latest signed content, raw files, linked torrent, no author publication PASS');
    const nextPassword='replacement browser password';await call(other,'publishing',{action:'change_password',old:password,password:nextPassword,confirmation:nextPassword});await assert.rejects(call(other,'publishing',{action:'change_password',old:password,password:'new',confirmation:'new'}),/password|damaged/);
    await call(other,'commands',{type:'add_torrent',data:metainfo});await until(()=>snapshot(other),v=>v.transfers.some(t=>t.id===common.id&&t.progress===1),'common torrent transfer');assert.equal((await snapshot(other)).transfers.find(t=>t.id===common.id).kind,'torrent');
    const privateInfo=bencode.decode(new Uint8Array(metainfo));privateInfo.info.private=1;await assert.rejects(call(other,'commands',{type:'add_torrent',data:Array.from(bencode.encode(privateInfo))}),/Private torrents/);
@@ -195,11 +213,30 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
     const lookup=()=>page.evaluate(async({base,post})=>{const {Storage}=await import('./browser/rpc.js'),{Network}=await import('./browser/network.js');const storage=new Storage();try{await storage.call({op:'init'});const uri=new URL(post.magnet);return await new Network(storage,()=>({browser_gateways:[base]})).lookup({key:uri.searchParams.get('xs').slice(9),salt:uri.searchParams.get('s')||'',magnet:post.magnet});}finally{await storage.close();}},{base,post});
     corruptGet=true;try{await assert.rejects(lookup(),/signature/i);}finally{corruptGet=false;}
     const currentRecord=await lookup();badAck=true;try{await assert.rejects(page.evaluate(async({base,record,magnet})=>{const {Storage}=await import('./browser/rpc.js'),{Network}=await import('./browser/network.js');const storage=new Storage();try{await storage.call({op:'init'});return await new Network(storage,()=>({browser_gateways:[base]})).put(record,magnet);}finally{await storage.close();}},{base,record:currentRecord,magnet:post.magnet}),/identity mismatch/);}finally{badAck=false;}
+    records.set(recordId,prior);
     const damaged=pack.slice();damaged[0]^=1;await assert.rejects(restore(damaged,password),/backup/);
     // A throttled independent peer leaves real verified OPFS pieces across reload.
     const peer=await c.newPage();await peer.goto(base+'/peer');const partial=await peer.evaluate(async({signal,stun})=>{const {default:WebTorrent,Buffer}=await import('./browser/webtorrent.js');class Memory {constructor(length){this.chunkLength=length;this.pieces=new Map();}put(i,b,cb){this.pieces.set(i,Buffer.from(b));cb(null);}get(i,o,cb){if(typeof o==='function'){cb=o;o={};}const b=this.pieces.get(i);if(!b)return cb(Error('Missing piece'));cb(null,b.subarray(o.offset||0,o.length===undefined?undefined:(o.offset||0)+o.length));}close(cb){cb?.();}destroy(cb){this.pieces.clear();cb?.();}}window.peerClient=new WebTorrent({dht:false,lsd:false,webSeeds:false,uploadLimit:65536,tracker:{rtcConfig:{iceServers:[{urls:'stun:'+stun}]}}});const bytes=Uint8Array.from({length:2*1024*1024+91},(_,i)=>(i*19+3)&255);const torrent=await new Promise((resolve,reject)=>{window.peerClient.once('error',reject);window.peerClient.seed(new File([bytes],'partial.bin'),{announce:[signal],pieceLength:16384,store:Memory},resolve);});return {id:torrent.infoHash,metainfo:Array.from(torrent.torrentFile)};},{signal,stun:stunServer});
     const ownReference=await call(other,'publishing',{action:'get_post',id:post.id});ownReference.draft.pages[0].entries.push({kind:'torrent',name:'partial.torrent',data:partial.metainfo});await call(other,'publishing',{action:'save_draft',id:post.id,revision:ownReference.revision,draft:ownReference.draft});
     await call(other,'commands',{type:'add_torrent',data:partial.metainfo,origin:{kind:'own',id:post.id}});const progress=await until(()=>snapshot(other),v=>v.transfers.some(t=>t.id===partial.id&&t.verified>0&&t.progress<1),'partial verified pieces');const bytesBefore=progress.transfers.find(t=>t.id===partial.id).verified;
+    // Repeated announces from a live peer must leave the page's RTC slots available.
+    const slots=await peer.evaluate(async()=>{
+     const {Buffer}=await import('./browser/webtorrent.js');
+     const tracker=window.peerClient.torrents[0].discovery.tracker._trackers[0];
+     const pc=new RTCPeerConnection();
+     try{
+      pc.createDataChannel('repeat');
+      const offer=await pc.createOffer(),{connected,pending}=tracker._discovery;
+      const [live]=connected,before=pending.size;
+      const peer_id=Buffer.from(live.id,'hex').toString('binary');
+      for(let i=0;i<12;i++)tracker._onAnnounceResponse({info_hash:tracker.client._infoHashBinary,peer_id,offer,offer_id:String(i).padStart(20,'0')});
+      const incoming=pending.size-before;
+      for(let i=0;i<12;i++)tracker.announce({left:0,numwant:5});
+      return {incoming,outgoing:Object.keys(tracker.peers).length};
+     }finally{pc.close();}
+    });
+    assert.equal(slots.incoming,0,'duplicate offers consumed RTC slots');
+    assert.equal(slots.outgoing,1,'connected tracker must keep a single discovery offer');
     await call(other,'commands',{type:'pause',id:partial.id});await call(other,'commands',{type:'set_pin',id:partial.id,pinned:true});await assert.rejects(call(other,'commands',{type:'preview_removal',target:{kind:'torrent',id:partial.id,delete_files:true}}),/Pin/);const preview=await call(other,'commands',{type:'preview_removal',target:{kind:'unpin',id:partial.id}});assert(preview.shared.includes(partial.id),'canonical Unpin preserves a post reference');await call(other,'commands',{type:'set_pin',id:partial.id,pinned:false,revision:preview.revision});
     await other.reload();await until(()=>other.evaluate(()=>!!window.feedtorrentServices),Boolean,'partial restart');assert.equal((await snapshot(other)).transfers.find(t=>t.id===partial.id).active,false);await call(other,'commands',{type:'resume',id:partial.id});await until(()=>snapshot(other),v=>v.transfers.find(t=>t.id===partial.id)?.verified>=bytesBefore,'partial piece revalidation');await peer.evaluate(()=>window.peerClient.throttleUpload(-1));await until(()=>snapshot(other),v=>v.transfers.find(t=>t.id===partial.id)?.progress===1,'partial completion');
     const exact=other.waitForEvent('download');await call(other,'commands',{type:'reveal',id:partial.id,file:0});assert.deepEqual(new Uint8Array(await readFile(await (await exact).path())),Uint8Array.from({length:2*1024*1024+91},(_,i)=>(i*19+3)&255));await peer.evaluate(()=>new Promise(resolve=>window.peerClient.destroy(resolve)));await peer.close();console.log(name,'conflicts, gateway validation, corrupt backup, references and partial recovery PASS');
@@ -221,6 +258,12 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
   const pauseId=(await snapshot(receiver)).transfers[0].id;await call(receiver,'commands',{type:'pause',id:pauseId});await receiver.reload();await until(()=>receiver.evaluate(()=>!!window.feedtorrentServices),Boolean,'reload startup');await receiver.locator('#open-button:enabled').waitFor();assert.equal((await snapshot(receiver)).transfers.find(t=>t.id===pauseId).active,false);
   assert.equal(requests.some(p=>p.startsWith('/api/')),false,'browser operations must not reach an administrative HTTP API');
   results.push({engine:name,receiver:receiverEngine,ok:true,post:post.id,bytes:payload.length,sha256:createHash('sha256').update(new Uint8Array(payload)).digest('hex'),sequence:(await snapshot(page)).publishing.posts.find(p=>p.id===post.id).published_sequence,backup:pack.length,transfers:before.transfers.length,extended:process.env.FEEDTORRENT_BROWSER_EXTENDED==='1',native:!!native,stun_requests:stunRequests});console.log(name,'PASS');
- }catch(error){await writeFile(join(run,name+'-gateway-failure.json'),JSON.stringify({puts,records:[...records],signalTrace,stunRequests},null,2));if(native)await writeFile(join(run,name+'-native-failure.json'),JSON.stringify({snapshot:await native.api().catch(e=>String(e)),logs:native.logs,announces:tls?.announces,deliveries:tls?.deliveries,tlsErrors:tls?.tlsErrors},null,2));await writeFile(join(run,name+'-browser-failure.json'),JSON.stringify(await Promise.all([a,b,c].filter(Boolean).map(async context=>Promise.all(context.pages().map(p=>snapshot(p).catch(e=>String(e)))))),null,2));for(const p of a?.pages()||[])await p.screenshot({path:join(run,name+'-failure-'+a.pages().indexOf(p)+'.png'),fullPage:true}).catch(()=>{});results.push({engine:name,ok:false,error:String(error.stack||error)});console.error(name,error);throw error;}finally{await c?.close();await a?.close();await b?.close();if(receiverBrowser&&receiverBrowser!==browser)await receiverBrowser.close();await browser?.close();await native?.stop();await tls?.stop();}}
+ }catch(error){await writeFile(join(run,name+'-gateway-failure.json'),JSON.stringify({puts,records:[...records],signalTrace,stunRequests},null,2));if(native)await writeFile(join(run,name+'-native-failure.json'),JSON.stringify({snapshot:await native.api().catch(e=>String(e)),logs:native.logs,exitCode:native.child.exitCode,signal:native.child.signalCode,announces:tls?.announces,deliveries:tls?.deliveries,tlsErrors:tls?.tlsErrors},null,2));await writeFile(join(run,name+'-browser-failure.json'),JSON.stringify(await Promise.all([a,b,c].filter(Boolean).map(async context=>Promise.all(context.pages().map(p=>snapshot(p).catch(e=>String(e)))))),null,2));for(const p of a?.pages()||[])await p.screenshot({path:join(run,name+'-failure-'+a.pages().indexOf(p)+'.png'),fullPage:true}).catch(()=>{});results.push({engine:name,ok:false,error:String(error.stack||error)});console.error(name,error);throw error;}finally{
+  try {
+   await c?.close();await a?.close();await b?.close();
+   if(receiverBrowser&&receiverBrowser!==browser)await receiverBrowser.close();
+   await browser?.close();
+  } finally { await stopAll(native,tls); }
+ }}
  await writeFile(join(run,'results.json'),JSON.stringify(results,null,2));console.log(JSON.stringify({run,results},null,2));
 }finally{await writeFile(join(run,'results.json'),JSON.stringify(results,null,2));for(const socket of sockets)socket.destroy();tracker.ws?.clients?.forEach(client=>client.terminate());await new Promise(resolve=>tracker.close(resolve));await new Promise(resolve=>server.close(resolve));await new Promise(resolve=>stun.close(resolve));}

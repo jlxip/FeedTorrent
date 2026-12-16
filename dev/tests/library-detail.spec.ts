@@ -89,7 +89,7 @@ test('catalogue and compact live tooltip, responsive themes and torrent states',
     }
     await page.evaluate(()=>{(window as any).__libraryEvents.onerror();});
     await expect(page.locator('#library-detail .content-totals .state')).toHaveText('Server disconnected');
-    await expect(page.locator('#torrent-toggle')).toBeDisabled();await expect(page.locator('#torrent-more')).toBeDisabled();
+    await expect(page.locator('#torrent-toggle')).toBeDisabled();for(const id of ['folder','pin','remove'])await expect(page.locator('#torrent-'+id)).toBeDisabled();
     await page.locator('#library-back').click();await help.click();
     await expect(tip).toContainText('Server disconnected');await expect(tip).not.toContainText('/s');
     expect(errors).toEqual([]);console.log(info.project.name,browser.version());
@@ -146,6 +146,8 @@ test('detail retains commands, approval, file availability, removal failure and 
   const f=await fixture(page);
   try{
     const t=f.snapshot.transfers[4];await page.goto(f.app.url+'/#/library/'+t.id);
+    await expect(page.locator('#library-reader .content-totals [role=status]')).toHaveText('Awaiting approval');
+    await expect(page.locator('#library-reader .alert[role=status]')).toBeHidden();
     await expect(page.locator('#torrent-approve')).toBeVisible();await page.locator('#torrent-approve').click();
     await expect(page.locator('#torrent-approve')).toBeHidden();expect(f.commands.at(-1)).toMatchObject({type:'approve_transfer',id:t.id});
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Resume');
@@ -153,16 +155,31 @@ test('detail retains commands, approval, file availability, removal failure and 
     const files=page.locator('#library-reader .reader-row');await expect(files).toHaveCount(2);
     await expect(files.first().getByRole('button')).toBeDisabled();await expect(files.last().getByRole('button')).toBeEnabled();
     await files.last().getByRole('button').click();expect(f.commands.at(-1)).toMatchObject({type:'reveal',id:t.id,file:1});
-    await expect(page.locator('#torrent-more')).toBeEnabled();await page.locator('#torrent-more').click();t.peers++;await f.publish();await expect(page.locator('#torrent-menu')).toBeVisible();await page.locator('#torrent-folder').click();expect(f.commands.at(-1)).toMatchObject({type:'reveal',id:t.id,file:null});await expect(page.locator('#torrent-menu')).toBeHidden();
-    f.refuse(true);await page.locator('#torrent-more').click();await page.locator('#torrent-remove').click();await page.locator('#delete-files').check();
+    const folder=page.locator('#torrent-folder');await folder.focus();t.peers++;await f.publish();await expect(folder).toBeFocused();
+    let finishReveal!:()=>void;
+    const revealing=new Promise<void>(resolve=>{finishReveal=resolve;});
+    await page.route('**/api/commands',async route=>{
+      const c=route.request().postDataJSON();
+      if(c.type==='reveal'&&c.file===null)await revealing;
+      await route.fallback();
+    });
+    try{
+      await folder.press('Enter');await expect(folder).toBeDisabled();
+      await expect(page.locator('#torrent-pin')).toBeDisabled();await expect(page.locator('#torrent-remove')).toBeDisabled();
+    }finally{finishReveal();}
+    await expect(folder).toBeEnabled();await expect(folder).toBeFocused();
+    expect(f.commands.at(-1)).toMatchObject({type:'reveal',id:t.id,file:null});
+    f.refuse(true);await page.locator('#torrent-remove').click();await expect(page.locator('#delete-files')).not.toBeChecked();await page.locator('#delete-files').check();
     await page.locator('#remove-form button[type=submit]').click();await expect(page.locator('#remove-error')).toContainText('Removal refused');
     await expect(page.locator('#delete-files')).toBeChecked();await expect(page).toHaveURL(new RegExp('#/library/'+t.id+'$'));
     f.refuse(false);await page.locator('#remove-form button[type=submit]').click();await expect(page).toHaveURL(/#\/library$/);
     expect(f.commands.at(-1)).toMatchObject({type:'remove',id:t.id,delete_files:true});
     await expect(page.locator('#remove-dialog')).toBeHidden();await expect(page.locator(`[data-id="${t.id}"]`)).toHaveCount(0);
-    const unknown=f.snapshot.transfers[0];unknown.files=[];unknown.total=0;
+    const unknown=f.snapshot.transfers[0];unknown.state='Waiting for metadata';unknown.files=[];unknown.total=0;
     await f.publish();await page.locator(`[data-id="${unknown.id}"] .transfer-name`).click();
-    await expect(page.locator('#library-reader .content-status')).toBeVisible();await expect(page.locator('#library-reader .reader-row')).toHaveCount(0);
+    await expect(page.locator('#library-reader .content-totals [role=status]')).toHaveText('Waiting for metadata');
+    await expect(page.locator('#library-reader .content-status')).toBeHidden();
+    await expect(page.locator('#library-reader .reader-row')).toHaveCount(0);
     f.snapshot.transfers=f.snapshot.transfers.filter(t=>t.id!==unknown.id);await f.publish();
     await expect(page.locator('#torrent-heading')).toHaveText('Torrent unavailable');
     await expect(page.locator('#torrent-toggle')).toBeHidden();await expect(page.locator('#torrent-content')).toBeHidden();
@@ -174,7 +191,6 @@ for(const action of ['remove','unpin'] as const)test(`${action} waits for the re
   try{
     t.pinned=action==='unpin';f.delayRemoval();
     await page.goto(f.app.url+'/#/library/'+t.id);
-    await page.locator('#torrent-more').click();
     await page.locator(action==='unpin'?'#torrent-pin':'#torrent-remove').click();
     await page.locator('#remove-form button[type=submit]').click();
     await expect(page.locator('#remove-dialog')).toBeHidden();
@@ -192,7 +208,7 @@ test('delayed removal preserves navigation to another torrent',async({page})=>{
   const f=await fixture(page);const [removed,other]=f.snapshot.transfers;
   try{
     f.delayRemoval();await page.goto(f.app.url+'/#/library/'+removed.id);
-    await page.locator('#torrent-more').click();await page.locator('#torrent-remove').click();
+    await page.locator('#torrent-remove').click();
     await page.locator('#remove-form button[type=submit]').click();
     await expect(page.locator('#remove-dialog')).toBeHidden();
     await page.locator('#library-back').click();

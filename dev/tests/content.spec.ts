@@ -37,7 +37,7 @@ test('Library reads verified Markdown and ordinary files through the common view
     await page.setViewportSize({width:320,height:740});await page.screenshot({path:info.outputPath('common-body-320-light.png'),animations:'disabled'});
     await page.emulateMedia({colorScheme:'dark'});await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(true);await page.screenshot({path:info.outputPath('common-body-320-dark.png'),animations:'disabled'});
     await page.emulateMedia({colorScheme:'light'});await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(false);await page.setViewportSize({width:1280,height:740});
-    await page.locator('#torrent-more').click();await expect(page.getByRole('menuitem',{name:'Show in Folder',exact:true})).toBeVisible();
+    await expect(page.locator('#torrent-folder')).toBeVisible();
     await page.locator('body > header h1').click();
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAttribute('aria-label','Resume');
     await page.reload();await expect(page.locator('#library-reader .reader-body')).toContainText('A verified page.');
@@ -66,20 +66,23 @@ test('a catalog reference previews without registration, then Download stays in 
     await page.getByRole('link',{name:'Model files',exact:true}).click();
     await expect(page.locator('#action-tooltip')).toBeHidden();await expect(page.locator('#library-reader').getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
     await expect(page.locator('#torrent-heading')).toHaveText('Model files');await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Download');
+    for(const id of ['folder','pin','remove'])await expect(page.locator('#torrent-'+id)).toBeHidden();
+    await expect(page.locator('#creation-share')).toBeHidden();
     expect(await page.locator('#torrent-toggle').evaluate(e=>e.scrollWidth<=e.clientWidth)).toBe(true);expect((await app.api()).transfers).toHaveLength(1);await page.reload();await expect(page.locator('#torrent-heading')).toHaveText('Model files');expect((await app.api()).transfers).toHaveLength(1);
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Pause');
     await expect(page).toHaveURL(new RegExp('#/library/'+parent.id+'/torrent/'+child.id+'$'));expect((await app.api()).transfers).toHaveLength(2);
+    await expect(page.locator('#creation-download')).toHaveAttribute('href',new RegExp('id='+child.id+'$'));
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Resume');
     await page.goBack();await expect(page.locator('#library-reader .reader-body')).toContainText('A catalog page.');
     await page.goForward();await expect(page.locator('#torrent-toggle')).toHaveAccessibleName('Resume');
     expect((await app.api()).transfers.find(t=>t.id===child.id).active).toBe(false);
     const childState=(await app.api()).transfers.find(t=>t.id===child.id);expect(childState.pinned).toBe(false);expect(childState.protected_by).toEqual([parent.id]);
-    await page.locator('#torrent-more').click();await expect(page.locator('#torrent-remove')).toBeDisabled();await expect(page.locator('#torrent-pin')).toHaveAttribute('aria-checked','false');
-    await page.locator('#torrent-pin-info').hover();await expect(page.locator('#torrent-pin-help')).toContainText('Catalog');await page.locator('body > header h1').click();
-    await page.goto(app.url+'/#/library/'+parent.id);await page.locator('#torrent-more').click();await page.locator('#torrent-pin').click();
+    await expect(page.locator('#torrent-remove')).toBeDisabled();await expect(page.locator('#torrent-pin')).toHaveAttribute('aria-pressed','false');
+    await page.locator('#torrent-pin').hover();await expect(page.locator('#action-tooltip')).toContainText('Catalog');await page.locator('body > header h1').click();
+    await page.goto(app.url+'/#/library/'+parent.id);await page.locator('#torrent-pin').click();
     await expect(page.locator('#remove-title')).toHaveText('Unpin and delete?');await expect(page.locator('#remove-preview')).toContainText('2 unreferenced torrents');
     await page.locator('#remove-dialog [data-close]').click();expect((await app.api()).transfers.find(t=>t.id===parent.id).pinned).toBe(true);
-    await page.locator('#torrent-more').click();await page.locator('#torrent-pin').click();await page.locator('#remove-form button[type=submit]').click();
+    await page.locator('#torrent-pin').click();await page.locator('#remove-form button[type=submit]').click();
     await expect(page).toHaveURL(/#\/library$/);await expect.poll(async()=>(await app.api()).transfers.length).toBe(0);
   }finally{await cleanup(root,app);}
 });
@@ -136,7 +139,7 @@ test('Read own post keeps nested catalog provenance and removal returns to previ
     await page.getByRole('link',{name:'Nested model',exact:true}).click();await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Download');
     await page.reload();await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Download');expect((await app.api()).transfers).toHaveLength(1);
     await page.locator('#own-reader-toggle').click();await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Pause');
-    await page.locator('#own-reader-more').click();await page.locator('#own-reader-remove').click();await page.locator('#remove-form button[type=submit]').click();
+    await page.locator('#own-reader-remove').click();await page.locator('#remove-form button[type=submit]').click();
     await expect(page.locator('#own-reader-toggle')).toHaveAccessibleName('Download');await expect(page).toHaveURL(new RegExp('/torrent/'+parent.id+'/torrent/'+child.id+'$'));
     expect((await app.api()).transfers).toHaveLength(1);expect(await app.api('/api/publishing',{action:'get_post',id})).toEqual(before);
   }finally{await cleanup(root,app);}
