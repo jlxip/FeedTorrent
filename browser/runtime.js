@@ -114,6 +114,7 @@ export class BrowserApp {
   case 'reveal':if(c.file===null)throw Error('Choose a file in Contents to download it');await this.download(await this.transfers.file(c.id,c.file),this.transfers.view(this.transfers.record(c.id)).files[c.file].name.split('/').at(-1));return {ok:true};
   case 'reveal_entry':await this.download(await this.transfers.file(c.catalog,c.index),this.transfers.view(this.transfers.record(c.catalog)).files[c.index].name.split('/').at(-1));return {ok:true};
   case 'configure':return this.core({kind:'configure',settings:c.settings});
+  case 'set_publisher_name':return this.core({kind:'set_publisher_name',key:c.key,name:c.name});
   case 'set_image_preferences':return this.core({kind:'preferences',update:c.update});
   case 'organize_post':return this.core({kind:'organize',revision:c.revision,key:c.key,action:c.action,parent:c.parent??null,before:c.before??null});
   case 'preview_removal':await this.reconcile();await this.scanCatalogs();return this.storage.wasm({op:'app_preview_removal',target:c.target,transfers:this.transferViews()});

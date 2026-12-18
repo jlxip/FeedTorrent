@@ -7,7 +7,12 @@ const parent=resolve('.runtime/tests');mkdirSync(parent,{recursive:true});
 export const runRoot=process.env.FEEDTORRENT_TEST_RUN_DIR?resolve(process.env.FEEDTORRENT_TEST_RUN_DIR):mkdtempSync(join(parent,'run-'));
 mkdirSync(runRoot,{recursive:true});process.env.FEEDTORRENT_TEST_RUN_DIR=runRoot;
 export function evidencePath(name=''){const dir=join(runRoot,'evidence');mkdirSync(dir,{recursive:true});return join(dir,name);}
-export const isolatedUIFiles=['version.spec.ts','publication-status.spec.ts','dates.spec.ts'];
+const ciIsolatedUIFiles = ['version.spec.ts', 'publication-status.spec.ts', 'dates.spec.ts'];
+export const isolatedUIFiles = process.env.GITHUB_ACTIONS === 'true' ? ciIsolatedUIFiles : [
+  ...ciIsolatedUIFiles, 'actions.spec.ts', 'basecoat.spec.ts',
+  'library-detail.spec.ts', 'library-posts.spec.ts', 'library-touch.spec.ts',
+  'peers.spec.ts', 'post-version.spec.ts', 'reader-settings.spec.ts', 'reader-touch.spec.ts', 'sidebar.spec.ts',
+];
 const started=performance.now(),sha=b=>createHash('sha256').update(b).digest('hex');
 export function sourceHash(directory='.'){
  const base=resolve(directory),parent=resolve(base,'..');let files=[];

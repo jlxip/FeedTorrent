@@ -8,10 +8,11 @@ export default defineConfig({
   fullyParallel: process.env.FEEDTORRENT_UI_POOL === 'isolated',
   timeout: 180000,
   expect: { timeout: 60000 },
-  workers: process.env.FEEDTORRENT_UI_POOL === 'isolated' ? 2 : 1,
+  workers: process.env.FEEDTORRENT_UI_POOL === 'isolated' ? Number(process.env.FEEDTORRENT_ISOLATED_UI_JOBS ?? 2) : 1,
   retries: 0,
   outputDir: join(runRoot, `${process.env.FEEDTORRENT_UI_POOL || 'serial'}-artifacts`),
-  reporter: [["list"], ["json", { outputFile: join(runRoot, `${process.env.FEEDTORRENT_UI_POOL || 'serial'}-results.json`) }]],
+  reporter: [["list"], ["json", { outputFile: join(runRoot, `${process.env.FEEDTORRENT_UI_POOL || 'serial'}-results.json`) }],
+    ...(process.env.FEEDTORRENT_VALIDATION_JOURNAL ? [["./scripts/validation-ui-reporter.mjs"] as [string]] : [])],
   use: { trace: "retain-on-failure" },
   projects: [
     { name: "chrome", use: { browserName: "chromium", channel: "chrome" } },

@@ -1,4 +1,4 @@
-const preferences=['themeMode','newsHideRead','postTreeFolded','feedTreeFolded','postArchiveOpen','feedArchiveOpen'];
+const preferences=['themeMode','newsHideRead','postTreeFolded','feedTreeFolded','postArchiveOpen','feedArchiveOpen','publisherViews'];
 function deleteDatabase(){return new Promise((resolve,reject)=>{const request=indexedDB.deleteDatabase('feedtorrent-browser');request.onsuccess=()=>resolve();request.onerror=()=>reject(request.error);request.onblocked=()=>reject(Error('Close other FeedTorrent tabs and retry the reset.'));});}
 export function registerFullReset(app,notice){let running;let requested=false;
  const reset=()=>{if(running)return running;requested=true;

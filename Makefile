@@ -20,8 +20,8 @@ all: build
 .PHONY: browser test-browser runweb webrun web-assets client-web
 client-web: $(NPM_READY) root
 	node dev/scripts/client.mjs
-web: $(NPM_READY) root
-	node dev/scripts/browser.mjs
+web: web-assets
+	node dev/scripts/browser.mjs --assets-prepared
 	$(MAKE) client-web
 browser: web
 runweb: web
@@ -73,7 +73,8 @@ test-deps: $(NPM_READY)
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/test-deps.sh
 
 test: test-ports
-	$(MAKE) test-unit test-integration-body test-build test-platform host-wasm host-ui host-browser
+	@case " $(MAKECMDGOALS) $(.TARGETS) " in *" check "*) wasm=;; *) wasm=host-wasm;; esac; \
+	  $(MAKE) test-unit test-integration-body test-build test-platform $$wasm host-ui host-browser
 test-native: test-ports
 	$(MAKE) test-unit test-integration-body test-build test-platform
 # CI consumers receive the audited executable before compiling unit tests/examples.
@@ -95,16 +96,22 @@ test-build: $(NPM_READY) root
 	node dev/tests/make-entry.mjs
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
-	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
+	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
 test-integration: test-ports
-	$(MAKE) test-integration-body
+	@if $(VALIDATION_CHECKOUT); then \
+	  FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" FEEDTORRENT_VALIDATION_NATIVE_JOBS="$(NATIVE_TEST_JOBS)" node dev/scripts/validate.mjs --capture-native -- $(NATIVE_SUITES); \
+	else $(MAKE) test-integration-body; fi
 test-integration-body: build test-deps
 	$(NATIVE_TEST) --validate -- $(NATIVE_SUITES)
 	cargo build --locked --release -p feedtorrent-libtorrent -p feedtorrent-pubsub-udp --examples
 	$(NATIVE_TEST) -- $(NATIVE_SUITES)
 test-platform: build test-deps
 	@if [ "$$(uname -s)" = OpenBSD ]; then node dev/tests/desktop.mjs; fi
-test-ui: build test-deps web
+test-ui:
+	@if $(VALIDATION_CHECKOUT) && [ "$$(uname -s)" != OpenBSD ]; then \
+	  FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" node dev/scripts/validate.mjs --capture-ui -- $(UI_ARGS); \
+	else $(MAKE) test-ui-raw; fi
+test-ui-raw: build test-deps web
 	$(UI_TEST) $(UI_ARGS)
 
 check: test-ports
@@ -122,14 +129,28 @@ check-wasm: root
 # Default suites follow the host's capabilities; explicit targets remain available.
 host-wasm: root
 	@if [ "$$(uname -s)" != OpenBSD ]; then $(WASM_CHECK); fi
-host-ui: build test-deps
-	@if [ "$$(uname -s)" != OpenBSD ]; then $(MAKE) web && $(UI_TEST) $(UI_ARGS); fi
+host-web: build test-deps
+	@if [ "$$(uname -s)" != OpenBSD ]; then $(MAKE) web; fi
+host-ui: host-web
+	@if [ "$$(uname -s)" != OpenBSD ]; then $(UI_TEST) $(UI_ARGS); fi
 
 test-safari: build test-deps
 	node dev/tests/safari.mjs
 clean: root
 	rm -rf -- target web/dist
 
-.PHONY: host-browser
-host-browser: build test-deps
-	@if [ "$$(uname -s)" != OpenBSD ]; then $(MAKE) web && $(BROWSER_TEST); fi
+.PHONY: host-web host-browser validate validate-status validation-examples test-ui-raw
+host-browser: host-web
+	@if [ "$$(uname -s)" != OpenBSD ]; then $(BROWSER_TEST); fi
+
+validation-examples: native-deps
+	cargo build --locked --release -p feedtorrent-libtorrent -p feedtorrent-pubsub-udp --examples
+
+VALIDATION_MAKE = $(MAKE)
+VALIDATION_CHECKOUT = [ -z "$$CI$$FEEDTORRENT_TEST_BINARY$$FEEDTORRENT_TEST_RUN_DIR$$FEEDTORRENT_VALIDATION_JOURNAL" ] && [ -f dev/scripts/validate.mjs ] && [ "$$(git rev-parse --show-toplevel 2>/dev/null)" = "$$(pwd -P)" ]
+
+validate:
+	FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" node dev/scripts/validate.mjs $(VALIDATE_ARGS)
+
+validate-status:
+	FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" node dev/scripts/validate.mjs --status $(VALIDATE_ARGS)

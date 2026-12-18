@@ -1,3 +1,4 @@
+import {openPublisher,publisherPresentation,setPublisherView,type Publisher} from './publisher.js';
 import {sameReadingLocation} from './post-version.js';
 import {action as setAction,icon} from './actions.js';
 import type {Command,PostConfig,PostMode,Snapshot} from './types.js';
@@ -68,12 +69,25 @@ export class ReaderHistory {
 export class Reader {
   readonly body=node('div','','reader-body');
   private dateRow=node('div','','reader-dates');
+  private publisherRow=node('span','By ','reader-publisher');
+  private publisherLabel=document.createElement('button');
+  private publisherToggle=document.createElement('button');
   readonly crumbs=node('nav','','breadcrumb reader-breadcrumb');
   private contents=node('section','','reader-contents');
   private list=node('div','','reader-entries');
   private empty=node('div','','empty');
   private rows=new Map<string,HTMLElement>();private bodySignature='';private hasBody=false;private images:ImagePanel|null=null;
   constructor(readonly root:HTMLElement,private prefix:string){
+    this.publisherLabel.type='button';
+    this.publisherLabel.dir='auto';
+    this.publisherLabel.className='publisher-label';
+    this.publisherLabel.id=prefix+'-publisher-label';
+    this.publisherToggle.type='button';
+    this.publisherToggle.className='btn publisher-toggle';
+    this.publisherToggle.dataset.variant='ghost';
+    this.publisherToggle.id=prefix+'-publisher-toggle';
+    this.publisherRow.dataset.actionHold='';
+    this.publisherRow.append(this.publisherLabel,this.publisherToggle);
     this.crumbs.setAttribute('aria-label','Page');
     this.contents.append(node('h3','Contents'),this.list);
     const header=node('header');header.append(node('h3','No items'));this.empty.append(header);this.empty.setAttribute('role','status');
@@ -88,22 +102,42 @@ export class Reader {
       else{const a=document.createElement('a');a.id=`${this.prefix}-crumb-${i}`;a.href=c.href;a.textContent=c.name;a.onclick=e=>{if(plainClick(e)&&prepare?.(c.href)===true)e.preventDefault();};li.append(a);}ol.append(li);
     });this.crumbs.append(ol);
   }
-  dates(value:ReaderDates|null|undefined){
+  private drawPublisher(publisher:Publisher|null) {
+    if(!publisher){
+      this.publisherRow.remove();
+      return;
+    }
+    if(this.publisherRow.parentNode!==this.dateRow)this.dateRow.prepend(this.publisherRow);
+    const presentation=publisherPresentation(publisher);
+    if(this.publisherLabel.textContent!==presentation.text)this.publisherLabel.textContent=presentation.text;
+    this.publisherLabel.onclick=()=>openPublisher(publisher);
+    setAction(this.publisherToggle,presentation.icon,presentation.label);
+    this.publisherToggle.onclick=()=>{
+      setPublisherView(publisher.key,presentation.next);
+      this.drawPublisher(publisher);
+    };
+  }
+  dates(value:ReaderDates|null|undefined, publisher:Publisher|null=null){
     // These are author-declared dates; formatting always uses the reader's local zone.
     const valid=(n:number|null|undefined)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0&&n<=253402300799;
     const created=valid(value?.created_at)?value!.created_at!:null,updated=valid(value?.updated_at)?value!.updated_at!:null;
     const formatter=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
-    const signature=JSON.stringify([created,updated,!!value?.last_published,Intl.DateTimeFormat().resolvedOptions().timeZone]);
-    this.root.insertBefore(this.dateRow,this.body);
+    const signature=JSON.stringify([created,updated,!!value?.last_published,!!publisher,Intl.DateTimeFormat().resolvedOptions().timeZone]);
+    if(this.dateRow.nextSibling!==this.body)this.root.insertBefore(this.dateRow,this.body);
+    this.drawPublisher(publisher);
     if(this.dateRow.dataset.signature===signature)return;this.dateRow.dataset.signature=signature;
-    this.dateRow.replaceChildren();this.dateRow.hidden=created===null&&updated===null&&!value?.last_published;
+    const hasDates=created!==null||updated!==null||!!value?.last_published;
+    while(this.dateRow.lastChild && this.dateRow.lastChild!==this.publisherRow)this.dateRow.lastChild.remove();
+    this.dateRow.hidden=!hasDates&&!publisher;
+    const separator=()=>{const dot=node('span','·');dot.setAttribute('aria-hidden','true');this.dateRow.append(dot);};
+    if(publisher && hasDates)separator();
     const field=(label:string,seconds:number|null)=>{const group=node('span');group.append(node('span',label+' '));
       if(seconds===null)group.append(node('span','unknown'));
       else {const time=document.createElement('time');time.dateTime=new Date(seconds*1000).toISOString();time.textContent=formatter.format(new Date(seconds*1000));group.append(time);}
       this.dateRow.append(group);
     };
-    if(!this.dateRow.hidden){field('Created',created);
-      if((updated!==null||value?.last_published)&&(created===null||updated!==created)){const dot=node('span','·');dot.setAttribute('aria-hidden','true');this.dateRow.append(dot);field('Updated',updated);}
+    if(hasDates){field('Created',created);
+      if((updated!==null||value?.last_published)&&(created===null||updated!==created)){separator();field('Updated',updated);}
       if(value?.last_published){const badge=node('span','Last published version','badge');badge.dataset.variant='secondary';this.dateRow.append(badge);}
     }
   }

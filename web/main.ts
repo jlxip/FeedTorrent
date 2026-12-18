@@ -1,3 +1,4 @@
+import {initPublisherDialog,setPublisherView} from './publisher.js';
 import {execute, events, capabilities, initialize,services} from './services.js';
 import {renderCapabilities} from './capabilities.js';
 import {initialPostRoute} from './initial-post.js';
@@ -151,7 +152,20 @@ async function send(c: Command) {
     throw Error("Server disconnected. Restart FeedTorrent to reconnect.");
   return execute({kind:'command',command:c});
 }
-async function command(c:Command){const result=await send(c);await sync();return result;}
+let pageLifetime = new AbortController();
+window.addEventListener('pagehide', () => pageLifetime.abort());
+window.addEventListener('pageshow', () => {
+  if (pageLifetime.signal.aborted) pageLifetime = new AbortController();
+});
+async function command(c: Command) {
+  const {signal} = pageLifetime;
+  const result = await send(c);
+  if (!signal.aborted) {
+    try { await sync(signal); }
+    catch (error) { if (!signal.aborted) throw error; }
+  }
+  return result;
+}
 let removalTarget:RemovalTarget|null=null,removalPreview:RemovalPreview|null=null,removalRequest=0,removalBusy=false;
 function rootName(root:string){const [kind,id]=root.split(':');return kind==='own'?state?.publishing.posts.find(p=>p.id===id)?.title||'Post':state?.posts.find(p=>p.id===id)?.name||'Post';}
 async function refreshRemoval(){
@@ -204,6 +218,11 @@ const organizationUI = new OrganizationUI(async c => {
   catch (error) { await sync().catch(() => {}); throw error; }
 },async (id,revision)=>{await publishingUI.removePost(id,()=>command({type:'delete_post',post_kind:'own',id,revision}));await sync();},id=>readerSettingsRemoved(id));
 initReaderSettings({call:c=>command(c),remove:(id,trigger)=>organizationUI.openRemove('followed:'+id,trigger)});
+initPublisherDialog(async command=>{
+  await send(command);
+  setPublisherView(command.key,null);
+  await sync();
+});
 const creationUI=new CreationUI();
 async function action(c: Command) {
   try {
@@ -263,8 +282,10 @@ function render() {
   creationUI.render(state,connected);
   readerSettingsState(state,connected);
 }
-async function sync() {
-  state = await execute<Snapshot>({kind:'snapshot'});
+async function sync(signal?: AbortSignal) {
+  const snapshot = await execute<Snapshot>({kind:'snapshot'}, signal);
+  if (signal?.aborted) return;
+  state = snapshot;
   connected = true;
   render();
 }

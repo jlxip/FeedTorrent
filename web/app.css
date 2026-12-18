@@ -345,6 +345,10 @@ body > footer {display:flex;justify-content:space-between;gap:16px;flex-wrap:wra
 
 .reader-dates {display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;max-width:720px;margin:8px 0 16px;color:var(--muted-foreground);font-size:12px;line-height:1.6;}
 .reader-dates>span {display:inline-flex;flex-wrap:wrap;gap:4px;}
+.reader-dates>.reader-publisher {min-width:0;max-width:100%;display:block;}
+.reader-publisher .publisher-label {font:inherit;color:inherit;text-decoration:underline;text-underline-offset:2px;max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:start;vertical-align:baseline;display:inline;margin:0;padding:0;}
+.reader-publisher .btn.publisher-toggle {width:24px;min-width:24px;height:24px;margin-inline-start:4px;vertical-align:middle;}
+@media (pointer:coarse) {.reader-publisher .btn.publisher-toggle {width:44px;min-width:44px;height:44px;}}
 .reader-dates .badge {font-size:11px;white-space:normal;}
 
 .creation-options {display:flex;gap:24px;flex-wrap:wrap;margin-bottom:18px;}

@@ -1,3 +1,4 @@
+import {publisher} from './publisher.js';
 import {capabilities} from './services.js';
 import {SourcePreview} from './source-preview.js';
 import {navigateFromMagnet} from './magnet-url.js';
@@ -289,7 +290,7 @@ export class PostsUI {
       this.reader.content(location.hash,null);this.reader.entries([],false);this.reader.breadcrumbs([]);$<HTMLDetailsElement>('post-history').open=false;
     }
     const f=this.post();
-    if(!f){this.version.update(null,connected);this.content.leave();this.reader.content('unavailable',null);this.reader.breadcrumbs([]);this.reader.header.update({title:state?.ready?'Post unavailable':'Post',connected,noTorrent:!!state?.ready,status:'Loading…'});this.reader.entries([],!!state);$('post-new-version').hidden=true;return;}
+    if(!f){this.reader.dates(null);this.version.update(null,connected);this.content.leave();this.reader.content('unavailable',null);this.reader.breadcrumbs([]);this.reader.header.update({title:state?.ready?'Post unavailable':'Post',connected,noTorrent:!!state?.ready,status:'Loading…'});this.reader.entries([],!!state);$('post-new-version').hidden=true;return;}
     $('post-title').textContent=f.name;
     const target=route[3]||this.catalogId||this.position.saved()?.catalog||f.available||f.head||'';
     if(target!==this.catalogId){this.catalogId=target;this.signature='';this.bodyLoaded=false;this.body=null;this.page=null;this.readKey='';}
@@ -313,7 +314,12 @@ export class PostsUI {
       const catalog=f.catalogs.find(c=>c.id===nested.id);
       const crumbs=this.trail.length?[...this.trail]:[{name:f.name,href:`#/posts/${f.id}/${target}`}],parts=location.hash.split('/');
       for(let i=4;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i])&&!crumbs.some(c=>c.href===parts.slice(0,i+1).join('/')))crumbs.push({name:state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:parts.slice(0,i+1).join('/')});
-      this.content.render({id:nested.id,parent:nested.parent,post:this.postId,state,connected,crumbs,position:this.position,source:f.name,info:this.version.text,catalogState:catalog?.state,otherApproval:latest?.id!==nested.id?this.otherApproval(latest?.id):undefined,error:catalog?.error||latest?.error||f.error||state?.post_error,link:href=>this.version.href(href),historyLink:id=>withQuery('#/library/'+id,new URLSearchParams({post:f.id})),entryDownload:f.catalogs.some(c=>c.id===nested.id)?e=>this.downloadContent(e.infohash!,{type:'download_entry',post:f.id,catalog:nested.id,index:e.index}):undefined,shown:async data=>{
+      this.content.render({id:nested.id,parent:nested.parent,post:this.postId,state,publisher:data=>{
+        if(catalog?.foreign_post)return null;
+        if(data?.kind!=='catalog' || !c || c.foreign_post)return null;
+        if(data.catalog_magnet && data.catalog_magnet!==f.magnet)return null;
+        return publisher(this.state,f.magnet);
+      },connected,crumbs,position:this.position,source:f.name,info:this.version.text,catalogState:catalog?.state,otherApproval:latest?.id!==nested.id?this.otherApproval(latest?.id):undefined,error:catalog?.error||latest?.error||f.error||state?.post_error,link:href=>this.version.href(href),historyLink:id=>withQuery('#/library/'+id,new URLSearchParams({post:f.id})),entryDownload:f.catalogs.some(c=>c.id===nested.id)?e=>this.downloadContent(e.infohash!,{type:'download_entry',post:f.id,catalog:nested.id,index:e.index}):undefined,shown:async data=>{
         const catalog=f.catalogs.find(c=>c.id===data.id),key=f.id+'/'+data.id;
         if(data.kind==='catalog'&&catalog&&this.readKey!==key)this.markRead(f.id,data.id,null);
       },download:async data=>{
@@ -367,7 +373,7 @@ export class PostsUI {
       error:f?.error||this.state?.post_error||c?.error||latest?.error||this.readError,source:f?.name,info:f?`${{current_catalog:'Follow new',mirror_catalogs:'Mirror old',latest_recursive_mirror:'Latest recursive mirror',mirror_all:'Full recursive mirror'}[f.mode]} · ${age} · ${this.version.text}`:'',action:cmd=>this.host.call(cmd),remove:()=>this.host.remove(this.catalogId),
       download:!t&&f&&this.catalogId?()=>this.host.call({type:'open_catalog',post:f.id,id:this.catalogId}):undefined});
     this.reader.breadcrumbs(this.trail,href=>{const index=this.trail.findIndex(c=>c.href===href);if(index>=0)this.pendingTrail=this.trail.slice(0,index+1);});
-    this.reader.dates(page);
+    this.reader.dates(page,publisher(this.state,(page?.catalog??c)?.foreign_post?undefined:f?.magnet));
     this.reader.content(`${this.postId}/${this.catalogId}`,this.body,target=>{
       if(target.startsWith('magnet:'))return ()=>void this.host.openMagnet(target);
       return ()=>void this.relative(target);

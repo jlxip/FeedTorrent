@@ -41,6 +41,7 @@ test('Library reads verified Markdown and ordinary files through the common view
     await page.locator('body > header h1').click();
     await page.locator('#torrent-toggle').click();await expect(page.locator('#torrent-toggle')).toHaveAttribute('aria-label','Resume');
     await page.reload();await expect(page.locator('#library-reader .reader-body')).toContainText('A verified page.');
+    await expect(page.locator('#torrent-toggle')).toHaveAttribute('aria-label','Resume');
     await page.locator('#library-back').click();await page.locator('#library-open-'+plain.id).click();
     await expect(page.locator('#library-reader .reader-body')).toBeHidden();await expect(page.locator('#library-reader .reader-row')).toHaveCount(1);
     for(const width of[1280,320])for(const theme of['light','dark'] as const){await page.setViewportSize({width,height:740});await page.emulateMedia({colorScheme:theme});await expect.poll(()=>page.locator('html').evaluate(e=>e.classList.contains('dark'))).toBe(theme==='dark');expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);await page.screenshot({path:info.outputPath(`common-${width}-${theme}.png`),animations:'disabled'});}

@@ -1,3 +1,4 @@
+import {publisher} from './publisher.js';
 import {execute,download,type PublishingCommand} from './services.js';
 import {settingsButton} from './reader.js';
 import {ownImages} from './images.js';
@@ -81,6 +82,7 @@ export class PublishingUI {
   private current = 0;
   private trail: number[] = [];
   private reading = false;
+  private pendingEdit:{route:string}|null=null;
   private loading = "";
   private ownIdentity=$("own-heading").parentElement!;
   private ownHeadingRow=this.ownIdentity.parentElement!;
@@ -138,10 +140,18 @@ export class PublishingUI {
     fileMenu($('own-add-files'),files=>void this.importFiles(files));
     $("own-toggle").onclick = async () => {
       if(!this.reading){location.hash=this.readHref(this.current);return;}
-      const id=this.id,route=location.hash;const control=$<HTMLButtonElement>('own-toggle');control.disabled=true;
-      try{await this.host.call({type:'prepare_post_edit',id});if(this.id===id&&location.hash===route)location.hash=`#/own/${id}`;}
-      catch(error){if(this.id===id)this.error(error);}
-      finally{control.disabled=false;}
+      const id=this.id,edit={route:location.hash};
+      this.pendingEdit=edit;
+      this.render(this.state,this.connected);
+      try{
+        await this.host.call({type:'prepare_post_edit',id});
+        if(this.pendingEdit===edit&&this.id===id&&location.hash===edit.route)location.hash=`#/own/${id}`;
+      }catch(error){
+        if(this.pendingEdit!==edit)return;
+        this.pendingEdit=null;
+        this.render(this.state,this.connected);
+        this.error(error);
+      }
     };
     $("own-copy").onclick = async () => {
       try {
@@ -556,7 +566,7 @@ export class PublishingUI {
     }
     this.content.leave();this.reader.breadcrumbs(trail,href=>this.position.back(href));this.reader.header.update({title:p.title||'Page',id:this.id,connected:this.connected,noTorrent:true,source:'Current draft'});
     const published=this.publishedDates.get(this.id),hasPublished=!!published&&Object.hasOwn(published.dates,String(p.id));
-    this.reader.dates(hasPublished?{...published!.dates[p.id],last_published:published!.differs||s.edits!==s.saved}:null);
+    this.reader.dates(hasPublished?{...published!.dates[p.id],last_published:published!.differs||s.edits!==s.saved}:null,publisher(this.state,this.post()?.magnet));
     const tree=this.bodyCache.get(p.body)||null;
     this.reader.content(`${this.id}/${p.id}`,tree,target=>{
       if(target.startsWith('magnet:'))return ()=>this.link(target);
@@ -596,6 +606,7 @@ export class PublishingUI {
       for(const id of this.sessions.keys())if(!state.publishing.posts.some(f=>f.id===id))this.forget(id);
       if(this.loading&&!state.publishing.posts.some(f=>f.id===this.loading))this.forget(this.loading);
     }
+    if(this.pendingEdit?.route!==location.hash)this.pendingEdit=null;
     const route = location.hash.split("/"),
       active = route[1] === "own";
     $("own-view").hidden = !active;
@@ -642,10 +653,7 @@ export class PublishingUI {
       ?session.draft.pages.find(p=>p.id===session.draft.root)?.title:f.title;
     $("own-heading").textContent = title || "Own post";
     this.indicator();
-    $("own-publish").toggleAttribute(
-      "disabled",
-      !connected || !f || !!f.restoration,
-    );
+    $<HTMLButtonElement>('own-toggle').disabled=!!this.pendingEdit;
     $("own-retry").hidden = !f?.operation || f.next_retry_at === null;
     const task=importing({kind:'own',id:this.id}),preparing=this.importPreparing.has(this.id)||!!f.restoration;
     action($('own-publish'),task||f?.operation!=null?'x':'arrow-up',task||f?.operation!=null?'Cancel':'Publish');
@@ -653,8 +661,10 @@ export class PublishingUI {
     for(const input of $('own-editor').querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input,textarea'))input.disabled=!!task||preparing||!session||!connected;
     for(const id of ['own-add-files','own-new-page'])$(id).toggleAttribute('disabled',!!task||preparing||!session||!connected);
     for(const input of $('own-entries').querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input,button,select'))if(task||preparing)input.disabled=true;
-    for (const id of ["own-retry", "own-publish"])
-      $<HTMLButtonElement>(id).disabled = !connected || !!f.restoration || (id==='own-publish'&&preparing&&!task);
+    const blocked=!connected||!!f.restoration;
+    $<HTMLButtonElement>('own-retry').disabled=blocked;
+    // Do not open a publication dialog for a route that Edit is about to leave.
+    $<HTMLButtonElement>('own-publish').disabled=blocked||(!task&&(preparing||!!this.pendingEdit&&f.operation==null));
     const problem = this.session()?.error || f.restoration?.error || state?.publishing.error || "";
     if ($("own-error").firstElementChild!.textContent !== problem) $("own-error").firstElementChild!.textContent = problem;
     $("own-error").hidden = !problem;

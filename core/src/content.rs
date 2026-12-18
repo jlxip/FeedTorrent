@@ -61,6 +61,12 @@ pub fn preview(data: &[u8], d: Description) -> Result<Value> {
     let ItemContent::Torrent(item) = bep49::inspect_item(data) else {
         bail!("Torrent reference unavailable")
     };
+    let catalog_magnet = Feed::from_metainfo(data).ok().and_then(|feed| {
+        feed.fields()
+            .source
+            .as_ref()
+            .map(feedtorrent_bep::bep46::format_magnet)
+    });
     let error = d.error;
     let has_body = d.files.iter().any(|f| body_file(&f.name, &d.name));
     let files: Vec<_> = d.files.iter().enumerate().filter(|(_, f)| !(body_file(&f.name, &d.name) || item.is_feed() && dates_file(&f.name,&d.name)))
@@ -68,7 +74,7 @@ pub fn preview(data: &[u8], d: Description) -> Result<Value> {
     Ok(
         json!({"is_private":d.is_private,"id":d.id,"name":d.name,"total":d.total,"kind":if item.is_feed(){"catalog"}else{"torrent"},
         "created_at":if item.is_feed(){None}else{d.creation_date},"updated_at":null,"files":files,"entries":[],"count":0,"offset":0,"body":null,
-        "body_state":if has_body{"pending"}else{"absent"},"body_error":"","error":error}),
+        "body_state":if has_body{"pending"}else{"absent"},"body_error":"","error":error,"catalog_magnet":catalog_magnet}),
     )
 }
 
@@ -271,6 +277,11 @@ impl Reader<'_> {
         });
         value["files"]=json!(t.files.iter().enumerate().filter(|(_,f)|!(body_file(&f.name,&t.name) || catalog.is_some() && dates_file(&f.name,&t.name))).map(|(index,f)|json!({"index":index,"name":f.name,"length":f.length,"verified":f.verified,"ready":f.ready})).collect::<Vec<_>>());
         if let Some(catalog) = catalog.as_ref() {
+            value["catalog_magnet"] = json!(catalog
+                .fields()
+                .source
+                .as_ref()
+                .map(feedtorrent_bep::bep46::format_magnet));
             let items: Vec<_> = catalog.items().collect();
             value["count"] = json!(items.len());
             value["offset"] = json!(offset);

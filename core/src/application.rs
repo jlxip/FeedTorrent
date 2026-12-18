@@ -20,6 +20,8 @@ pub struct State {
     pub organization: organization::Organization,
     pub retention: retention::Graph,
     pub image_preferences: images::Preferences,
+    #[serde(default)]
+    pub publisher_names: crate::publisher_names::Names,
     pub settings: Settings,
     #[serde(default)]
     pub recovery_assets: BTreeMap<u64, Value>,
@@ -39,6 +41,7 @@ impl State {
             organization: organization::Organization::default(),
             retention: retention::Graph::default(),
             image_preferences: images::Preferences::default(),
+            publisher_names: Default::default(),
             settings: Settings::web(),
             recovery_assets: BTreeMap::new(),
             renewals: BTreeMap::new(),
@@ -83,7 +86,7 @@ impl State {
     }
 
     pub fn view(&self) -> Value {
-        json!({"publishing":publishing::view(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
+        json!({"publishing":publishing::view(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"publisher_names":self.publisher_names.effective(),"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
     }
     pub fn job(&self, id: &str, operation: u64, remote: Option<Value>) -> Result<Value> {
         let f = self.library.posts.get(id).context("Own post not found")?;
@@ -368,6 +371,10 @@ impl State {
                     .change(&revision, &key, &action, parent, before)?;
                 json!({"ok":true})
             }
+            Request::SetPublisherName { key, name } => {
+                state.publisher_names.set(&key, &name)?;
+                json!({"ok":true})
+            }
             Request::Preferences { update } => {
                 state.image_preferences.update(update)?;
                 json!({"ok":true})
@@ -593,6 +600,10 @@ pub enum Request {
         action: String,
         parent: Option<String>,
         before: Option<String>,
+    },
+    SetPublisherName {
+        key: String,
+        name: String,
     },
     Preferences {
         update: images::Update,

@@ -1,3 +1,4 @@
+import type {Publisher} from './publisher.js';
 import {capabilities} from './services.js';
 import {routeParts,withQuery,torrentLink} from './post-version.js';
 import {action} from './actions.js';
@@ -174,6 +175,7 @@ export const torrentRoute=()=>{
   return {id:parts[at+1],parent:parts.slice(0,at).reverse().find(p=>/^[0-9a-f]{40}$/.test(p)),base:parts.slice(0,at).join('/')};
 };
 export interface PageOptions {
+  publisher?:(data:ContentData|null)=>Publisher|null;
   id:string;parent?:string;post?:string;state:Snapshot|null;connected:boolean;crumbs:Crumb[];position?:ReaderHistory;info?:string;catalogState?:string;otherApproval?:string;error?:string;link?:(href:string)=>string;historyLink?:(id:string)=>string;
   load?:(offset:number)=>Promise<ContentData>;download?:(data:ContentData)=>Promise<unknown>;signature?:string;source?:string;shown?:(data:ContentData)=>Promise<unknown>;entryDownload?:(entry:PostEntry)=>Promise<unknown>;
 }
@@ -212,7 +214,7 @@ export class ContentPage {
     const download=d&&(!d.error)&&(o.download||d.source||d.source_uri)?()=>o.download?o.download(d):this.download(o.id,d.source?{type:'add_torrent',data:d.source}:{type:'add_magnet',uri:d.source_uri!},o.parent||o.id):undefined;
     this.reader.header.update({is_private:d?.is_private,title,id:o.id,t,status,otherApproval:o.otherApproval,connected:o.connected,total:d?.total,error:this.error||d?.error||o.error,source:o.source,info:o.info,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
     this.reader.breadcrumbs([...o.crumbs,{name:title,href:o.link?.(location.hash)||location.hash}],href=>o.position?.back(href));
-    this.reader.dates(d);
+    this.reader.dates(d,o.publisher?.(d));
     this.reader.content(`${o.id}/${d?.body_state}`,d?.body||null,target=>()=>void this.relative(target),torrentImages(o.id,o.post,o.state));
     const bodyStatus=o.connected&&d?.body_state==='pending'?'Markdown is not downloaded and verified.':'';
     if(this.bodyStatus.textContent!==bodyStatus)this.bodyStatus.textContent=bodyStatus;

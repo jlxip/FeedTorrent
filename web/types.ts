@@ -61,6 +61,7 @@ export interface Snapshot {
   dht_gateway?: {running:boolean;listen:string;error:string};
   library_posts:LibraryPost[];
   image_preferences:ImagePreferences;
+  publisher_names:Record<string,string>;
   cleanup:Cleanup[];
   publishing:PublishingState;
   organization: {revision:string; nodes:OrganizationNode[]; error:string};
@@ -84,9 +85,9 @@ export interface ContentData {
   id:string;name?:string;total:number|null;kind:string;files:ContentFile[];entries:PostEntry[];
   count:number;offset:number;body:import('./markdown.js').MarkdownNode|null;
   body_state:'metadata'|'absent'|'pending'|'ready'|'error';body_error:string;error:string;
-  source?:number[];source_uri?:string;source_index?:number;previous?:string|null;archive?:string|null;
+  source?:number[];source_uri?:string;source_index?:number;catalog_magnet?:string|null;previous?:string|null;archive?:string|null;
 }
-export type Command = {type:'prepare_post_edit';id:string}|{type:'take_initial_post'}|{type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
+export type Command = {type:'set_publisher_name';key:string;name:string}|{type:'prepare_post_edit';id:string}|{type:'take_initial_post'}|{type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
   type: 'add_magnet';
   uri: string;
   origin?:SourceOrigin

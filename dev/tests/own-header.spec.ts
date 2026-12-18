@@ -16,6 +16,9 @@ test('own draft uses the common reader layout and preserves author controls acro
   await pub({action:'save_draft',id,revision:1,draft:{root:7,pages:[{id:7,title:'Notes',body:'Root body',entries:[{kind:'page',page:8}]},{id:8,title:longTitle,body:'Nested body',entries:[{kind:'torrent',name:'Payload',data:[...bytes]}]}]}});
   const state:any=await wait(async()=>{const s=await app.api();return s.publishing.posts.some(p=>p.id===id)&&s},'header snapshot');
   const own=state.publishing.posts.find((p:any)=>p.id===id);Object.assign(own,{state:'Published',phase:'Published',sequence:'0',published_sequence:'0',published_revision:own.revision});
+  const key=own.magnet.match(/urn:btpk:([0-9a-f]{64})/)[1];
+  const shortened=key.slice(0,12)+'…'+key.slice(-8);
+  const publisher=page.locator('#own-preview .reader-publisher');
   const calls:any[]=[];
   await context.addInitScript(()=>{
    (window as any).sources=[];(window as any).EventSource=class extends EventTarget{close(){}constructor(){super();(window as any).sources.push(this)}};
@@ -46,19 +49,26 @@ test('own draft uses the common reader layout and preserves author controls acro
     await page.screenshot({path:info.outputPath(`${label}-${width}.png`),animations:'disabled'});
    }
   }
-  await page.goto(app.url+'/#/own/'+id+'/read/7');await expect(heading).toHaveText('Notes');await expect(page.locator('#own-preview .reader-dates time')).toHaveCount(2);await layout('root');
+  await page.goto(app.url+'/#/own/'+id+'/read/7');await expect(heading).toHaveText('Notes');await expect(page.locator('#own-preview .reader-dates time')).toHaveCount(2);
+  const publisherToggle=publisher.locator('.publisher-toggle');
+  await expect(publisherToggle).toHaveAccessibleName('Show abbreviated public key');
+  await publisherToggle.focus();await publisherToggle.press('Enter');await expect(publisher).toHaveText('By '+shortened);
+  await emit();await expect(publisherToggle).toBeFocused();await expect(publisher).toHaveText('By '+shortened);
+  state.publisher_names[key]='Local publisher';await emit();
+  await expect(publisherToggle).toHaveAccessibleName('Show publisher name');
+  await publisherToggle.press('Enter');await expect(publisher).toHaveText('By Local publisher');await layout('root');
   await page.evaluate(()=>{const w=window as any;w.controls=['own-copy','own-toggle','own-retry','own-publish','own-indicator','own-info','own-settings'].map(id=>document.getElementById(id));w.moves=0;new MutationObserver(records=>{for(const r of records)for(const n of r.removedNodes)if(w.controls.some((c:Node)=>c&&(n===c||n.contains(c))))w.moves++}).observe(document.getElementById('own-view')!,{subtree:true,childList:true})});
   await page.locator('#own-preview .reader-action-icons #own-copy').click();await expect.poll(()=>page.evaluate(()=>(window as any).copied)).toBe(own.magnet);
   await emit();expect(await page.evaluate(()=>(window as any).moves)).toBe(0);
   await toggle.click();await expect(page.locator('#own-editor')).toBeVisible();await expect(page.locator('#own-view>.list-heading #own-top-actions')).toBeVisible();await toggle.click();await expect(page.locator('#own-preview .reader-actions #own-toggle')).toBeVisible();
   await page.locator('#own-indicator').hover();await expect(page.locator('#own-publication-help')).toContainText('Published Version 0');await heading.click();await expect(page.locator('#own-publication-help')).toBeHidden();
   await page.locator('#own-info').hover();await expect(page.locator('#own-post-help')).toBeVisible();await heading.click();await expect(page.locator('#own-post-help')).toBeHidden();
-  await page.locator('#own-preview').getByRole('link',{name:longTitle,exact:true}).click();await expect(heading).toHaveText(longTitle);await layout('nested-long');
+  await page.locator('#own-preview').getByRole('link',{name:longTitle,exact:true}).click();await expect(heading).toHaveText(longTitle);await expect(publisher).toHaveText('By Local publisher');await layout('nested-long');
   Object.assign(own,{state:'Publication pending',phase:'Retrying',operation:42,pending_revision:own.revision,pending_sequence:'1',next_retry_at:1794009600});await emit();await expect(actions.locator('#own-retry')).toBeVisible();await layout('pending-long',true);
   await actions.locator('#own-retry').click();expect(calls.some(c=>c.action==='retry_publication'&&c.operation===42)).toBe(true);await emit();await expect(actions.locator('#own-retry')).toBeEnabled();await emit();await expect(actions.locator('#own-retry')).toBeEnabled();
   await page.locator('#own-publish').click();expect(calls.some(c=>c.action==='cancel_publication'&&c.operation===42)).toBe(true);
   await toggle.click();await expect(page.locator('#own-editor-actions #own-retry')).toBeVisible();await expect(page.locator('#own-editor-actions #own-publish')).toBeVisible();await expect(page.locator('#own-title')).toHaveValue(longTitle);await page.locator('#own-body').fill('Current draft body');await toggle.click();await expect(page.locator('#own-preview .reader-body')).toHaveText('Current draft body');
-  await page.locator('#own-preview').getByRole('link',{name:'Payload',exact:true}).click();await expect(page).toHaveURL(new RegExp('/read/8/torrent/'+hash+'$'));await expect(heading).toHaveText('payload.txt');
+  await page.locator('#own-preview').getByRole('link',{name:'Payload',exact:true}).click();await expect(page).toHaveURL(new RegExp('/read/8/torrent/'+hash+'$'));await expect(heading).toHaveText('payload.txt');await expect(publisher).toHaveCount(0);
   await layout('nested-torrent',true);const activity=page.locator('#own-preview .content-sharing');await expect(activity).toBeVisible();await expect(activity.locator('.content-totals [role=status]')).toHaveText('Not downloaded');
   for(const width of[1280,900,320]){await page.setViewportSize({width,height:900});const {a,i}=await page.locator('#own-preview').evaluate(e=>{const box=(selector:string)=>{const r=e.querySelector(selector)!.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}};return {a:box('.content-sharing'),i:box('.content-identity')}});if(width>=1100){expect(a!.x).toBeGreaterThanOrEqual(i!.x+i!.width);expect(Math.abs(a!.y-i!.y)).toBeLessThan(1);}else expect(a!.y).toBeGreaterThanOrEqual(i!.y+i!.height);expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true)}
   const transfer={id:hash,name:'payload.txt',state:'Seeding',active:true,progress:1,verified:3,total:3,down:0,up:0,peers:0,held:false,approval_size:null,files:[{index:0,name:'payload.txt',length:3,verified:3,ready:true}],save_path:'/Downloads',kind:'content',post:null,error:'',warning:'',pinned:false,protected_by:[]};
@@ -91,7 +101,7 @@ test('own draft uses the common reader layout and preserves author controls acro
    });
    const ownGeometry=await geometry('#own-preview');
    await page.evaluate(route=>{location.hash=route},'#/library/'+hash);
-   await expect(page.locator('#library-reader .reader-row')).toHaveCount(1);
+   await expect(page.locator('#library-reader .reader-row')).toBeVisible();
    await expect(page.locator('#library-reader .peer-status')).toHaveText('No known peers');
    const commonGeometry=await geometry('#library-reader');
    await writeFile(info.outputPath(`geometry-${width}.json`),JSON.stringify({ownGeometry,commonGeometry},null,2));

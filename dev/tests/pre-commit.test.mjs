@@ -1,68 +1,180 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync,spawnSync} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,copyFile,access,rm,realpath} from 'node:fs/promises';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {mkdtemp, mkdir, writeFile, copyFile, readFile, rm, realpath} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {join, resolve} from 'node:path';
 
-const hook=resolve('.githooks/pre-commit');
-const localVariables=execFileSync('git',['rev-parse','--local-env-vars'],{encoding:'utf8'}).trim().split('\n');
-async function fixture(run){
-  const root=await realpath(await mkdtemp(join(tmpdir(),'feedtorrent-hook-')));
-  const env={...process.env};for(const name of localVariables)delete env[name];
-  const project=join(root,'project'),foreign=join(project,'.runtime/foreign'),gitDir=join(project,'.runtime/foreign.git');
-  const git=(args,cwd=project,extra={})=>execFileSync('git',args,{cwd,env:{...env,...extra},encoding:'utf8',stdio:['pipe','pipe','pipe']});
-  try{
-    await mkdir(project);git(['init','--quiet','--template=']);
-    await writeFile(join(project,'.gitignore'),'/.runtime/\n');await writeFile(join(project,'source.txt'),'original\n');
-    // All index setup belongs to disposable fixtures, never the user's index.
-    git(['add','--','.gitignore','source.txt']);
-    await mkdir(join(project,'.runtime/bin'),{recursive:true});
-    git(['init','--quiet','--template=','--separate-git-dir='+gitDir,foreign]);
-    await writeFile(join(foreign,'foreign.txt'),'foreign\n');git(['add','--','foreign.txt'],foreign);
-    const called=join(project,'.runtime/make-called');
-    await writeFile(join(project,'.runtime/bin/make'),`#!${process.execPath}
+const hook = resolve('.githooks/pre-commit');
+const localVariables = execFileSync('git', ['rev-parse', '--local-env-vars'], {encoding: 'utf8'}).trim().split('\n');
+
+async function fixture(run) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'feedtorrent-hook-')));
+  const env = {...process.env};
+  for (const name of localVariables) delete env[name];
+  const project = join(root, 'project');
+  const foreign = join(project, '.runtime/foreign'), gitDir = join(project, '.runtime/foreign.git');
+  const git = (args, cwd = project, extra = {}) => execFileSync('git', args, {
+    cwd, env: {...env, ...extra}, encoding: 'utf8', stdio: 'pipe',
+  });
+  const put = (file, value) => writeFile(join(project, file), value);
+  const called = join(project, '.runtime/make-called');
+  try {
+    await mkdir(project);
+    git(['init', '--quiet', '--template=']);
+    await mkdir(join(project, 'dev/scripts'), {recursive: true});
+    for (const file of ['validate', 'validation-inputs', 'validation-impact', 'validation-results', 'validation-environment', 'native', 'test-ports'])
+      await copyFile(`dev/scripts/${file}.mjs`, join(project, `dev/scripts/${file}.mjs`));
+    await put('dev/scripts/ui.mjs', 'console.log("[chrome] › fixture.spec.ts › sample");\n');
+    await put('.gitignore', '/.runtime/\n/dev/node_modules/\n');
+    await put('Makefile', 'ALL_NATIVE_SUITES = posts\n');
+    await put('source.txt', 'original\n');
+    await put('README.md', 'original\n');
+    git(['add', '.']);
+    const commit = () => git(['-c', 'user.name=FeedTorrent Test', '-c', 'user.email=tests@localhost',
+      '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture']);
+    commit();
+    await mkdir(join(project, 'dev/node_modules/playwright'), {recursive: true});
+    await put('dev/node_modules/playwright/cli.js', '');
+    await put('dev/node_modules/playwright/index.js', 'const browser={executablePath:()=>"/nonexistent"};module.exports={firefox:browser,webkit:browser};');
+    await mkdir(join(project, '.runtime/bin'), {recursive: true});
+    git(['init', '--quiet', '--template=', '--separate-git-dir=' + gitDir, foreign]);
+    await writeFile(join(foreign, 'foreign.txt'), 'foreign\n');
+    git(['add', 'foreign.txt'], foreign);
+    const fakeMake = join(project, '.runtime/bin/make');
+    await writeFile(fakeMake, `#!${process.execPath}
 const assert=require('node:assert/strict'),fs=require('node:fs'),cp=require('node:child_process');
-assert.deepEqual(process.argv.slice(2),['check','test']);
-// Real foreign Git operation: inherited .git/index fails because .git is a file.
+assert.deepEqual(process.argv.slice(2),['check-rust']);
 cp.execFileSync('git',['-C','.runtime/foreign','diff','--exit-code'],{stdio:'pipe'});
 assert.equal(cp.execFileSync('git',['-C','.runtime/foreign','rev-parse','--absolute-git-dir'],{encoding:'utf8'}).trim(),process.env.EXPECTED_FOREIGN_GIT_DIR);
 for(const name of ${JSON.stringify(localVariables)})assert(!Object.hasOwn(process.env,name),'Leaked '+name);
-fs.writeFileSync(process.env.HOOK_CALLED,'check test\\n');process.exit(Number(process.env.MAKE_RESULT||0));
-`,{mode:0o755});
-    const invoke=(extra={},viaGit=false)=>spawnSync(viaGit?'git':'sh',viaGit?['-c','core.hooksPath='+resolve('.githooks'),'hook','run','pre-commit']:[hook],{cwd:project,env:{...env,PATH:join(project,'.runtime/bin')+':'+env.PATH,HOOK_CALLED:called,EXPECTED_FOREIGN_GIT_DIR:gitDir,...extra},encoding:'utf8'});
-    const wasCalled=async()=>access(called).then(()=>true,()=>false);
-    await run({project,git,invoke,wasCalled});
-  }finally{await rm(root,{recursive:true,force:true})}
+fs.appendFileSync(process.env.HOOK_CALLED,'check-rust\\n');
+if(process.env.MAKE_EDIT)fs.appendFileSync('source.txt',' concurrent edit');
+process.exit(Number(process.env.MAKE_RESULT||23));
+`, {mode: 0o755});
+    const options = extra => ({cwd: project, env: {
+      ...env, FEEDTORRENT_VALIDATION_MAKE: fakeMake, HOOK_CALLED: called, EXPECTED_FOREIGN_GIT_DIR: gitDir, ...extra,
+    }, encoding: 'utf8'});
+    const invoke = (extra = {}) => spawnSync('sh', [hook], options(extra));
+    const commitWithHook = (extra = {}) => spawnSync('git', [
+      '-c', 'core.hooksPath=' + resolve('.githooks'), '-c', 'user.name=FeedTorrent Test',
+      '-c', 'user.email=tests@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Hook fixture',
+    ], options(extra));
+    const validate = (flags = [], extra = {}) => spawnSync(process.execPath, ['dev/scripts/validate.mjs', ...flags], options(extra));
+    const status = () => validate(['--status']);
+    const calls = async () => (await readFile(called, 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    })).split('\n').filter(Boolean).length;
+    await run({project, foreign, git, put, commit, commitWithHook, invoke, validate, status, calls});
+  } finally { await rm(root, {recursive: true, force: true}); }
 }
-test('real Git hook keeps its selected index for guards and clears repository context before make',async()=>{
-  await fixture(async({project,invoke,wasCalled})=>{
-    for(const index of ['.git/index','.runtime/selected-index']){
-      if(index!=='.git/index')await copyFile(join(project,'.git/index'),join(project,index));
-      const result=invoke({GIT_INDEX_FILE:index,GIT_DIR:'.git',GIT_WORK_TREE:project,GIT_PREFIX:''},true);
-      assert.equal(result.status,0,result.stderr);assert(await wasCalled());
-    }
+
+test('the hook honors the selected index and checks staged bytes', async () => {
+  await fixture(async ({project, git, put, invoke, validate, calls}) => {
+    await put('README.md', 'documentation\n');
+    const development = validate([], {
+      PATH: join(project, '.runtime', 'development-bin') + ':' + process.env.PATH,
+      TERM_PROGRAM: 'fixture-terminal',
+      RUST_LOG: 'debug',
+    });
+    assert.equal(development.status, 0, development.stderr);
+    assert.match(development.stdout, /1 passed/);
+    await copyFile(join(project, '.git/index'), join(project, '.runtime/index'));
+    const extra = {GIT_INDEX_FILE: '.runtime/index', GIT_DIR: '.git', GIT_WORK_TREE: '.'};
+    git(['add', 'README.md'], project, extra);
+    const valid = invoke(extra);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.match(valid.stdout, /1 reused/);
+    const wrong = invoke();
+    assert.equal(wrong.status, 1, wrong.stderr);
+    assert.match(wrong.stderr, /unstaged changes/);
+    assert.equal(await calls(), 0);
   });
 });
-test('an alternate index mismatch is rejected before environment cleanup',async()=>{
-  await fixture(async({project,git,invoke,wasCalled})=>{
-    const index=join(project,'.runtime/selected-index');await copyFile(join(project,'.git/index'),index);
-    await writeFile(join(project,'.runtime/other-content'),'different staged content\n');
-    const blob=git(['hash-object','-w','.runtime/other-content']).trim();
-    git(['update-index','--cacheinfo','100644',blob,'source.txt'],project,{GIT_INDEX_FILE:index});
-    const result=invoke({GIT_INDEX_FILE:index});assert.equal(result.status,1);assert.match(result.stderr,/stage or stash unstaged/);assert.equal(await wasCalled(),false);
+
+test('a real commit validates a submodule without borrowing the selected index', async () => {
+  await fixture(async ({project, foreign, git, put, commit, commitWithHook, invoke, calls}) => {
+    git(['-c', 'user.name=FeedTorrent Test', '-c', 'user.email=tests@localhost',
+      '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Submodule fixture'], foreign);
+    git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', foreign, 'vendor/dependency']);
+    commit();
+
+    await put('README.md', 'documentation\n');
+    await copyFile(join(project, '.git/index'), join(project, '.runtime/index'));
+    const alternate = {GIT_INDEX_FILE: '.runtime/index'};
+    git(['add', 'README.md'], project, alternate);
+    const valid = commitWithHook(alternate);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.match(git(['show', 'HEAD:README.md']), /documentation/);
+
+    await put('README.md', 'documentation with the default index\n');
+    git(['add', 'README.md']);
+    const standard = commitWithHook();
+    assert.equal(standard.status, 0, standard.stderr);
+
+    await put('vendor/dependency/new.txt', 'dirty submodule\n');
+    const dirty = invoke();
+    assert.equal(dirty.status, 1, dirty.stderr);
+    assert.match(dirty.stderr, /unstaged changes|submodule has local changes/);
+    assert.equal(await calls(), 0);
   });
 });
-test('unstaged and untracked sources still block the hook',async()=>{
-  await fixture(async({project,invoke,wasCalled})=>{
-    await writeFile(join(project,'source.txt'),'unstaged\n');let result=invoke({GIT_INDEX_FILE:'.git/index'});
-    assert.equal(result.status,1);assert.match(result.stderr,/stage or stash unstaged/);
-    await writeFile(join(project,'source.txt'),'original\n');await writeFile(join(project,'untracked.txt'),'new\n');result=invoke();
-    assert.equal(result.status,1);assert.match(result.stderr,/untracked source/);assert.equal(await wasCalled(),false);
+
+test('hidden index entries and new sources block the hook', async () => {
+  await fixture(async ({git, put, invoke, calls}) => {
+    git(['update-index', '--assume-unchanged', 'source.txt']);
+    await put('source.txt', 'changed\n');
+    const hidden = invoke();
+    assert.equal(hidden.status, 1);
+    assert.match(hidden.stderr, /hidden from working tree checks/);
+    git(['update-index', '--no-assume-unchanged', 'source.txt']);
+    await put('source.txt', 'original\n');
+    await put('new.txt', 'untracked\n');
+    const untracked = invoke();
+    assert.equal(untracked.status, 1);
+    assert.match(untracked.stderr, /untracked source/);
+    assert.equal(await calls(), 0);
   });
 });
-test('the hook propagates a failed check without creating a commit',async()=>{
-  await fixture(async({invoke,wasCalled})=>{
-    const result=invoke({GIT_INDEX_FILE:'.git/index',MAKE_RESULT:'23'});assert.equal(result.status,23,result.stderr);assert(await wasCalled());
+
+test('a passed check survives later failure and is invalidated when its inputs change', async () => {
+  await fixture(async ({git, put, invoke, status, calls}) => {
+    await put('source.txt', 'modified\n');
+    git(['add', 'source.txt']);
+    const first = invoke({MAKE_RESULT: '0'});
+    assert.equal(first.status, 1, first.stderr);
+    assert.match(first.stderr, /check-web failed/, 'stub rejects the next check');
+    assert.equal(await calls(), 1);
+    const second = status();
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stdout, /check-rust: 1 current, 0 pending/);
+    await put('source.txt', 'modified again\n');
+    git(['add', 'source.txt']);
+    assert.match(status().stdout, /check-rust: 0 current, 1 pending/);
+    const edited = invoke({MAKE_RESULT: '0', MAKE_EDIT: '1'});
+    assert.equal(edited.status, 1);
+    assert.match(edited.stderr, /unstaged changes|inputs changed/);
+  });
+});
+
+test('failed checks propagate and completed results expire on a new HEAD', async () => {
+  await fixture(async ({git, put, commit, invoke, calls}) => {
+    await put('source.txt', 'new source\n');
+    git(['add', 'source.txt']);
+    const failed = invoke();
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /check-rust failed/);
+    assert.equal(await calls(), 1);
+    await put('source.txt', 'original\n');
+    git(['add', 'source.txt']);
+    await put('README.md', 'new docs\n');
+    git(['add', 'README.md']);
+    assert.match(invoke().stdout, /1 passed/);
+    assert.match(invoke().stdout, /1 reused/);
+    commit();
+    await put('README.md', 'new docs again\n');
+    git(['add', 'README.md']);
+    assert.match(invoke().stdout, /0 reused, 1 passed/);
   });
 });

@@ -4,7 +4,7 @@ import {readFile,rm} from 'node:fs/promises';
 import {join,resolve,extname,sep} from 'node:path';
 import {temporary,startApp,cleanup} from './helpers.mjs';
 import {firefoxOptions} from './firefox.mjs';
-const preferences=['themeMode','newsHideRead','postTreeFolded','feedTreeFolded','postArchiveOpen','feedArchiveOpen'];
+const preferences=['themeMode','newsHideRead','postTreeFolded','feedTreeFolded','postArchiveOpen','feedArchiveOpen','publisherViews'];
 const snapshot=(page:any)=>page.evaluate(()=>(window as any).feedtorrentServices.execute({kind:'snapshot'}));
 const ready=async(page:any)=>{await expect.poll(()=>page.evaluate(()=>!!(window as any).feedtorrentServices)).toBe(true);await expect(page.locator('#open-button')).toBeEnabled();};
 async function fixture(browserName:string){

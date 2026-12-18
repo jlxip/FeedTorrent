@@ -1,3 +1,4 @@
+import {catalogPublisher} from './publisher.js';
 import {ReadingVersion,routeParts,routeQuery,withQuery} from './post-version.js';
 import type {Command, Snapshot, Transfer, LibraryPost} from './types.js';
 import {ContentReader, ContentPage, torrentRoute, type ContentHost} from './content.js';
@@ -189,7 +190,7 @@ export class LibraryUI {
       crumbs.push({name:'Library',href:'#/library'});
       for(let i=2;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i]))crumbs.push({name:this.state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:this.version.href(withQuery(parts.slice(0,i+1).join('/'),query))});
     }
-    this.content.render({id,parent:nested?.parent,state:this.state,connected:this.connected,crumbs,position:this.position,source:'Library',info:this.version.text,link:href=>this.version.href(href),historyLink:post?id=>withQuery('#/library/'+id,new URLSearchParams({post})):undefined});
+    this.content.render({id,parent:nested?.parent,state:this.state,publisher:()=>catalogPublisher(this.state,post,id),connected:this.connected,crumbs,position:this.position,source:'Library',info:this.version.text,link:href=>this.version.href(href),historyLink:post?id=>withQuery('#/library/'+id,new URLSearchParams({post})):undefined});
   }
   private showTooltip(trigger:HTMLButtonElement) {
     clearTimeout(this.leaving);

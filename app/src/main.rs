@@ -94,6 +94,8 @@ struct Store {
     image_preferences: images::Preferences,
     #[serde(default)]
     retention: lifecycle::Graph,
+    #[serde(default)]
+    publisher_names: feedtorrent_core::publisher_names::Names,
 }
 use feedtorrent_core::transfer::{TorrentFile, Transfer};
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +106,7 @@ struct Snapshot {
     dht_gateway: dht_gateway::View,
     engine: &'static str,
     image_preferences: images::Preferences,
+    publisher_names: BTreeMap<String, String>,
     transfers: Vec<Transfer>,
     library_posts: Vec<library::LibraryPost>,
     settings: Settings,
@@ -215,6 +218,10 @@ enum Command {
     ReadImage {
         id: String,
         path: String,
+    },
+    SetPublisherName {
+        key: String,
+        name: String,
     },
     SetImagePreferences {
         update: images::Update,
@@ -342,6 +349,7 @@ fn default_store() -> Store {
         records: vec![],
         image_preferences: images::Preferences::default(),
         retention: lifecycle::Graph::default(),
+        publisher_names: Default::default(),
     }
 }
 fn migrate_store(store: &mut Store, home: &Path) -> Result<()> {
@@ -440,6 +448,7 @@ impl Engine {
             library_posts: vec![],
             settings: store.settings.clone(),
             image_preferences: store.image_preferences.clone(),
+            publisher_names: store.publisher_names.effective(),
             dht_nodes: 0,
             listen_port: 0,
             warning: String::new(),
@@ -837,6 +846,15 @@ impl Engine {
                 desktop::reveal(&canonical)?;
             }
             Command::ReadImage { .. } => bail!("Read-only command dispatched incorrectly"),
+            Command::SetPublisherName { key, name } => {
+                let previous = self.store.publisher_names.clone();
+                self.store.publisher_names.set(&key, &name)?;
+                if let Err(error) = self.persist_registry() {
+                    self.store.publisher_names = previous;
+                    return Err(error);
+                }
+                self.view.publisher_names = self.store.publisher_names.effective();
+            }
             Command::SetImagePreferences { update } => {
                 let previous = self.store.image_preferences.clone();
                 self.store.image_preferences.update(update)?;
@@ -1070,6 +1088,7 @@ impl Engine {
             library_posts: vec![],
             settings: self.store.settings.clone(),
             image_preferences: self.store.image_preferences.clone(),
+            publisher_names: self.store.publisher_names.effective(),
             dht_nodes: native.dht_nodes,
             listen_port: native.listen_port,
             warning: [native.warning, self.storage_warning.clone()]
@@ -1459,6 +1478,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
             include_bytes!("../../web/dist/magnet-url.js"),
         ),
         "main.js" => ("text/javascript", include_bytes!("../../web/dist/main.js")),
+        "publisher.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/publisher.js"),
+        ),
         "publishing.js" => (
             "text/javascript",
             include_bytes!("../../web/dist/publishing.js"),
@@ -1585,6 +1608,7 @@ async fn main() -> Result<()> {
         library_posts: vec![],
         settings: store.settings.clone(),
         image_preferences: store.image_preferences.clone(),
+        publisher_names: store.publisher_names.effective(),
         dht_nodes: 0,
         listen_port: 0,
         warning: String::new(),

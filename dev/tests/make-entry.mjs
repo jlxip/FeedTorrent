@@ -39,7 +39,7 @@ try {
   const suites=suiteList[1].trim().split(/\s+/);
   for(const name of [...suites,"make-entry","desktop","bep-consumer","posts-consumer","core-conformance","browser"])
     await writeFile(join(project,"dev/tests",name+".mjs"),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:'+name+'\\n");\n');
-  for(const name of ['native-runner','prebuilt','rust-cache','post-fixtures'])await writeFile(join(project,'dev/tests',name+'.test.mjs'),'// Checked independently.\n');
+  for(const name of ['native-runner','prebuilt','rust-cache','post-fixtures','validation'])await writeFile(join(project,'dev/tests',name+'.test.mjs'),'// Checked independently.\n');
   await writeFile(join(project,'dev/tests/validation-env.py'),'print("validation fixture")\n');
   await writeFile(join(project,'dev/tests/promote.py'),'print("promotion fixture")\n');
   await writeFile(join(project,'dev/tests/package.test.mjs'),'import{appendFileSync}from"node:fs";appendFileSync(process.env.BUILD_LOG,"suite:package\\n");\n');
@@ -161,8 +161,9 @@ fi
   assert.equal(await count("cargo:build"),0);assert.equal(await count("ui:"),0);
   await writeFile(join(project,".runtime/empty-tests"),"");assert.throws(()=>make(["test-unit"]));await rm(join(project,".runtime/empty-tests"));
   await writeFile(log,"");
-  make(["test-integration","NATIVE_SUITES=publishing key-vault"]);
-  assert.deepEqual((await calls()).filter(x=>x.startsWith("suite:")),["suite:publishing","suite:key-vault"]);
+  // Independent suites can log in either order. Still require each exactly once.
+  make(["test-integration","NATIVE_TEST_JOBS=2","NATIVE_SUITES=publishing key-vault"]);
+  assert.deepEqual((await calls()).filter(x=>x.startsWith("suite:")).sort(),["suite:key-vault","suite:publishing"]);
   assert.equal(await count("cargo:test"),0);
   assert.throws(()=>make(["test-integration","NATIVE_SUITES="]));
   assert.throws(()=>make(["test-integration","NATIVE_SUITES=bep46"]));
@@ -191,6 +192,7 @@ fi
   assert.equal((await calls()).includes("ui:"),process.platform!=="openbsd");
   assert.equal((await calls()).some(x=>x.includes("--target wasm32-unknown-unknown")),process.platform!=="openbsd");
   assert.equal((await calls()).includes("suite:desktop"),process.platform==="openbsd");
+  assert.equal(await count("web-build"),process.platform==="openbsd"?0:1,"UI and browser journeys share their Web build");
   const beforeSource=sourceHash(project);
   await writeFile(join(project,"downloads/not-a-source.bin"),Buffer.alloc(4096));
   assert.equal(sourceHash(project),beforeSource,"ignored application data must not enter source identity");

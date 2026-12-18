@@ -25,7 +25,7 @@ function signalGroup({suite,child},signal){const elevated=privilegedGroupSignal(
  if(elevated){const result=spawnSync('sudo',elevated,{stdio:'pipe'});if(result.status===0)return;}
  try{process.kill(-child.pid,signal);}catch(e){if(e.code!=='ESRCH')console.error('Cannot stop suite process group:',e.message);}
 }
-export async function runNative({all,suites,jobs=1,root=process.cwd(),directory,signal,output=true}){
+export async function runNative({all,suites,jobs=1,root=process.cwd(),directory,signal,output=true,onStart=()=>{},onResult=()=>{}}){
  selection(all,suites,jobs);await mkdir(directory,{recursive:true});
  const started=performance.now(),pending=[...suites],active=new Map(),results=[];let failed=false,canceled=false,termination;
  const persist=async()=>{const temp=join(directory,'native-summary.tmp');await writeFile(temp,JSON.stringify({jobs,selected:suites,seconds:(performance.now()-started)/1000,canceled,results,pending:[...pending],running:[...active.keys()]},null,2)+'\n');await rename(temp,join(directory,'native-summary.json'));};
@@ -46,9 +46,15 @@ export async function runNative({all,suites,jobs=1,root=process.cwd(),directory,
     const start=performance.now();
     const done=new Promise(resolve=>{let error;child.once('error',e=>error=e.message);child.once('close',async(code,signal)=>{try{await drained;}catch(e){error=e.message;}resolve({suite,code,signal,error,resources:resources(suite),seconds:(performance.now()-start)/1000});});});
     active.set(suite,{suite,child,done});
+    onStart(suite);
    }
    await persist();if(!active.size)break;
-   const result=await Promise.race([...active.values()].map(v=>v.done));active.delete(result.suite);results.push(result);if(result.code!==0||result.signal||result.error)failed=true;await persist();
+   const result=await Promise.race([...active.values()].map(v=>v.done));
+   active.delete(result.suite);
+   results.push(result);
+   if(result.code!==0||result.signal||result.error)failed=true;
+   onResult(result,canceled);
+   await persist();
   }
   await persist();return {ok:!failed&&results.length===suites.length,results,pending,canceled};
  }catch(error){stop();await Promise.allSettled([...active.values()].map(v=>v.done));throw error;}finally{clearTimeout(termination);signal?.removeEventListener('abort',stop);}
@@ -61,7 +67,11 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   selection(all,args,jobs);
   if(!validate){const {runRoot}=await import('../tests/runtime.mjs'),controller=new AbortController();let interrupted;
    const cancel=signal=>{interrupted=signal;controller.abort();};const int=()=>cancel('SIGINT'),term=()=>cancel('SIGTERM');process.on('SIGINT',int);process.on('SIGTERM',term);
-   try{const result=await runNative({all,suites:args,jobs,directory:runRoot,signal:controller.signal});process.exitCode=interrupted?(interrupted==='SIGINT'?130:143):result.ok?0:1;}
+   try{const recordTest=process.env.FEEDTORRENT_VALIDATION_JOURNAL
+    ? (await import('./validation-results.mjs')).recordTest : ()=>{};
+   const result=await runNative({all,suites:args,jobs,directory:runRoot,signal:controller.signal,onStart:suite=>recordTest('native:'+suite,false,0),onResult:(result,canceled)=>{
+    recordTest('native:'+result.suite,!canceled&&result.code===0&&!result.signal&&!result.error,result.seconds);
+   }});process.exitCode=interrupted?(interrupted==='SIGINT'?130:143):result.ok?0:1;}
    finally{process.off('SIGINT',int);process.off('SIGTERM',term);}
   }
  }catch(error){console.error(error.message);process.exitCode=1;}

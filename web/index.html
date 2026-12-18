@@ -290,6 +290,18 @@
         <button class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close type="button" aria-label="Close"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
       </div>
     </dialog>
+    <dialog id="publisher-dialog" class="dialog" aria-labelledby="publisher-heading">
+      <div class="dialog-surface">
+        <header><h2 id="publisher-heading">Publisher</h2></header>
+        <form id="publisher-form">
+          <div class="field"><label class="label" for="publisher-key">Public key</label><input id="publisher-key" class="input" type="text" readonly spellcheck="false" /></div>
+          <div class="field"><label class="label" for="publisher-name">Name</label><input id="publisher-name" class="input" type="text" autocomplete="off" aria-describedby="publisher-error" /></div>
+          <p id="publisher-error" class="transfer-error" role="alert"></p>
+          <button id="publisher-save" class="btn" type="submit">Save</button>
+        </form>
+        <button class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close type="button" aria-label="Close">×</button>
+      </div>
+    </dialog>
     <dialog id="reader-settings-dialog" aria-labelledby="reader-settings-title" class="dialog">
       <div class="dialog-surface">
         <header><h2 id="reader-settings-title">Post settings</h2></header>

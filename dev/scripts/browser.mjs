@@ -6,7 +6,9 @@ import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const run=(program,args)=>execFileSync(program,args,{cwd:root,stdio:'inherit'});
-run('sh',['dev/scripts/web.sh']);run('cargo',['build','--locked','--offline','--release','-p','feedtorrent-browser','--target','wasm32-unknown-unknown']);
+if (process.argv[2] === '--assets-prepared') await readFile(resolve(root, 'web/dist/.ready'));
+else run('sh', ['dev/scripts/web.sh']);
+run('cargo',['build','--locked','--offline','--release','-p','feedtorrent-browser','--target','wasm32-unknown-unknown']);
 const out=resolve(root,'dist/browser'),temp=resolve(root,'.tools/browser-build-'+process.pid);await mkdir(temp,{recursive:true});
 try{
  await cp(resolve(root,'web/dist'),temp,{recursive:true});await rm(resolve(temp,'.ready'),{force:true});
