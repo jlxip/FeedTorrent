@@ -968,11 +968,15 @@ mod tests {
         // A failed atomic replacement leaves both the disk and memory unread.
         fs::create_dir(dir.join("posts.tmp")).unwrap();
         assert!(engine.news_read(&id, "2").is_err());
-        assert_eq!(engine.posts.as_ref().unwrap().manager.news_unread(), 2);
+        assert_eq!(engine.posts.as_ref().unwrap().manager.news_unread(), 1);
         let saved = crate::post_state::load(&dir).unwrap();
         let saved =
             PostManager::restore(&serde_json::to_vec(&saved.checkpoint.unwrap()).unwrap()).unwrap();
-        assert_eq!(saved.news_unread(), 2);
+        assert_eq!(saved.news_unread(), 1);
+        let page = saved.news_page(0, None, true).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].sequence, "2");
+        assert!(!page.entries[0].read);
         fs::remove_dir(dir.join("posts.tmp")).unwrap();
         engine.news_read(&id, "2").unwrap();
         assert_eq!(engine.posts.as_ref().unwrap().manager.news_unread(), 0);

@@ -313,6 +313,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manager.news_unread(), 1);
+        let remote_anchor = manager.news_page(0, None, true).unwrap().anchor;
         let local = SignedRecord::from_record(
             TorrentPointer::sign(
                 &signer,
@@ -333,7 +334,15 @@ mod tests {
             5,
         )
         .unwrap();
-        assert_eq!(manager.news_unread(), 1, "older remote news remains unread");
+        assert_eq!(
+            manager.news_unread(),
+            0,
+            "the current version is local and read"
+        );
+        assert_eq!(manager.news_page(0, None, true).unwrap().total, 0);
+        let remote_page = manager.news_page(0, Some(&remote_anchor), true).unwrap();
+        assert_eq!(remote_page.entries[0].sequence, remote.sequence.to_string());
+        assert!(!remote_page.entries[0].read);
         let view = manager.views().pop().unwrap();
         assert_eq!(view.local_name, config.name);
         assert_eq!(view.automatic_limit, None);

@@ -12,7 +12,7 @@ export type PublishingCommand=
  |{action:'publish';id:string;revision:number;password:string}
  |{action:'retry_publication'|'cancel_publication';id:string;operation:number}
  |{action:'set_active';id:string;active:boolean}
- |{action:'inspect_entry';id:string;page:number;infohash:string}
+ |{action:'inspect_entry';id:string;page:number;infohash:string;sha256?:string}
  |{action:'preview';body:string};
 export type CreationCommand=
  |{action:'list'|'create_draft'}|{action:'get_draft';id:string}
@@ -80,4 +80,3 @@ export const execute=<T=any>(operation:AppOperation,signal?:AbortSignal)=>servic
 export const events=()=>services().events();
 export const assetURL=(resource:ResourceRef)=>services().asset(resource);
 export async function download(resource:ResourceRef,name:string){const url=await assetURL(resource),link=document.createElement('a');link.href=url;link.download=name;link.click();if(url.startsWith('blob:'))setTimeout(()=>URL.revokeObjectURL(url),1000);}
-export const initialize=async()=>{await execute<Snapshot>({kind:'snapshot'});};

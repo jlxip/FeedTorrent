@@ -19,7 +19,7 @@ pub struct View {
     pub nodes: Vec<Node>,
     pub error: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Organization {
     pub version: u32,

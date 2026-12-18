@@ -15,7 +15,16 @@ try{
  await cp(resolve(root,'browser'),resolve(temp,'browser'),{recursive:true,filter:path=>!path.includes('/wasm')});
  await cp(resolve(root,'target/wasm32-unknown-unknown/release/feedtorrent_browser.wasm'),resolve(temp,'browser/feedtorrent.wasm'));
  const source=await readFile(resolve(root,'web/index.html'),'utf8');
- const html=source.replace('src="./main.js"','src="./browser/entry.js"').replace("script-src 'self';", "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';").replace("connect-src 'self';", "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* http://[::1]:* ws://[::1]:*;").replace("img-src 'self' data: http: https:;", "img-src 'self' blob: data: http: https:;");
+ // Keep the early navigation listener and the reviewed transport as singletons.
+ // The UI can be fetched while the Worker restores state, then evaluated on demand.
+ const modules={bundle:true,format:'esm',platform:'browser',target:'es2022'};
+ await build({...modules,entryPoints:[resolve(root,'web/dist/main.js')],external:['./initial-post.js'],outfile:resolve(temp,'main.js')});
+ await build({...modules,entryPoints:[resolve(root,'browser/runtime.js')],external:['./webtorrent.js'],outfile:resolve(temp,'browser/runtime.js')});
+ const preload=['browser/runtime','browser/webtorrent','main']
+  .map(name=>`<link rel="modulepreload" href="./${name}.js" />`).join('\n    ');
+ const html=source.replace('<title>FeedTorrent</title>','$&\n    '+preload)
+  .replace(/<script src="\.\/basecoat-[^"]+\.js"/g,'$& defer')
+  .replace('src="./main.js"','src="./browser/entry.js"').replace("script-src 'self';", "script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';").replace("connect-src 'self';", "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* http://[::1]:* ws://[::1]:*;").replace("img-src 'self' data: http: https:;", "img-src 'self' blob: data: http: https:;");
  await writeFile(resolve(temp,'index.html'),html);
  const manifest=JSON.parse(await readFile(resolve(root,'browser/vendor/source.json'),'utf8')),sources=new Map();
  for(const entry of manifest.sources){const path=resolve(root,'dev/node_modules',entry.package,entry.module),bytes=await readFile(path),info=JSON.parse(await readFile(resolve(root,'dev/node_modules',entry.package,'package.json'),'utf8'));

@@ -110,7 +110,17 @@ test('Web magnet URL under a subdirectory respects first run and leaves the new 
   context=await ({chromium,firefox,webkit}[browserName]).launchPersistentContext(join(root,'profile'),{headless:true,...(browserName==='chromium'?{channel:'chrome'}:browserName==='firefox'?firefoxOptions():{})});
   await context.route('**/*',async(route:any)=>{const u=route.request().url();if(!u.startsWith(base+'/')&&!u.startsWith('blob:'))await route.abort();else await route.continue();});
   // Network metadata resolution is covered separately against real peers in browser.mjs.
-  await context.route('**/browser/source-preview.js',async(route:any)=>{const r=await route.fetch();await route.fulfill({response:r,body:await r.text()+"\nSourcePreviews.prototype.resolve=async function(uri,signal){signal.throwIfAborted();return {title:'Web title & +'};};"});});
+  await context.addInitScript((expected:string)=>{
+   Object.defineProperty(window,'feedtorrentServices',{configurable:true,set(services){
+    const execute=services.execute.bind(services);
+    services.execute=async(operation:any,signal?:AbortSignal)=>{
+     if(operation.kind!=='source_preview')return execute(operation,signal);
+     signal?.throwIfAborted();
+     return {title:operation.uri===expected?'Web title & +':null};
+    };
+    Object.defineProperty(window,'feedtorrentServices',{value:services,writable:true,configurable:true});
+   }});
+  },magnet);
   const page=context.pages()[0];await page.goto(base+'/sub/#/open?magnet='+encodeURIComponent(magnet));await expect(page.locator('#open-dialog')).toBeVisible();await expect(page.locator('#magnet')).toHaveValue(magnet);await expect(page.locator('#magnet-preview')).toHaveText('Web title & +');
   const snapshot=()=>page.evaluate(()=>window.feedtorrentServices!.execute<any>({kind:'snapshot'}));const before=await snapshot();expect(before.posts).toHaveLength(1);expect(before.transfers).toHaveLength(0);
   await page.setViewportSize({width:320,height:760});await page.emulateMedia({colorScheme:'dark'});await expect(page.locator('html')).toHaveClass(/dark/);await expect(page.locator('#sidebar')).toHaveAttribute('aria-hidden','true');await page.screenshot({path:info.outputPath('web-preview-dark-320.png'),animations:'disabled'});

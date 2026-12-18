@@ -13,6 +13,7 @@ feedtorrent-posts = { path = "../../posts" }
 feedtorrent-keys = { path = "../../keys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = { version = "=0.11.1", default-features = false }
 anyhow = "1.0"
 bendy = "=0.6.1"
 zeroize = "=1.9.1"

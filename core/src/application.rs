@@ -86,7 +86,7 @@ impl State {
     }
 
     pub fn view(&self) -> Value {
-        json!({"publishing":publishing::view(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"publisher_names":self.publisher_names.effective(),"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
+        json!({"publishing":publishing::summary(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"publisher_names":self.publisher_names.effective(),"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
     }
     pub fn job(&self, id: &str, operation: u64, remote: Option<Value>) -> Result<Value> {
         let f = self.library.posts.get(id).context("Own post not found")?;
@@ -137,10 +137,45 @@ impl State {
             }
         }
         let mut found = BTreeSet::new();
-        scan(
-            &serde_json::to_value(self).expect("application state"),
-            &mut found,
-        );
+        let drafts = self
+            .library
+            .posts
+            .values()
+            .flat_map(|post| {
+                std::iter::once(&post.draft)
+                    .chain(post.pending.iter().map(|pending| &pending.draft))
+            })
+            .chain(self.creation.drafts.values().map(|item| &item.draft));
+        let entries = drafts
+            .flat_map(|draft| &draft.pages)
+            .flat_map(|page| &page.entries);
+        let restoring = self
+            .library
+            .recoveries
+            .values()
+            .chain(self.restorations.values())
+            .flat_map(crate::restoration::Job::entries);
+        for entry in entries.chain(restoring) {
+            use feedtorrent_posts::publishing::Entry;
+            match entry {
+                Entry::Files { files, .. } => {
+                    found.extend(files.iter().map(|file| file.source.clone()))
+                }
+                Entry::StoredTorrent { data, .. } => {
+                    found.insert(data.source.clone());
+                }
+                Entry::Torrent {
+                    original: Some(file),
+                    ..
+                } => {
+                    found.insert(file.source.clone());
+                }
+                _ => {}
+            }
+        }
+        for assets in self.recovery_assets.values() {
+            scan(assets, &mut found);
+        }
         found
     }
     pub fn reconcile(
@@ -178,6 +213,22 @@ impl State {
         self.retention = retention::reconcile(&self.retention, input)?;
         Ok(())
     }
+    pub fn next_publication(&self, running: &BTreeSet<String>, now: u64) -> Option<String> {
+        if running.len() >= publishing::MAX_PARALLEL_PUBLICATIONS {
+            return None;
+        }
+        publishing::next_job(&self.library, running, now).or_else(|| {
+            let due = self
+                .library
+                .posts
+                .keys()
+                .filter(|id| self.renewals.get(*id).is_none_or(|t| *t <= now))
+                .cloned()
+                .collect();
+            publishing::next_renewal(&self.library, running, &due)
+        })
+    }
+
     pub fn transition(&self, request: Request, context: ContextData<'_>) -> Result<Transition> {
         let mut state = self.clone();
         let mut effects = Vec::new();
@@ -492,30 +543,13 @@ impl State {
                     json!({"ok":true})
                 }
                 Event::StartPublication => {
-                    let ready = publishing::next_job(&state.library, context.running, context.now);
-                    let id = if let Some(id) = ready {
-                        Some(id)
-                    } else if context.running.len() < publishing::MAX_PARALLEL_PUBLICATIONS {
-                        let due = state
-                            .library
-                            .posts
-                            .keys()
-                            .filter(|id| state.renewals.get(*id).is_none_or(|t| *t <= context.now))
-                            .cloned()
-                            .collect();
-                        let renewal =
-                            publishing::next_renewal(&state.library, context.running, &due);
-                        if let Some(id) = &renewal {
+                    if let Some(id) = state.next_publication(context.running, context.now) {
+                        if state.library.posts[&id].pending.is_none() {
                             let operation = publishing::allocate(&mut state.library)?;
-                            let f = state.library.posts.get_mut(id).unwrap();
+                            let f = state.library.posts.get_mut(&id).unwrap();
                             f.pending = Some(publishing::pending(f, operation, true, context.now));
                             f.state = "Queued".into();
                         }
-                        renewal
-                    } else {
-                        None
-                    };
-                    if let Some(id) = id {
                         state.library = publishing::preparing(&state.library, &id)?;
                         let f = &state.library.posts[&id];
                         json!({"id":id,"operation":f.pending.as_ref().unwrap().id.to_string()})

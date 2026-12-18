@@ -750,22 +750,31 @@ impl Engine {
             Command::Resume { id } => {
                 let r = self.record(&id)?.clone();
                 if r.held {
-                    if !self.failures.contains_key(&id) {
+                    if self.failures.contains_key(&id) {
+                        fs::create_dir_all(&r.path)?;
+                        reject_symlinks(&r.path)?;
+                        let bytes = read_limited(&storage::sidecar(&r, "source")?)?;
+                        self.native.stage(AddTransfer {
+                            id: &id,
+                            source: TorrentSource::from_bytes(&bytes, r.magnet)?,
+                            save_path: r.path.to_str().context("Non-UTF-8 transfer path")?,
+                            active: true,
+                            restore: true,
+                        })?;
+                        self.failures.remove(&id);
+                    } else if !r.active
+                        && r.post.as_ref().is_some_and(|post| {
+                            self.posts.as_ref().is_some_and(|host| {
+                                host.manager.followed(post) && !host.manager.suppressed(&id)
+                            })
+                        })
+                    {
+                        // Background staging may have repaired the handle before Resume.
+                        // Resume metadata only, keeping the native approval guard.
+                        self.native.resume(&id)?;
+                    } else {
                         bail!("Download requires approval; use Download once")
                     }
-                    // Recover a failed native restore without granting payload
-                    // permission. The held flag remains durable and enforced.
-                    fs::create_dir_all(&r.path)?;
-                    reject_symlinks(&r.path)?;
-                    let bytes = read_limited(&storage::sidecar(&r, "source")?)?;
-                    self.native.stage(AddTransfer {
-                        id: &id,
-                        source: TorrentSource::from_bytes(&bytes, r.magnet)?,
-                        save_path: r.path.to_str().context("Non-UTF-8 transfer path")?,
-                        active: true,
-                        restore: true,
-                    })?;
-                    self.failures.remove(&id);
                     self.store
                         .records
                         .iter_mut()
@@ -1655,11 +1664,12 @@ async fn main() -> Result<()> {
             }
             match receiver.recv_timeout(Duration::from_millis(200)) {
                 Ok(job) => {
-                    let read_only_peers = matches!(
+                    let read_only = matches!(
                         &job.command,
                         Command::ReadPeers { .. }
                             | Command::ReadPostHistory { .. }
                             | Command::ReadPostVersion { .. }
+                            | Command::ReadCatalogBody { .. }
                     );
                     let result = match job.command {
                         Command::PreparePostEdit{id} => (|| -> Result<serde_json::Value> {
@@ -1690,7 +1700,7 @@ async fn main() -> Result<()> {
                         Command::CatalogPage{post,catalog,offset}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.page(&post,&catalog,offset).map_err(Into::into)).map(|p|serde_json::json!({"catalog":p.catalog,"entries":p.entries,"offset":p.offset,"total":p.total,"created_at":engine.catalog_dates(&p.catalog.id).and_then(|d|d.created_at),"updated_at":engine.catalog_dates(&p.catalog.id).map(|d|d.updated_at)})),
                         c=>engine.apply(c).map(|()|serde_json::json!({"ok":true})),
                     }.map_err(|e|format!("{e:#}"));
-                    if !read_only_peers {
+                    if !read_only {
                         if let Err(e) = engine.refresh() {
                             engine.view.warning = format!("Engine: {e:#}");
                         }

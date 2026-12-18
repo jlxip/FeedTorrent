@@ -302,12 +302,44 @@ impl Reader<'_> {
                 .as_ref()
                 .map(|p| feedtorrent_posts::hex(&p.infohash())));
         }
-        let bodies: Vec<_> = t
+        self.add_body_source(id, t, info.is_some(), &mut value)?;
+        Ok(value)
+    }
+
+    pub(crate) fn read_body_source(&self, id: &str) -> Result<Value> {
+        if !valid_id(id) {
+            bail!("Invalid torrent identifier")
+        }
+        let transfer = self
+            .view
+            .transfers
+            .iter()
+            .find(|t| t.id == id)
+            .context("Torrent unavailable")?;
+        self.record(id)?;
+        let mut value = json!({"body":null,"body_error":""});
+        self.add_body_source(
+            id,
+            transfer,
+            self.native.info_bytes(id)?.is_some(),
+            &mut value,
+        )?;
+        Ok(value)
+    }
+
+    fn add_body_source(
+        &self,
+        id: &str,
+        transfer: &Transfer,
+        has_info: bool,
+        value: &mut Value,
+    ) -> Result<()> {
+        let bodies: Vec<_> = transfer
             .files
             .iter()
-            .filter(|f| body_file(&f.name, &t.name))
+            .filter(|f| body_file(&f.name, &transfer.name))
             .collect();
-        value["body_state"] = json!(if info.is_none() {
+        value["body_state"] = json!(if !has_info {
             "metadata"
         } else if bodies.is_empty() {
             "absent"
@@ -321,7 +353,7 @@ impl Reader<'_> {
             if file.length > feedtorrent_posts::publishing::MAX_BODY as u64 {
                 value["body_state"] = json!("error");
                 value["body_error"] = json!("Markdown exceeds 1 MiB");
-            } else if file.ready && t.state != "Checking" && t.error.is_empty() {
+            } else if file.ready && transfer.state != "Checking" && transfer.error.is_empty() {
                 let native = self.native.file_by_name(id, &file.name)?;
                 if native.verified == native.length {
                     value["body_path"] = json!(self.native.resource(id, &native.name)?);
@@ -329,7 +361,7 @@ impl Reader<'_> {
                 }
             }
         }
-        Ok(value)
+        Ok(())
     }
 }
 

@@ -1,10 +1,9 @@
 import {initPublisherDialog,setPublisherView} from './publisher.js';
-import {execute, events, capabilities, initialize,services} from './services.js';
+import {execute, events, capabilities,services} from './services.js';
 import {renderCapabilities} from './capabilities.js';
 import {initialPostRoute} from './initial-post.js';
 import {SourcePreview} from './source-preview.js';
 import {isMagnetURL,magnetFromURL,navigateFromMagnet,dismissMagnetURL} from './magnet-url.js';
-await initialize().catch(()=>{});
 import {UpdatesUI} from "./updates.js";
 import {setupActions} from './actions.js';
 import {initReaderSettings,readerSettingsState,readerSettingsRemoved,flushReaderSettings} from './reader.js';
@@ -19,8 +18,11 @@ import {PostsUI} from "./posts.js";
 import type { Snapshot, Command, InspectedSource, Settings, RemovalTarget, RemovalPreview } from "./types.js";
 const $ = <T extends Element = HTMLElement>(s: string) =>
   document.querySelector<T>(s)!;
-let state: Snapshot | null = null,
-  connected = false,
+const initial=await execute<Snapshot>({kind:'snapshot'})
+  .catch(()=>execute<Snapshot>({kind:'snapshot'}))
+  .then(snapshot=>({snapshot,error:null}),error=>({snapshot:null,error}));
+let state: Snapshot | null = initial.snapshot,
+  connected = state!==null,
   removing: string | null = null;
 // Legacy bookmarks share the Library entry rather than adding a redirect to Back.
 function normalizeRoute() {
@@ -630,14 +632,12 @@ async function openInitialPost() {
     notice(String(error));
   }
 }
-async function boot() {
-  try {
-    await sync();
+function boot() {
+  render();
+  if(connected){
     void openInitialPost();
     void openURLMagnet();
-  } catch (e) {
-    notice(String(e));
-  }
+  }else notice(String(initial.error));
   const stream = events();
   stream.addEventListener("application_update", event => updatesUI.receive(JSON.parse((event as MessageEvent).data)));
   stream.addEventListener("snapshot", (event) => {
@@ -652,8 +652,6 @@ async function boot() {
     render();
   };
 }
-render();
-void boot();
 
 // Field help is visible on hover, keyboard focus and touch/click.
 for (const trigger of document.querySelectorAll<HTMLButtonElement>("[data-help]")) {
@@ -686,3 +684,4 @@ for (const trigger of document.querySelectorAll<HTMLButtonElement>("[data-help]"
 window.addEventListener("hashchange", render);
 
 setupActions();
+boot();

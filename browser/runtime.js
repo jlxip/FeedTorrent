@@ -7,39 +7,54 @@ import {Network} from './network.js';
 import {SourcePreviews} from './source-preview.js';
 import {backup,readBackup} from './backup.js';
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
+export class BrowserOwnerBusyError extends Error {
+ constructor(){super('FeedTorrent is already active in another tab. Close it and retry.');}
+}
 // This adapter owns browser I/O. All application state is an opaque Rust checkpoint.
 export class BrowserApp {
  constructor(){this.storage=new Storage();this.streams=new Set();this.imports=new Map();this.jobs=new Map();this.creating=new Map();this.generation=0;this.closed=false;this.saving=Promise.resolve();this.commands=Promise.resolve();this.coreCommands=Promise.resolve();this.lastWarning='';}
- start(){if(!this.starting)this.starting=this.startOnce();return this.starting;}
+ start({deferBackground=false}={}){if(!this.starting)this.starting=this.startOnce(deferBackground);return this.starting;}
  async acquireOwner(){if(this.owner)return;if(this.acquiring)return this.acquiring;
-  this.acquiring=new Promise((resolve,reject)=>{if(!navigator.locks){reject(Error('This browser does not support Web Locks'));return;}this.lock=navigator.locks.request('feedtorrent-browser-owner',{mode:'exclusive',ifAvailable:true},async lock=>{if(!lock){reject(Error('FeedTorrent is already active in another tab. Close it and retry.'));return;}this.owner=true;resolve();await new Promise(release=>this.release=release);this.owner=false;}).catch(reject);});
+  this.acquiring=new Promise((resolve,reject)=>{if(!navigator.locks){reject(Error('This browser does not support Web Locks'));return;}this.lock=navigator.locks.request('feedtorrent-browser-owner',{mode:'exclusive',ifAvailable:true},async lock=>{if(!lock){reject(new BrowserOwnerBusyError());return;}this.owner=true;resolve();await new Promise(release=>this.release=release);this.owner=false;}).catch(reject);});
   try{await this.acquiring;}finally{this.acquiring=null;}
  }
- async startOnce(){if(this.closed)throw Error('FeedTorrent is closed');if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
+ async startOnce(deferBackground){if(this.closed)throw Error('FeedTorrent is closed');if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
   await this.acquireOwner();if(this.closed)throw Error('FeedTorrent is closed');
   await this.storage.call({op:'init'});const saved=await this.storage.call({op:'load'});
    this.data=migrateStorage(saved,uuid());
    if(!saved){const initial=await this.storage.wasm({op:'initial_post'});this.data.checkpoint=initial.checkpoint;this.data.initial_post=initial.id;}this.data.storage_namespace||=uuid();this.data.retained||={};await this.storage.call({op:'namespace',value:this.data.storage_namespace});
    await this.storage.wasm({op:'restore',checkpoint:this.data.checkpoint,now:Math.floor(performance.now())});
-   // Commit the migrated state before starting any transfer I/O.
-   const loaded=await this.storage.wasm({op:'app_load',checkpoint:this.data.application||null,legacy:saved?.version===1?saved:null,transfers:[],now:Date.now()});
-   const next={version:3,application:loaded.checkpoint,checkpoint:this.data.checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,initial_post:this.data.initial_post||null};await this.storage.call({op:'save',state:next});this.data=next;
+   const transfers=Object.values(this.data.transfers).map(({id,kind})=>({id,kind}));
+   const loaded=await this.storage.wasm({op:'app_load',checkpoint:this.data.application||null,legacy:saved?.version===1?saved:null,transfers,now:Date.now(),elapsed:Math.floor(performance.now())});
+   const dirty=!this.data.checkpoint||await this.storage.wasm({op:'dirty'});
+   const checkpoint=dirty?await this.storage.wasm({op:'checkpoint'}):this.data.checkpoint;
+   const next={version:4,application:loaded.checkpoint??this.data.application,checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,initial_post:this.data.initial_post||null};
+   if(saved?.version!==4||!saved.storage_namespace||!saved.retained||loaded.checkpoint!==null||checkpoint!==saved.checkpoint)
+    await this.storage.call({op:'save',state:next});
+   this.data=next;
    await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);this.previews=new SourcePreviews(this.storage,this.network,()=>this.domain.settings);
    this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options));this.following=new Following(this);this.restorations=new Restorations(this);
-   await this.transfers.restore();await this.reconcile();await this.pruneSources();
-   this.recover=()=>{if(document.visibilityState==='visible'){for(const record of Object.values(this.data.transfers))if(record.active&&!this.transfers.live.has(record.id))void this.transfers.open(record).catch(e=>this.transfers.failed(record,e));void this.tick();}};
+   await this.pruneSources();
+   this.transfers.restore();
+   if(!deferBackground)this.startBackground();
+   return this;
+ }
+ startBackground(){
+   if(this.closed||this.timer)return;
+   this.transfers.openActive();
+   this.recover=()=>{if(document.visibilityState==='visible'){this.transfers.openActive();void this.tick();}};
    addEventListener('online',this.recover);addEventListener('pageshow',this.recover);document.addEventListener('visibilitychange',this.recover);this.timer=setInterval(()=>void this.tick(),1000);
-   this.restorations.pump();void this.following.pump();void this.pumpPublications().catch(error=>this.warning(error));void this.collect();return this;
+   this.restorations.pump();void this.following.pump();void this.pumpPublications().catch(error=>this.warning(error));void this.collect();
  }
  transferViews(){return this.transfers?Object.values(this.data.transfers).map(r=>this.transfers.view(r)):[];}
  async refreshDomain(){this.domain=await this.storage.wasm({op:'app_view',transfers:this.transferViews()});return this.domain;}
  serializeCore(work){const result=this.coreCommands.catch(()=>{}).then(work);this.coreCommands=result.then(()=>{},()=>{});return result;}
  async persistCandidate(candidate){let committed;
-  this.saving=this.saving.catch(()=>{}).then(async()=>{await this.storage.call({op:'save',state:{...structuredClone(this.data),application:candidate.checkpoint}});this.data.application=candidate.checkpoint;committed=await this.storage.wasm({op:'app_commit',token:candidate.token});});
+  this.saving=this.saving.catch(()=>{}).then(async()=>{await this.storage.call({op:'save',state:{...this.data,application:candidate.checkpoint}});this.data.application=candidate.checkpoint;committed=await this.storage.wasm({op:'app_commit',token:candidate.token});});
   try{await this.saving;}catch(error){await this.storage.wasm({op:'app_rollback',token:candidate.token});this.warning(error);throw error;}
   await this.refreshDomain();return committed.effects;
  }
- async transition(request,extra={}){const previous=this.domain?.settings;const candidate=await this.storage.wasm({op:'app_prepare',request,...extra,now:Date.now(),running:[...this.jobs.keys()],creating:this.creating.size});const effects=await this.persistCandidate(candidate);
+ async transition(request,extra={}){const previous=this.domain?.settings;const candidate=await this.storage.wasm({op:'app_prepare',request,...extra,now:Date.now(),running:[...this.jobs.keys()],creating:this.creating.size});if(candidate.read_only)return candidate.reply;const effects=await this.persistCandidate(candidate);
   for(const effect of effects){switch(effect.type){
    case 'create_torrent':{const d=effect.draft,task={operation:d.operation,canceled:false};this.creating.set(d.id,task);task.promise=this.createTorrent(d,task);break;}
    case 'cancel_creation':{const task=this.creating.get(effect.id);if(task)task.canceled=true;break;}
@@ -48,18 +63,23 @@ export class BrowserApp {
   }}this.changed();return candidate.reply;
  }
  core(request,extra){return this.serializeCore(()=>this.transition(request,extra));}
- reconcile(){return this.serializeCore(async()=>{await this.storage.wasm({op:'app_sync_posts',now:Math.floor(performance.now()),wall:Date.now()});await this.following.flush();const candidate=await this.storage.wasm({op:'app_reconcile',transfers:this.transferViews(),now:Date.now()});if(candidate.checkpoint===this.data.application){await this.storage.wasm({op:'app_rollback',token:candidate.token});return;}await this.persistCandidate(candidate);});}
+ reconcile(){return this.serializeCore(async()=>{await this.storage.wasm({op:'app_sync_posts',now:Math.floor(performance.now()),wall:Date.now()});await this.following.flush();const candidate=await this.storage.wasm({op:'app_reconcile',transfers:this.transferViews(),now:Date.now(),skip_unchanged:true});if(!candidate)return;await this.persistCandidate(candidate);});}
  async reserveSource(options){let catalog_reference=false,catalog_available=false;if(options.origin?.kind==='catalog'){await this.resources({type:'reference',parent:options.origin.parent,id:options.id});catalog_reference=true;catalog_available=!!this.data.transfers[options.origin.parent];}
   return this.serializeCore(async()=>{const candidate=await this.storage.wasm({op:'app_source_prepare',...options,catalog_reference,catalog_available});await this.persistCandidate(candidate);});
  }
- async scanCatalogs(){const {edges}=await this.resources({type:'retention'});await this.core({kind:'catalog_edges',edges});}
+ async scanCatalogs(){
+  // A deletion preview must see embedded references from verified paused catalogs.
+  await this.transfers.verifyPaused();
+  const {edges}=await this.resources({type:'retention'});
+  await this.core({kind:'catalog_edges',edges});
+ }
  async pruneSources(){const keep=new Set(this.domain.sources);for(const task of this.imports.values())for(const source of task.sources)if(source)keep.add(source);await this.storage.call({op:'prune_sources',keep:[...keep]});}
- async save(){this.saving=this.saving.catch(()=>{}).then(()=>this.storage.call({op:'save',state:structuredClone(this.data)}));try{await this.saving;}catch(error){this.warning(error);throw error;}}
+ async save(){this.saving=this.saving.catch(()=>{}).then(()=>this.storage.call({op:'save',state:this.data}));try{await this.saving;}catch(error){this.warning(error);throw error;}}
  warning(error){this.lastWarning=String(error.message||error);this.changed();}
  changed(){this.generation++;if(this.emitTimer||this.closed)return;this.emitTimer=setTimeout(()=>{this.emitTimer=null;void this.emit().catch(e=>this.warningOnce(e));},100);}
  warningOnce(error){this.lastWarning=String(error.message||error);for(const stream of this.streams)stream.onerror?.(new Event('error'));}
  async emit(){const snapshot=await this.snapshot();for(const stream of this.streams)stream.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));}
- events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);void this.snapshot().then(s=>target.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)}))).catch(e=>this.warningOnce(e));return target;}
+ events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);return target;}
  async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
  async snapshot(){await this.following.refreshAuthorizations();const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
  async resources(query){const data={};for(;;){const result=await this.storage.wasm({op:'app_query',query,data,transfers:this.transferViews()});if(!result.needs.length)return result.value;
@@ -104,7 +124,7 @@ export class BrowserApp {
   case 'open_catalog':await f.call({op:'open_catalog',post:c.post,id:c.id});break;
   case 'download_entry':{const id=await f.call({op:'download',post:c.post,catalog:c.catalog,index:c.index});await f.pump();return {id};}
   case 'catalog_page':return {...await f.call({op:'page',post:c.post,catalog:c.catalog,offset:c.offset}),...await this.resources({type:'dates',id:c.catalog})};
-  case 'read_catalog_body':return {body:(await this.resources({type:'content',id:c.catalog})).body};
+  case 'read_catalog_body':return {body:(await this.resources({type:'body',id:c.catalog})).body};
   case 'read_content':return this.resources({type:'content',id:c.id,offset:c.offset||0,parent:c.parent||null});
   case 'read_post_version':return f.call({op:'version',post:c.post,catalog:c.catalog,sequence:c.sequence});
   case 'read_post_history':return this.resources({type:'history',post_kind:c.post_kind,id:c.id});
@@ -127,10 +147,16 @@ export class BrowserApp {
  }
  async publishing(command){switch(command.action){
   case 'get_post':return (await this.resources({type:'own_post',id:command.id})).post;
-  case 'inspect_entry':{const {draft}=await this.storage.wasm({op:'app_draft',owner_kind:'own',id:command.id});for(const entry of draft.pages.find(p=>p.id===command.page)?.entries||[])if(entry.kind==='torrent'){const meta=await this.storage.wasm({op:'inspect_torrent',data:entry.data});if(meta.id===command.infohash)return {...await this.storage.wasm({op:'preview_content',data:entry.data}),source:entry.data};}throw Error('Torrent reference unavailable');}
+  case 'inspect_entry':{
+   const {draft}=await this.storage.wasm({op:'app_draft',owner_kind:'own',id:command.id});
+   const entry=draft.pages.find(p=>p.id===command.page)?.entries.find(e=>e.kind==='stored_torrent'&&e.data.infohash===command.infohash&&(!command.sha256||e.data.sha256===command.sha256));
+   if(!entry)throw Error('Torrent reference unavailable');
+   const data=await this.storage.wasm({op:'read_metainfo',reference:entry.data});
+   return {...await this.storage.wasm({op:'preview_content',data}),source:data};
+  }
   default:{const result=await this.core({kind:'publishing',command});await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
  }}
- async creation(command){const result=await this.core({kind:'creation',command});await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
+ async creation(command){const result=await this.core({kind:'creation',command});if(command.action==='list'||command.action==='get_draft')return result;await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
  async pumpPublications(){if(this.pumping||this.closed)return;this.pumping=true;try{for(;;){const ready=await this.core({kind:'event',event:{type:'start_publication'}});if(!ready)break;const operation=Number(ready.operation),id=ready.id;const job=this.publish(id,operation).finally(()=>{this.jobs.delete(id);this.changed();});this.jobs.set(id,job);}}finally{this.pumping=false;}}
  async publicationEvent(type,id,operation,fields={}){return this.core({kind:'event',event:{type,id,operation,...fields}});}
  async publish(id,operation){try{if(this.closed)return;

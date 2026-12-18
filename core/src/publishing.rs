@@ -67,7 +67,11 @@ pub fn reader_torrent_ids(draft: &Draft) -> Vec<serde_json::Value> {
     let mut ids = Vec::new();
     for page in &draft.pages {
         for (index, entry) in page.entries.iter().enumerate() {
-            if let feedtorrent_posts::publishing::Entry::Torrent { data, .. } = entry {
+            if let feedtorrent_posts::publishing::Entry::StoredTorrent { data, .. } = entry {
+                ids.push(
+                    serde_json::json!({"page":page.id,"index":index,"infohash":data.infohash}),
+                );
+            } else if let feedtorrent_posts::publishing::Entry::Torrent { data, .. } = entry {
                 if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
                     feedtorrent_bep::bep49::inspect_item(data)
                 {
@@ -467,6 +471,26 @@ pub fn validate(lib: &Library) -> Result<()> {
     Ok(())
 }
 pub fn view(lib: &Library, error: String) -> View {
+    let entries = lib
+        .posts
+        .iter()
+        .map(|(id, p)| {
+            (
+                id.clone(),
+                reader_torrent_ids(&p.draft)
+                    .iter()
+                    .filter_map(|e| e["infohash"].as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
+        .collect();
+    View {
+        entries,
+        ..summary(lib, error)
+    }
+}
+
+pub fn summary(lib: &Library, error: String) -> View {
     let retention = lib
         .posts
         .iter()
@@ -486,19 +510,6 @@ pub fn view(lib: &Library, error: String) -> View {
             (id.clone(), hashes)
         })
         .collect();
-    let entries = lib
-        .posts
-        .iter()
-        .map(|(id, p)| {
-            (
-                id.clone(),
-                reader_torrent_ids(&p.draft)
-                    .iter()
-                    .filter_map(|e| e["infohash"].as_str().map(str::to_owned))
-                    .collect(),
-            )
-        })
-        .collect();
     View {
         published_roots: lib
             .posts
@@ -506,7 +517,7 @@ pub fn view(lib: &Library, error: String) -> View {
             .map(|(id, p)| (id.clone(), confirmed(p).map(|p| p.root)))
             .collect(),
         retention,
-        entries,
+        entries: BTreeMap::new(),
         busy: BTreeSet::new(),
         records: lib
             .posts
@@ -1180,9 +1191,13 @@ pub fn reader_draft(
         );
     };
     let matches = if f.draft.pages.iter().any(|p| {
-        p.entries
-            .iter()
-            .any(|e| matches!(e, feedtorrent_posts::publishing::Entry::Files { .. }))
+        p.entries.iter().any(|e| {
+            matches!(
+                e,
+                feedtorrent_posts::publishing::Entry::Files { .. }
+                    | feedtorrent_posts::publishing::Entry::StoredTorrent { .. }
+            )
+        })
     }) {
         f.revision == f.published_revision
     } else {

@@ -1,5 +1,7 @@
 import {test,expect,chromium,firefox,webkit} from '@playwright/test';
 import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
+import bencode from 'bencode';
 import {readFile,rm} from 'node:fs/promises';
 import {join,resolve,extname,sep} from 'node:path';
 import {temporary,startApp,cleanup} from './helpers.mjs';
@@ -27,7 +29,140 @@ async function fixture(browserName:string){
 }
 const row=(page:any)=>page.evaluate(async()=>{const db=await new Promise<IDBDatabase>((resolve,reject)=>{const r=indexedDB.open('feedtorrent-browser',1);r.onupgradeneeded=()=>r.result.createObjectStore('state');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});try{return await new Promise<any>((resolve,reject)=>{const r=db.transaction('state').objectStore('state').get('app');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}finally{db.close();}});
 const namespaces=(page:any)=>page.evaluate(async()=>{const names=[];for await(const [name]of (await navigator.storage.getDirectory() as any).entries())names.push(name);return names.sort();});
-const reset=async(page:any)=>{const navigation=page.waitForURL((u:URL)=>u.pathname==='/sub/'&&!u.search&&!u.hash,{waitUntil:'commit'});await page.evaluate(()=>{void (window as any)._full_reset();});await navigation;await ready(page);};
+// The corrupt-store case already starts at /sub/. Wait for a new document
+// before checking services, even when reset replaces the URL with itself.
+const resetNavigation=(page:any)=>{
+ const target=new URL('/sub/',page.url()).href;
+ return page.waitForEvent('framenavigated',(frame:any)=>frame===page.mainFrame()&&frame.url()===target);
+};
+const reset=async(page:any)=>{
+ const navigation=resetNavigation(page);
+ await page.evaluate(()=>{void (window as any)._full_reset();});
+ await navigation;await ready(page);
+};
+
+test('Web renders from one snapshot while a paused cache is being verified',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;
+ try{
+  await page.goto(base+'/sub/');await ready(page);
+  await page.goto(base+'/sub/empty');
+  await expect.poll(()=>page.evaluate(()=>navigator.locks.request(
+   'feedtorrent-browser-owner',{ifAvailable:true},lock=>!!lock
+  ))).toBe(true);
+  const pieceLength=16384,pieceCount=20,length=pieceLength*pieceCount,name='Paused startup fixture';
+  const bits=createHash('sha1').update(Buffer.alloc(pieceLength,71)).digest();
+  const info={length,name,'piece length':pieceLength,pieces:Buffer.concat(Array(pieceCount).fill(bits))};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  const metainfo=Array.from(bencode.encode({info}));
+  await page.evaluate(async({id,metainfo,pieceLength,pieceCount,name,length})=>{
+   const db=await new Promise<IDBDatabase>((ok,fail)=>{const request=indexedDB.open('feedtorrent-browser',1);request.onsuccess=()=>ok(request.result);request.onerror=()=>fail(request.error);});
+   try{
+    const state=await new Promise<any>((ok,fail)=>{const request=db.transaction('state').objectStore('state').get('app');request.onsuccess=()=>ok(request.result);request.onerror=()=>fail(request.error);});
+    const origin=await navigator.storage.getDirectory(),root=await origin.getDirectoryHandle('feedtorrent-'+state.storage_namespace);
+    const pieces=await root.getDirectoryHandle('pieces',{create:true}),dir=await pieces.getDirectoryHandle(id,{create:true});
+    const bytes=new Uint8Array(pieceLength).fill(71);
+    for(let i=0;i<pieceCount;i++){
+     if(i===pieceCount-1)bytes[0]=0;
+     const file=await dir.getFileHandle(String(i),{create:true}),writer=await file.createWritable();
+     await writer.write(bytes);await writer.close();
+    }
+    state.transfers={[id]:{id,name,metainfo:new Uint8Array(metainfo),active:false,payload_enabled:true,permission:'explicit',pinned:true,owners:[],error:'',kind:'torrent',sourceTrackers:[],cachedFiles:[{name,length,verified:length,ready:true}]}};
+    await new Promise<void>((ok,fail)=>{const tx=db.transaction('state','readwrite');tx.oncomplete=()=>ok();tx.onabort=()=>fail(tx.error);tx.objectStore('state').put(state,'app');});
+   }finally{db.close();}
+  },{id,metainfo,pieceLength,pieceCount,name,length});
+
+  await page.addInitScript(()=>{
+   const NativeWorker=globalThis.Worker;
+   let steps=0;
+   globalThis.Worker=class extends NativeWorker {
+    postMessage(data:any,...options:any[]){
+     const send=()=>Reflect.apply(NativeWorker.prototype.postMessage,this,[data,...options]);
+     if(data?.value?.op==='cached_step'&&++steps===2){
+      (window as any).releaseCacheStep=send;
+      return;
+     }
+     send();
+    }
+   };
+  });
+  await context.route('**/browser/entry.js',async route=>{
+   const response=await route.fetch(),source=await response.text();
+   const marker="await import('../main.js');";
+   expect(source).toContain(marker);
+   await route.fulfill({response,body:source.replace(marker,`
+    const execute=window.feedtorrentServices.execute;
+    window.initialSnapshots=0;
+    window.feedtorrentServices.execute=async(operation,...args)=>{
+     if(operation.kind==='snapshot'&&++window.initialSnapshots===1)
+      await new Promise(resolve=>window.releaseInitialSnapshot=resolve);
+     return execute(operation,...args);
+    };
+    const scanCatalogs=app.scanCatalogs.bind(app);
+    app.scanCatalogs=()=>{window.scanningCatalogs=true;return scanCatalogs();};
+   `+marker)});
+  });
+  await page.goto(base+'/sub/#/new',{waitUntil:'commit'});
+  await page.waitForFunction(()=>!!(window as any).releaseInitialSnapshot);
+  await expect(page.locator('#status')).toHaveText('Starting…');
+  await expect(page.locator('#news-view')).toBeHidden();
+  await page.evaluate(()=>(window as any).releaseInitialSnapshot());
+  await ready(page);
+  await page.waitForFunction(()=>!!(window as any).releaseCacheStep);
+  await expect(page.locator('#news-heading')).toBeVisible();
+  expect(await page.evaluate(()=>(window as any).initialSnapshots)).toBe(1);
+
+  await page.locator('#transfers-nav').click();
+  expect((await snapshot(page)).transfers).toEqual(expect.arrayContaining([
+   expect.objectContaining({id,state:'Checking',active:false,verified:0,files:[]}),
+  ]));
+  const readError=await page.evaluate(async id=>{
+   try{
+    await (window as any).feedtorrentServices.execute({kind:'command',command:{type:'reveal',id,file:0}});
+    return 'unexpected';
+   }catch(error){return String(error);}
+  },id);
+  expect(readError).toContain('Piece verification failed');
+
+  await page.evaluate(id=>{
+   const w=window as any;
+   w.previewFinished=false;
+   w.removalPreview=w.feedtorrentServices.execute({
+    kind:'command',command:{type:'preview_removal',target:{kind:'torrent',id,delete_files:true}},
+   }).then(()=>true,()=>false).finally(()=>{w.previewFinished=true;});
+  },id);
+  await page.waitForFunction(()=>(window as any).scanningCatalogs===true);
+  expect(await page.evaluate(()=>(window as any).previewFinished)).toBe(false);
+  await page.evaluate(()=>(window as any).releaseCacheStep());
+  expect(await page.evaluate(()=>(window as any).removalPreview)).toBe(true);
+  await expect.poll(async()=> (await snapshot(page)).transfers.find((t:any)=>t.id===id)).toMatchObject({
+   state:'Paused',active:false,verified:length-pieceLength,
+   files:[expect.objectContaining({ready:false})],
+  });
+ }finally{await f.close();}
+});
+
+test('Web can retry startup after the owning tab closes',async({browserName})=>{
+ const f=await fixture(browserName),{page,context,base}=f;
+ try{
+  await page.goto(base+'/sub/');
+  await ready(page);
+  const other=await context.newPage(),target=base+'/sub/#/library';
+  await other.goto(target);
+  await expect(other.locator('#notice')).toContainText('already active in another tab');
+  await expect(other.locator('#open-button')).toBeDisabled();
+
+  await page.close();
+  await expect.poll(()=>other.evaluate(()=>navigator.locks.request(
+   'feedtorrent-browser-owner',{ifAvailable:true},lock=>!!lock
+  ))).toBe(true);
+  await expect(other.locator('#notice')).toBeVisible();
+
+  await other.getByRole('button',{name:'Retry',exact:true}).click({timeout:3000});
+  await ready(other);
+  await expect(other.locator('#notice')).toBeHidden();
+  await expect(other).toHaveURL(target);
+ }finally{await f.close();}
+});
 
 test('Web reset removes owned data, preserves neighbors, rejects another owner and retries partial errors',async({browserName})=>{
  const f=await fixture(browserName),{page,context,base}=f;const errors:string[]=[];page.on('pageerror',(e:any)=>errors.push(e.message));
@@ -77,7 +212,7 @@ test('Web reset is available for corrupt stores and while startup owns the lock'
   await page.goto(base+'/sub/?magnet=old#/open?magnet=magnet%3A%3Fxt%3Durn%3Abtih%3A'+'a'.repeat(40),{waitUntil:'domcontentloaded'});await expect.poll(()=>requested).toBe(true);
   await page.evaluate(()=>{(window as any).resetResult=(window as any)._full_reset().catch((e:any)=>{(window as any).resetError=String(e);});});
   const observer=await context.newPage();await observer.goto(base+'/sub/empty');expect(await observer.evaluate(()=>navigator.locks.request('feedtorrent-browser-owner',{ifAvailable:true},lock=>!!lock))).toBe(false);await observer.close();
-  expect(await page.evaluate(()=>!!(window as any).feedtorrentServices)).toBe(false);await context.unroute('**/browser/feedtorrent.wasm');const navigation=page.waitForURL((u:URL)=>!u.search&&!u.hash,{waitUntil:'commit'});release();await navigation;await ready(page);expect((await snapshot(page)).posts).toHaveLength(1);await expect(page.locator('#open-dialog')).toBeHidden();
+  expect(await page.evaluate(()=>!!(window as any).feedtorrentServices)).toBe(false);await context.unroute('**/browser/feedtorrent.wasm');const navigation=resetNavigation(page);release();await navigation;await ready(page);expect((await snapshot(page)).posts).toHaveLength(1);await expect(page.locator('#open-dialog')).toBeHidden();
  }finally{release();await f.close();}
 });
 
@@ -104,8 +239,45 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
   await page.evaluate(()=>{const original=navigator.storage.getDirectory.bind(navigator.storage);let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);(window as any).releaseReset=release;navigator.storage.getDirectory=async()=>{(window as any).deleting=true;await gate;return original();};(window as any).reset=(window as any)._full_reset();});
   await expect.poll(()=>page.evaluate(()=>(window as any).deleting)).toBe(true);
   expect(await page.evaluate(async()=>{const app=(window as any).testApp;(window as any).releaseImport();return {uploadRejected:await (window as any).upload,bodyRejected:await (window as any).pendingBody,closed:app.storage.closed,pending:app.storage.pending.size,transfers:app.transfers.live.size,network:app.network.controllers.size,previews:app.previews.active.size,same:app.close()===app.close()};})).toEqual({uploadRejected:true,bodyRejected:true,closed:true,pending:0,transfers:0,network:0,previews:0,same:true});
-  const navigation=page.waitForURL((u:URL)=>u.pathname==='/sub/'&&!u.hash&&!u.search,{waitUntil:'commit'});await page.evaluate(()=>(window as any).releaseReset());await navigation;await ready(page);const state=await snapshot(page);expect(state.publishing.has_key).toBe(false);expect(state.publishing.posts).toHaveLength(0);expect(state.transfers).toHaveLength(0);expect(state.posts).toHaveLength(1);
+  const navigation=resetNavigation(page);await page.evaluate(()=>(window as any).releaseReset());await navigation;await ready(page);const state=await snapshot(page);expect(state.publishing.has_key).toBe(false);expect(state.publishing.posts).toHaveLength(0);expect(state.transfers).toHaveLength(0);expect(state.posts).toHaveLength(1);
  }finally{releasePut();await f.close();}
 });
 
 test('native entry does not expose the browser reset',async({page})=>{const root=await temporary();let app:any;try{app=await startApp(root);await page.goto(app.url);await expect(page.locator('#open-button')).toBeEnabled();expect(await page.evaluate(()=>typeof (window as any)._full_reset)).toBe('undefined');}finally{await cleanup(root,app);}});
+
+test('An unchanged Web profile opens and polls without rewriting its drafts',async({browserName})=>{
+ const f=await fixture(browserName);
+ try{
+  await f.page.goto(f.base+'/sub/empty');
+  const result=await f.page.evaluate(async()=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   const setup=new BrowserApp();
+   let id:string;
+   try{
+    await setup.storage.call({op:'init'});
+    await setup.storage.call({op:'save',state:{version:2,application:null,checkpoint:null,transfers:{},retained:{},storage_namespace:'d'.repeat(32)}});
+   }finally{await setup.close();}
+   const writer=new BrowserApp();
+   try{
+    await writer.start({deferBackground:true});
+    const draft=await writer.execute({kind:'creation',command:{action:'create_draft'}});
+    id=draft.id;
+    draft.draft.pages[0].body='x'.repeat(256*1024);
+    await writer.execute({kind:'creation',command:{action:'save_draft',id,revision:draft.revision,post:true,copy_files:true,draft:draft.draft}});
+   }finally{await writer.close();}
+   const reader=new BrowserApp();
+   const send=reader.storage.call.bind(reader.storage);
+   let writes=0;
+   reader.storage.call=(request:any)=>{if(request.op==='save')writes++;return send(request);};
+   try{
+    await reader.start({deferBackground:true});
+    const listed=await reader.execute({kind:'creation',command:{action:'list'}});
+    const draft=await reader.execute({kind:'creation',command:{action:'get_draft',id}});
+    await reader.tick();
+    const snapshot=await reader.snapshot();
+    return {writes,ready:snapshot.ready,listed:listed.drafts.length,length:draft.draft.pages[0].body.length,warning:snapshot.warning};
+   }finally{await reader.close();}
+  });
+  expect(result).toEqual({writes:0,ready:true,listed:1,length:256*1024,warning:''});
+ }finally{await f.close();}
+});

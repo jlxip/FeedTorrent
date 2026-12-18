@@ -71,6 +71,7 @@ try {
   await app.command({type:'open_catalog',post:fx.postId,id:t.id});
   await wait(async()=>(await app.api()).transfers.some(x=>x.id===t.id&&x.state==='Awaiting approval'&&x.held),'Download retries removed catalog');
   await app.command({type:'pause',id:t.id});
+  await assert.rejects(() => app.command({type:'resume',id:t.id}), /approval/);
   await app.deletePost('followed',fx.postId);
   await wait(async()=>!(await app.api()).transfers.length&&!(await app.api()).cleanup.length,'delete paused post');
   await app.stop();
@@ -90,6 +91,12 @@ try {
       'held restore failure');
   assert(failed.held);
   await rm(t.save_path);
+  // Let background staging win the race with Resume.
+  await app.command({type: 'open_catalog', post: fx.postId, id: t.id});
+  await wait(async () => (await app.api()).transfers.some(
+      x => x.id === t.id && x.held && !x.active && x.state === 'Paused'),
+      'held catalog restaged after path repair');
+  assert.equal(fx.head.requests, 0);
   await app.command({type: 'resume', id: t.id});
   await wait(
       async () =>

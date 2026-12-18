@@ -30,7 +30,7 @@
         <nav aria-label="Sections">
           <section>
             <div role="group" aria-label="Main"><ul>
-              <li class="sidebar-new-row"><a href="#/new" id="new-nav"><span>New posts</span><span id="new-count" class="badge" data-variant="secondary" hidden></span></a><button type="button" class="btn sidebar-close" data-variant="ghost" data-size="icon-sm" aria-label="Close sections">×</button></li>
+              <li class="sidebar-new-row"><a href="#/new" id="new-nav"><span>Feed</span><span id="new-count" class="badge" data-variant="secondary" hidden></span></a><button type="button" class="btn sidebar-close" data-variant="ghost" data-size="icon-sm" aria-label="Close sections">×</button></li>
               <li><a href="#/library" id="transfers-nav"><span>Library</span></a></li>
             </ul></div>
             <div role="group" aria-labelledby="posts-label">
@@ -56,12 +56,19 @@
       </div>
       <div id="notice" class="alert" data-variant="destructive" role="alert" hidden><section></section></div>
       <section id="news-view" hidden aria-labelledby="news-heading">
-        <div class="list-heading"><h2 id="news-heading">New posts</h2><label class="label news-filter"><input type="checkbox" class="input" id="news-hide-read"> Hide read posts</label><button type="button" class="btn" data-variant="ghost" id="news-refresh">Refresh</button></div>
+        <div class="list-heading">
+          <h2 id="news-heading" tabindex="-1">Feed</h2><span id="news-unread-count" class="badge" data-variant="secondary" hidden></span>
+          <div class="button-group news-filter" role="group" aria-label="Show posts">
+            <button type="button" class="btn" data-variant="secondary" id="news-all" aria-pressed="true">All</button>
+            <button type="button" class="btn" data-variant="outline" id="news-unread" aria-pressed="false">Unread</button>
+          </div>
+          <button type="button" class="btn" data-variant="ghost" id="news-refresh" aria-label="Refresh" data-action-tooltip="Refresh">Refresh</button>
+        </div>
         <div id="news-error" class="alert" data-variant="destructive" role="alert" hidden><section></section></div>
         <div id="news-post-error" class="alert" data-variant="destructive" role="alert" hidden><section></section></div>
         <p id="news-status" class="muted" role="status"></p>
         <div id="news-empty" class="empty" role="status" hidden><header><h3>No updates</h3></header></div>
-        <div id="news-list" role="list" aria-label="Post updates"></div>
+        <div id="news-list" aria-label="Post updates"></div>
         <nav id="news-pages" class="catalog-pages" aria-label="Updates pages"><button type="button" class="btn" data-variant="ghost" id="news-previous">Previous</button><span id="news-range" class="muted"></span><button type="button" class="btn" data-variant="ghost" id="news-next">Next</button></nav>
       </section>
       <section id="transfer-view" hidden>

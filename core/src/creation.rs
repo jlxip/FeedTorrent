@@ -312,6 +312,7 @@ pub fn common_files(draft: &Draft) -> Result<Vec<CommonFile>> {
                 path: vec![name.clone()],
                 data: data.clone(),
             }),
+            Entry::StoredTorrent { .. } => bail!("Load torrent metadata before building"),
             Entry::Page { .. } => {}
         }
     }

@@ -50,7 +50,10 @@ pub fn append(draft: &mut Draft, page: u64, files: Vec<SourceFile>) -> Result<()
     for entry in &page.entries {
         match entry {
             Entry::Files { files, .. } => existing.extend(files.iter().map(|f| f.path.clone())),
-            Entry::Torrent {
+            Entry::StoredTorrent {
+                original: Some(f), ..
+            }
+            | Entry::Torrent {
                 original: Some(f), ..
             } => {
                 existing.insert(f.path.clone());
@@ -86,12 +89,10 @@ pub fn post_entries(
         let meta = page
             .entries
             .iter()
-            .filter_map(|e| {
-                if let Entry::Torrent { data, .. } = e {
-                    Some(data.len() as u64)
-                } else {
-                    None
-                }
+            .filter_map(|e| match e {
+                Entry::Torrent { data, .. } => Some(data.len() as u64),
+                Entry::StoredTorrent { data, .. } => Some(data.length as u64),
+                _ => None,
             })
             .sum::<u64>();
         total

@@ -313,16 +313,17 @@ try {
   const recoveredLibrary = (await app.api()).library_posts.find(p => p.post_kind === "own" && p.id === id);
   assert.equal(recoveredLibrary.state, "Published");
   assert.equal(recoveredLibrary.error, "");
+  // DHT nodes retain the old endpoint. Keep it live for both pages,
+  // including the nested one that the current-catalog reader never seeds.
+  const publisherPort = (await app.api()).listen_port;
   await app.stop();
-  // Restart changes the peer port. A renewed BEP46 record doesn't imply
-  // that the new endpoint is discoverable for every page of the post.
   const announced = new Set();
   const observeCatalog = (peer, infoHash) => {
     announced.add(`${peer.port}:${infoHash.toString("hex")}`);
   };
   for (const node of nodes) node.on("announce", observeCatalog);
   const putsBeforeRestart = recoveryPuts;
-  app = await startApp(join(root, "publisher"), args);
+  app = await startApp(join(root, "publisher"), [...args, "--peer-port", String(publisherPort)]);
   resources.push(app);
   await wait(async () => {
     const s = await app.api(), f = s.publishing.posts.find(p => p.id === id);
@@ -335,11 +336,15 @@ try {
       && persisted.posts[id].state === "Published";
   }, "reactivated publication remains healthy after restart");
   for (const node of nodes) node.off("put", observeRecovery);
-  const publisherPort = (await app.api()).listen_port;
+  assert.equal((await app.api()).listen_port, publisherPort);
   const pages = Object.values(recoveryAfter.posts[id].published.pages);
   assert.equal(pages.length, 2);
   await wait(
-    () => pages.every(page => announced.has(`${publisherPort}:${page.hash}`)),
+    async () => {
+      const {transfers} = await app.api();
+      return pages.every(page => announced.has(`${publisherPort}:${page.hash}`)
+        && transfers.some(t => t.id === page.hash && t.state === "Seeding"));
+    },
     "restarted publisher announced both catalogs on its current port",
   );
   for (const node of nodes) node.off("announce", observeCatalog);

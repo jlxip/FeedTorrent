@@ -11,6 +11,56 @@ use std::{
 
 pub const MAX_BODY: usize = 1024 * 1024;
 pub const MAX_DRAFT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DRAFT_PAGES: usize = 256;
+pub const MAX_PAGE_ITEMS: usize = 1024;
+
+#[derive(Default)]
+pub struct DraftContentSize(usize);
+
+impl DraftContentSize {
+    pub fn add_body(&mut self, body: &str) -> Result<()> {
+        self.add(body.len())
+    }
+
+    pub fn add_entry(&mut self, entry: &Entry) -> Result<()> {
+        match entry {
+            Entry::Page { .. } => Ok(()),
+            Entry::StoredTorrent { data, original, .. } => {
+                self.add(data.length)?;
+                if let Some(file) = original {
+                    self.add_file(file)?;
+                }
+                Ok(())
+            }
+            Entry::Torrent { data, original, .. } => {
+                self.add(data.len())?;
+                if let Some(file) = original {
+                    self.add_file(file)?;
+                }
+                Ok(())
+            }
+            Entry::Files { files, .. } => {
+                for file in files {
+                    self.add_file(file)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn add_file(&mut self, file: &SourceFile) -> Result<()> {
+        self.add(file.source.len() + file.path.iter().map(String::len).sum::<usize>() + 64)
+    }
+
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        let total = self.0.saturating_add(bytes);
+        if total > MAX_DRAFT_BYTES {
+            return Err(err("Draft content exceeds 32 MiB"));
+        }
+        self.0 = total;
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -31,6 +81,15 @@ pub enum Entry {
     Page {
         page: u64,
     },
+    // Only the Web adapter can materialize OPFS references. Native inputs
+    // and portable publications continue to require the actual metainfo.
+    #[cfg_attr(not(target_arch = "wasm32"), serde(skip_deserializing))]
+    StoredTorrent {
+        name: String,
+        data: StoredMetainfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original: Option<SourceFile>,
+    },
     Torrent {
         name: String,
         data: Vec<u8>,
@@ -43,6 +102,34 @@ pub enum Entry {
         linked: bool,
         copy: bool,
     },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredMetainfo {
+    pub source: String,
+    pub length: usize,
+    pub infohash: String,
+    pub sha256: String,
+}
+impl StoredMetainfo {
+    pub fn validate(&self) -> Result<()> {
+        if self.length == 0
+            || self.length > MAX_METAINFO
+            || !self.source.strip_prefix("sources/").is_some_and(|s| {
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || self.infohash.len() != 40
+            || self.sha256.len() != 64
+            || !self
+                .infohash
+                .bytes()
+                .chain(self.sha256.bytes())
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(err("Invalid stored torrent reference"));
+        }
+        Ok(())
+    }
 }
 /// Local host references only. Absolute source paths never enter shared metainfo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +273,9 @@ impl Draft {
                                 .title
                                 .clone();
                             (format!("{title}.torrent"), self.page(*page)?)
+                        }
+                        Entry::StoredTorrent { .. } => {
+                            return Err(err("Load torrent metadata before building"))
                         }
                         Entry::Torrent { name, data, .. } => (name.clone(), data.clone()),
                         Entry::Files { name, .. } => (
@@ -489,22 +579,20 @@ impl Draft {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.pages.is_empty() || self.pages.len() > 256 {
+        if self.pages.is_empty() || self.pages.len() > MAX_DRAFT_PAGES {
             return Err(err("A draft needs between 1 and 256 pages"));
         }
         let pages: BTreeMap<_, _> = self.pages.iter().map(|p| (p.id, p)).collect();
         if pages.len() != self.pages.len() {
             return Err(err("Duplicate page identifier"));
         }
-        let mut bytes = 0usize;
+        let mut content = DraftContentSize::default();
         for p in &self.pages {
             component(&p.title)?;
-            if p.body.len() > MAX_BODY || p.entries.len() > 1024 {
+            if p.body.len() > MAX_BODY || p.entries.len() > MAX_PAGE_ITEMS {
                 return Err(err("Page exceeds body or item limit"));
             }
-            bytes = bytes
-                .checked_add(p.body.len())
-                .ok_or_else(|| err("Draft too large"))?;
+            content.add_body(&p.body)?;
             for entry in &p.entries {
                 if let Entry::Files { name, files, .. } = entry {
                     component(name)?;
@@ -523,51 +611,52 @@ impl Draft {
                         for c in &f.path {
                             component(c)?;
                         }
-                        bytes = bytes
-                            .checked_add(
-                                f.source.len() + f.path.iter().map(String::len).sum::<usize>() + 64,
-                            )
-                            .ok_or_else(|| err("Draft too large"))?;
                     }
                 }
-                if let Entry::Torrent {
-                    name,
-                    data,
-                    original,
-                } = entry
-                {
-                    component(name)?;
-                    if data.len() > MAX_METAINFO
-                        || !matches!(inspect_item(data), ItemContent::Torrent(_))
-                    {
-                        return Err(err("Expected a valid .torrent, at most 8 MiB"));
+                let torrent = match entry {
+                    Entry::Torrent {
+                        name,
+                        data,
+                        original,
+                    } => {
+                        if data.len() > MAX_METAINFO
+                            || !matches!(inspect_item(data), ItemContent::Torrent(_))
+                        {
+                            return Err(err("Expected a valid .torrent, at most 8 MiB"));
+                        }
+                        Some((name, data.len(), original))
                     }
+                    Entry::StoredTorrent {
+                        name,
+                        data,
+                        original,
+                    } => {
+                        data.validate()?;
+                        if original.as_ref().is_some_and(|f| f.source != data.source) {
+                            return Err(err("Mismatched torrent source"));
+                        }
+                        Some((name, data.length, original))
+                    }
+                    _ => None,
+                };
+                if let Some((name, length, original)) = torrent {
+                    component(name)?;
                     if let Some(f) = original {
                         if f.path.is_empty()
                             || f.source.is_empty()
                             || f.source.chars().any(char::is_control)
                             || f.modified.is_empty()
-                            || f.length != data.len() as u64
+                            || f.length != length as u64
                         {
                             return Err(err("Invalid original metainfo reference"));
                         }
                         for c in &f.path {
                             component(c)?;
                         }
-                        bytes = bytes
-                            .checked_add(
-                                f.source.len() + f.path.iter().map(String::len).sum::<usize>() + 64,
-                            )
-                            .ok_or_else(|| err("Draft too large"))?;
                     }
-                    bytes = bytes
-                        .checked_add(data.len())
-                        .ok_or_else(|| err("Draft too large"))?;
                 }
+                content.add_entry(entry)?;
             }
-        }
-        if bytes > MAX_DRAFT_BYTES {
-            return Err(err("Draft content exceeds 32 MiB"));
         }
         fn walk(
             id: u64,
@@ -666,6 +755,9 @@ impl Draft {
                                 .title
                                 .clone();
                             (format!("{title}.torrent"), self.page(*page)?)
+                        }
+                        Entry::StoredTorrent { .. } => {
+                            return Err(err("Load torrent metadata before building"))
                         }
                         Entry::Torrent { name, data, .. } => (name.clone(), data.clone()),
                         Entry::Files { .. } => {

@@ -150,12 +150,17 @@ impl PostManager {
     pub fn news_revision(&self) -> String {
         self.state.news.revision.to_string()
     }
+
+    fn latest_news(&self, anchor: u64) -> impl Iterator<Item = &NewsRecord> {
+        let mut seen = std::collections::HashSet::new();
+        self.state.news.entries.iter().rev().filter(move |entry| {
+            entry.order <= anchor && seen.insert(entry.post.as_str()) && self.followed(&entry.post)
+        })
+    }
+
     pub fn news_unread(&self) -> usize {
-        self.state
-            .news
-            .entries
-            .iter()
-            .filter(|n| !n.read && self.followed(&n.post))
+        self.latest_news(self.state.news.next_order)
+            .filter(|entry| !entry.read)
             .count()
     }
     /// An anchor freezes membership while paging; later posts stay outside it.
@@ -170,12 +175,8 @@ impl PostManager {
             None => self.state.news.next_order,
         };
         let rows: Vec<_> = self
-            .state
-            .news
-            .entries
-            .iter()
-            .rev()
-            .filter(|n| n.order <= anchor && self.followed(&n.post) && (!hide_read || !n.read))
+            .latest_news(anchor)
+            .filter(|entry| !hide_read || !entry.read)
             .collect();
         let posts = self.views();
         let entries = rows

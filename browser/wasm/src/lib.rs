@@ -18,6 +18,7 @@ use std::{
 };
 use zeroize::Zeroize;
 mod application;
+mod metainfo;
 thread_local! {
     static POSTS: RefCell<PostManager> = RefCell::new(PostManager::new());
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -251,7 +252,12 @@ pub fn dispatch(v: Value) -> Result<Value> {
                 })?;
             }
             feedtorrent_core::capabilities::Capabilities::web().check_draft(&draft)?;
+            metainfo::store_draft(&mut draft, true)?;
             return Ok(json!(draft));
+        }
+        "read_metainfo" => {
+            let reference = serde_json::from_value(v["reference"].clone())?;
+            return Ok(json!(metainfo::read(&reference)?));
         }
         "validate_draft" => {
             let draft: Draft = serde_json::from_value(v["draft"].clone())?;
@@ -363,7 +369,7 @@ pub fn dispatch(v: Value) -> Result<Value> {
             return Ok(signed(pointer.record()));
         }
         "build_torrent" => {
-            let draft: Draft = serde_json::from_value(v["draft"].clone())?;
+            let draft = metainfo::for_build(serde_json::from_value(v["draft"].clone())?)?;
             let files = feedtorrent_core::creation::common_files(&draft)?;
             let mut builder = FeedBuilder::new(s(&v, "name")?);
             builder.entries = files
@@ -387,7 +393,7 @@ pub fn dispatch(v: Value) -> Result<Value> {
             );
         }
         "build" => {
-            let draft: Draft = serde_json::from_value(v["draft"].clone())?;
+            let draft = metainfo::for_build(serde_json::from_value(v["draft"].clone())?)?;
             let key = bep46::parse_magnet(s(&v, "magnet")?)?;
             let previous: BTreeMap<u64, Previous> = serde_json::from_value(v["previous"].clone())?;
             let root = v["previous_root"]
@@ -609,6 +615,44 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+    #[test]
+    fn idle_web_startup_has_no_pending_writes() {
+        dispatch(json!({"op":"restore","checkpoint":null,"now":0})).unwrap();
+        let load = |checkpoint: Value| {
+            dispatch(json!({"op":"app_load","checkpoint":checkpoint,"legacy":null,"transfers":[],"now":1000})).unwrap()
+        };
+        let initial = load(Value::Null);
+        assert!(initial["checkpoint"].is_string());
+        assert_eq!(
+            load(initial["checkpoint"].clone())["checkpoint"],
+            Value::Null
+        );
+        for request in [
+            json!({"kind":"creation","command":{"action":"list"}}),
+            json!({"kind":"event","event":{"type":"start_publication"}}),
+        ] {
+            let result = dispatch(
+                json!({"op":"app_prepare","request":request,"running":[],"creating":0,"now":1000}),
+            )
+            .unwrap();
+            assert_eq!(result["read_only"], true);
+            assert!(result.get("token").is_none());
+        }
+        let reconcile = |transfers: Value| {
+            dispatch(json!({"op":"app_reconcile","transfers":transfers,"now":1000,"skip_unchanged":true})).unwrap()
+        };
+        assert_eq!(reconcile(json!([])), Value::Null);
+        let transfer = feedtorrent_core::transfer::Transfer {
+            id: "a".repeat(40),
+            kind: "torrent".into(),
+            ..Default::default()
+        };
+        let candidate = reconcile(json!([transfer]));
+        assert!(candidate["checkpoint"].is_string());
+        dispatch(json!({"op":"app_commit","token":candidate["token"]})).unwrap();
+        assert_eq!(reconcile(json!([transfer])), Value::Null);
+    }
+
     #[test]
     fn application_candidate_is_invisible_until_committed_and_rollback_preserves_state() {
         dispatch(json!({"op":"restore","checkpoint":null,"now":0})).unwrap();

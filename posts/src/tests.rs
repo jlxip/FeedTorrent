@@ -963,12 +963,14 @@ fn news_tracks_observed_roots_not_signatures_and_survives_restart() {
     let page = m.news_page(0, None, false).unwrap();
     assert_eq!(page.entries[0].sequence, "9007199254740994");
     assert_eq!(page.entries[0].detected_ms, Some(800));
-    assert_eq!(page.entries[1].detected_ms, Some(1000));
-    assert!(page.entries[1].read);
+    assert_eq!(page.total, 1);
+    let anchored = m.news_page(0, Some(&first.anchor), false).unwrap();
+    assert_eq!(anchored.entries[0].detected_ms, Some(1000));
+    assert!(anchored.entries[0].read);
     let mut restored = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
     restored.start(0);
     restored.observe_news(2000).unwrap();
-    assert_eq!(restored.news_page(0, None, false).unwrap().total, 2);
+    assert_eq!(restored.news_page(0, None, false).unwrap().total, 1);
     assert_eq!(restored.news_unread(), 1);
     restored.unfollow(&id).unwrap();
     assert_eq!(restored.news_page(0, None, false).unwrap().total, 0);
@@ -977,8 +979,15 @@ fn news_tracks_observed_roots_not_signatures_and_survives_restart() {
         .follow(&format_magnet(&key()), Config::default(), 1)
         .unwrap();
     restored.observe_news(3000).unwrap();
-    assert_eq!(restored.news_page(0, None, false).unwrap().total, 2);
-    assert!(restored.news_page(0, None, false).unwrap().entries[1].read);
+    assert_eq!(restored.news_page(0, None, false).unwrap().total, 1);
+    assert!(!restored.news_page(0, None, false).unwrap().entries[0].read);
+    assert!(
+        restored
+            .news_page(0, Some(&first.anchor), false)
+            .unwrap()
+            .entries[0]
+            .read
+    );
 }
 
 #[test]
@@ -1013,18 +1022,39 @@ fn news_paging_is_anchored_and_does_not_depend_on_the_event_queue() {
         h[..8].copy_from_slice(&(seq as u64).to_le_bytes());
         m.receive_record(&id, record(h, seq), seq as u64).unwrap();
     }
+    // Same signer, title and catalog can belong to distinct posts with different salts.
+    for salt in 3..=107 {
+        let signer = signer();
+        let key = feedtorrent_bep::bep44::MutableKey::new(signer.public_key(), vec![salt]).unwrap();
+        let other = m
+            .follow(&format_magnet(&key), Config::default(), 0)
+            .unwrap();
+        let pointer = TorrentPointer::sign(&signer, [1; 20], 1, vec![salt]).unwrap();
+        m.receive_record(&other, pointer.record().clone(), 150)
+            .unwrap();
+    }
     m.observe_news(1000).unwrap();
     let first = m.news_page(0, None, false).unwrap();
-    assert_eq!(first.total, 145);
+    assert_eq!(first.total, 106);
     assert_eq!(first.entries.len(), 100);
-    assert_eq!(first.entries[0].sequence, "145");
+    let other_page = m.news_page(100, Some(&first.anchor), false).unwrap();
+    let ids: std::collections::HashSet<_> = first
+        .entries
+        .iter()
+        .chain(&other_page.entries)
+        .map(|entry| &entry.post)
+        .collect();
+    assert_eq!(ids.len(), 106);
     m.receive_record(&id, record([255; 20], 146), 147).unwrap();
     m.observe_news(1).unwrap();
     let next = m.news_page(100, Some(&first.anchor), false).unwrap();
-    assert_eq!(next.total, 145);
-    assert_eq!(next.entries.len(), 45);
-    assert_eq!(next.entries[0].sequence, "45");
-    assert_eq!(next.entries[44].sequence, "1");
+    assert_eq!(next.total, 106);
+    assert_eq!(next.entries.len(), 6);
+    assert!(next
+        .entries
+        .iter()
+        .zip(other_page.entries)
+        .all(|(a, b)| a.post == b.post && a.sequence == b.sequence));
     assert_eq!(
         m.news_page(0, None, false).unwrap().entries[0].sequence,
         "146"
@@ -1048,25 +1078,31 @@ fn reading_is_cumulative_idempotent_filtered_before_paging_and_reversible_on_fai
         m.observe_news(1000).unwrap();
     }
     let undo = m.mark_news_read(&id, "120").unwrap().unwrap();
-    assert_eq!(m.news_unread(), 25);
+    assert_eq!(m.news_unread(), 1);
     let p = m.news_page(0, None, true).unwrap();
-    assert_eq!(p.total, 25);
-    assert_eq!(p.entries.len(), 25);
+    assert_eq!(p.total, 1);
+    assert_eq!(p.entries.len(), 1);
     assert!(p.entries.iter().all(|e| !e.read));
-    assert_eq!(p.entries.last().unwrap().sequence, "121");
+    assert_eq!(p.entries[0].sequence, "145");
     assert!(m.mark_news_read(&id, "100").unwrap().is_none());
     m.rollback_news_read(undo);
-    assert_eq!(m.news_unread(), 145);
+    assert_eq!(m.news_unread(), 1);
     m.mark_news_read(&id, "45").unwrap();
     let restored = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
     let p = restored.news_page(0, None, true).unwrap();
-    assert_eq!(p.total, 100);
-    assert_eq!(p.entries.last().unwrap().sequence, "46");
+    assert_eq!(p.total, 1);
+    assert_eq!(p.entries[0].sequence, "145");
     assert!(restored
         .news_page(100, None, true)
         .unwrap()
         .entries
         .is_empty());
+    let mut restored = restored;
+    let latest = restored.latest_record(&id).unwrap().unwrap();
+    restored.mark_publication_read(&id, &latest).unwrap();
+    assert_eq!(restored.news_unread(), 0);
+    assert_eq!(restored.news_page(0, None, true).unwrap().total, 0);
+    assert!(restored.mark_news_read(&id, "120").unwrap().is_some());
 }
 
 #[path = "latest_tests.rs"]

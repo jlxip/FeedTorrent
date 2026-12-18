@@ -38,29 +38,82 @@ fn entropy() -> Result<zeroize::Zeroizing<[u8; 64]>> {
 fn transfers(v: &Value) -> Result<Vec<feedtorrent_core::transfer::Transfer>> {
     Ok(serde_json::from_value(v["transfers"].clone())?)
 }
-fn prepare(transition: Transition) -> Result<Value> {
+fn prepare(mut transition: Transition) -> Result<Value> {
+    metainfo::store_state(&mut transition.state, false)?;
     CANDIDATE.with(|pending|{let mut pending=pending.borrow_mut();if pending.is_some(){bail!("Application transaction already pending");}
         let token=SERIAL.with(|s|{let mut s=s.borrow_mut();*s+=1;*s});
         let reply=json!({"token":token,"checkpoint":serde_json::to_string(&transition.state)?,"reply":transition.reply});
         *pending=Some(Prepared {token,transition});Ok(reply)
     })
 }
+fn load(v: &Value, caps: &Capabilities) -> Result<Value> {
+    let now = n(v, "now")?;
+    let saved = v["checkpoint"].as_str();
+    let mut state = if let Some(checkpoint) = saved {
+        serde_json::from_str::<State>(checkpoint)?
+    } else if !v["legacy"].is_null() {
+        feedtorrent_core::migration::web_legacy(&v["legacy"], now)?
+    } else {
+        State::web()
+    };
+    state.restore(now, caps)?;
+    metainfo::store_state(&mut state, false)?;
+    let records = v["transfers"]
+        .as_array()
+        .context("Missing transfers")?
+        .iter()
+        .map(|r| {
+            Ok(feedtorrent_core::transfer::Transfer {
+                id: s(r, "id")?.into(),
+                kind: s(r, "kind")?.into(),
+                ..Default::default()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    POSTS.with(|posts| -> Result<()> {
+        let mut manager = posts.borrow_mut();
+        state.reconcile(&manager, &[], now)?;
+        feedtorrent_core::ownership::synchronize(
+            &feedtorrent_core::publishing::summary(&state.library, String::new()),
+            &mut manager,
+            v["elapsed"].as_u64().unwrap_or(0),
+            now,
+        )?;
+        state.reconcile(&manager, &records, now)
+    })?;
+    let checkpoint = serde_json::to_string(&state)?;
+    let changed = Some(checkpoint.as_str()) != saved;
+    APP.with(|app| *app.borrow_mut() = state);
+    CANDIDATE.with(|p| p.borrow_mut().take());
+    CREDENTIALS.with(|c| c.borrow_mut().clear());
+    Ok(json!({"checkpoint":changed.then_some(checkpoint),"capabilities":caps}))
+}
+
 pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
     let caps = Capabilities::web();
     Ok(Some(match op {
-        "app_load"=>{
-            let mut state=if let Some(checkpoint)=v["checkpoint"].as_str(){serde_json::from_str::<State>(checkpoint)?}
-                else if !v["legacy"].is_null(){feedtorrent_core::migration::web_legacy(&v["legacy"],n(v,"now")?)?}else{State::web()};
-            state.restore(n(v,"now")?,&caps)?;
-            POSTS.with(|p|state.reconcile(&p.borrow(),&transfers(v)?,n(v,"now")?))?;
-            let checkpoint=serde_json::to_string(&state)?;
-            APP.with(|app|*app.borrow_mut()=state);CANDIDATE.with(|p|p.borrow_mut().take());CREDENTIALS.with(|c|c.borrow_mut().clear());json!({"checkpoint":checkpoint,"capabilities":caps})
-        }
+        "app_load"=>load(v, &caps)?,
         "app_prepare"=>{
             let request=if let Some(manifest)=v["manifest"].as_str(){Request::ImportKeys{manifest:serde_json::from_str(manifest)?,password:Password(s(v,"password")?.into())}}else{serde_json::from_value::<Request>(v["request"].clone())?};
             let running:BTreeSet<String>=serde_json::from_value(v["running"].clone())?;
+            let now=n(v,"now")?;
+            match &request {
+                Request::Event {event:feedtorrent_core::application::Event::StartPublication}
+                    if APP.with(|app|app.borrow().next_publication(&running,now).is_none()) =>
+                        return Ok(Some(json!({"read_only":true,"reply":null}))),
+                Request::Creation {command:feedtorrent_core::creation::Action::List} =>
+                    return Ok(Some(APP.with(|app|json!({"read_only":true,"reply":feedtorrent_core::creation::list(&app.borrow().creation)})))),
+                Request::Creation {command:feedtorrent_core::creation::Action::GetDraft{id}} => {
+                    let draft=APP.with(|app|{
+                        let app=app.borrow();
+                        Ok::<_,anyhow::Error>(json!(feedtorrent_core::creation::get(&app.creation,app.draft_id(id))?))
+                    })?;
+                    return Ok(Some(json!({"read_only":true,"reply":draft})));
+                }
+                _=>{}
+            }
             let entropy=entropy()?;
-            let transition=APP.with(|app|app.borrow().transition(request,ContextData{capabilities:&caps,running:&running,creating:n(v,"creating")? as usize,now:n(v,"now")?,entropy:*entropy}))?;
+            let transition=APP.with(|app|app.borrow().transition(request,ContextData{capabilities:&caps,running:&running,creating:n(v,"creating")? as usize,now,entropy:*entropy}))?;
             prepare(transition)?
         }
         "app_restore_job"=>APP.with(|app|{let app=app.borrow();let id=s(v,"id")?;
@@ -85,6 +138,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             let complete=s(v,"action")?!="error" && job.finish(&mut state.library,id)?;
             if complete{state.library.recoveries.remove(id);}else{state.library.recoveries.insert(id.into(),job);}
             state.validate(&caps)?;
+            metainfo::store_state(&mut state, true)?;
             prepare(Transition{state,reply:json!({"complete":complete}),effects:Vec::new()})?
         }
         "app_source_prepare"=>{
@@ -103,7 +157,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
         }
         "app_sync_posts"=>APP.with(|app|POSTS.with(|p|{
             let mut manager=p.borrow_mut();
-            feedtorrent_core::ownership::synchronize(&feedtorrent_core::publishing::view(&app.borrow().library,String::new()),&mut manager,n(v,"now")?,n(v,"wall")?)?;
+            feedtorrent_core::ownership::synchronize(&feedtorrent_core::publishing::summary(&app.borrow().library,String::new()),&mut manager,n(v,"now")?,n(v,"wall")?)?;
             Ok::<_,anyhow::Error>(Value::Null)
         }))?,
         "app_edit_source"=>APP.with(|app|POSTS.with(|p|{
@@ -114,6 +168,13 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
         }))?,
         "app_reconcile"=>{
             let mut state=APP.with(|app|app.borrow().clone());POSTS.with(|p|state.reconcile(&p.borrow(),&transfers(v)?,n(v,"now")?))?;
+            if v["skip_unchanged"] == true && APP.with(|app| {
+                let current=app.borrow();
+                state.organization==current.organization && state.retention==current.retention
+                    && state.library.recoveries.len()==current.library.recoveries.len()
+            }) {
+                return Ok(Some(Value::Null));
+            }
             prepare(Transition{state,reply:Value::Null,effects:Vec::new()})?
         }
         "app_commit"=>{
@@ -131,7 +192,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             APP.with(|app|*app.borrow_mut()=transition.state);json!({"effects":effects})
         }
         "app_rollback"=>{CANDIDATE.with(|p|{if p.borrow().as_ref().is_some_and(|p|Some(p.token)==v["token"].as_u64()){p.borrow_mut().take();}});Value::Null}
-        "app_view"=>APP.with(|app|{let app=app.borrow();let mut view=app.view();view["application_version"]=json!(env!("CARGO_PKG_VERSION"));view["capabilities"]=json!(caps);view["editable_posts"]=POSTS.with(|p|json!(feedtorrent_core::ownership::editable(&feedtorrent_core::publishing::view(&app.library,String::new()),&p.borrow().views())));for post in view["publishing"]["posts"].as_array_mut().unwrap(){if let Some(job)=app.library.recoveries.get(post["id"].as_str().unwrap_or("")){let views=transfers(v)?;let totals=views.iter().filter(|t|job.wanted.contains_key(&t.id)).fold((0u64,0u64),|(verified,total),t|(verified.saturating_add(t.verified),total.saturating_add(t.total)));post["restoration"]=json!({"phase":if job.phase=="Downloading post…" && views.iter().filter(|t|job.wanted.contains_key(&t.id)&&t.progress<1.0).all(|t|t.peers==0){"Waiting for peers…"}else{job.phase.as_str()},"error":job.error,"retry_at":job.retry_at,"verified":totals.0,"total":totals.1});}}view["sources"]=json!(app.sources());let transfer_views=transfers(v)?.into_iter().map(|mut t|{app.retention.decorate(&mut t);t}).collect::<Vec<_>>();view["transfers"]=json!(transfer_views);view["library_posts"]=POSTS.with(|p|resources::query(&app,&p.borrow(),transfers(v)?,BTreeMap::new(),resources::Query::Library))?["value"].clone();Ok::<_,anyhow::Error>(view)})?,
+        "app_view"=>APP.with(|app|{let app=app.borrow();let mut view=app.view();view["application_version"]=json!(env!("CARGO_PKG_VERSION"));view["capabilities"]=json!(caps);view["editable_posts"]=POSTS.with(|p|json!(feedtorrent_core::ownership::editable(&feedtorrent_core::publishing::summary(&app.library,String::new()),&p.borrow().views())));for post in view["publishing"]["posts"].as_array_mut().unwrap(){if let Some(job)=app.library.recoveries.get(post["id"].as_str().unwrap_or("")){let views=transfers(v)?;let totals=views.iter().filter(|t|job.wanted.contains_key(&t.id)).fold((0u64,0u64),|(verified,total),t|(verified.saturating_add(t.verified),total.saturating_add(t.total)));post["restoration"]=json!({"operation":job.operation,"phase":if job.phase=="Downloading post…" && views.iter().filter(|t|job.wanted.contains_key(&t.id)&&t.progress<1.0).all(|t|t.peers==0){"Waiting for peers…"}else{job.phase.as_str()},"error":job.error,"retry_at":job.retry_at,"verified":totals.0,"total":totals.1});}}view["sources"]=json!(app.sources());let transfer_views=transfers(v)?.into_iter().map(|mut t|{app.retention.decorate(&mut t);t}).collect::<Vec<_>>();view["transfers"]=json!(transfer_views);view["library_posts"]=POSTS.with(|p|resources::query(&app,&p.borrow(),transfers(v)?,BTreeMap::new(),resources::Query::Library))?["value"].clone();Ok::<_,anyhow::Error>(view)})?,
         "app_query"=>APP.with(|app|POSTS.with(|p|resources::query(&app.borrow(),&p.borrow(),transfers(v)?,serde_json::from_value(v["data"].clone())?,serde_json::from_value(v["query"].clone())?)))?,
         "app_job"=>APP.with(|app|app.borrow().job(s(v,"id")?,n(v,"operation")?,if v["remote"].is_null(){None}else{Some(v["remote"].clone())}))?,
         "app_unlock"=>{CREDENTIALS.with(|c|{let c=c.borrow();let (vault,password)=c.get(&n(v,"operation")?).context("Publication credentials unavailable")?;drop(vault.unlock(password)?);Ok::<_,anyhow::Error>(())})?;Value::Null}

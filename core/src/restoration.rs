@@ -3,15 +3,19 @@ use anyhow::{bail, Context, Result};
 use feedtorrent_bep::{
     bep44::select_mutable,
     bep46::{self, TorrentPointer},
-    bep49::{self, EntryKind, Feed},
+    bep49::{self, EntryKind, Feed, MAX_METAINFO},
 };
 use feedtorrent_posts::{
     hex,
-    publishing::{Draft, Entry, Page, SourceFile},
+    publishing::{
+        Draft, DraftContentSize, Entry, Page, SourceFile, MAX_BODY, MAX_DRAFT_PAGES, MAX_PAGE_ITEMS,
+    },
     SignedRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read};
+
+const MAX_PENDING_METAINFO: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -80,6 +84,26 @@ pub fn assign_operations(library: &mut Library) -> Result<()> {
     Ok(())
 }
 impl Job {
+    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.catalogs
+            .values_mut()
+            .flat_map(|catalog| &mut catalog.entries)
+            .filter_map(|item| match item {
+                Item::Entry(entry) => Some(entry),
+                Item::Page { .. } => None,
+            })
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.catalogs
+            .values()
+            .flat_map(|catalog| &catalog.entries)
+            .filter_map(|item| match item {
+                Item::Entry(entry) => Some(entry),
+                Item::Page { .. } => None,
+            })
+    }
+
     pub fn root(&self, magnet: &str) -> Result<String> {
         let key = bep46::parse_magnet(magnet)?;
         Ok(hex(&TorrentPointer::from_record(
@@ -111,7 +135,7 @@ impl Job {
         package: Package,
         mut open: impl FnMut(&SourceFile) -> std::io::Result<R>,
     ) -> Result<()> {
-        if package.metainfo.len() > 8 * 1024 * 1024 {
+        if package.metainfo.len() > MAX_METAINFO {
             bail!("Catalog metadata exceeds 8 MiB");
         }
         let feed = Feed::from_metainfo(&package.metainfo)?;
@@ -152,6 +176,27 @@ impl Job {
             },
             |entry| open(file(entry.path()).map_err(std::io::Error::other)?),
         )?;
+        let mut content = DraftContentSize::default();
+        for (existing_hash, existing) in &self.catalogs {
+            if existing_hash == &hash {
+                continue;
+            }
+            content.add_body(&existing.body)?;
+            for item in &existing.entries {
+                if let Item::Entry(entry) = item {
+                    content.add_entry(entry)?;
+                }
+            }
+        }
+        let mut pending_bytes = self
+            .wanted
+            .iter()
+            .filter(|(wanted_hash, _)| {
+                *wanted_hash != &hash && !self.catalogs.contains_key(*wanted_hash)
+            })
+            .filter_map(|(_, data)| data.as_ref())
+            .fold(0usize, |total, data| total.saturating_add(data.len()));
+        let mut children = BTreeMap::new();
         let mut catalog = Catalog {
             fingerprint,
             title: feed.name().into(),
@@ -159,65 +204,82 @@ impl Job {
             entries: Vec::new(),
         };
         for entry in feed.entries() {
-            if entry.kind() == EntryKind::Padding {
+            if entry.kind() == EntryKind::Padding || entry.path() == ["metadata", "dates.json"] {
                 continue;
             }
             let source = file(entry.path())?;
-            if entry.path() == ["metadata", "dates.json"] {
-                continue;
-            }
             if entry.path() == ["metadata", "body.md"] {
-                if source.length > feedtorrent_posts::publishing::MAX_BODY as u64 {
+                if source.length > MAX_BODY as u64 {
                     bail!("Restored body exceeds 1 MiB");
                 }
-                open(source)?.read_to_string(&mut catalog.body)?;
-            } else if source.length <= 8 * 1024 * 1024
-                && entry
-                    .path()
-                    .last()
-                    .is_some_and(|p| p.to_ascii_lowercase().ends_with(".torrent"))
+                open(source)?
+                    .take(source.length + 1)
+                    .read_to_string(&mut catalog.body)?;
+                if catalog.body.len() as u64 != source.length {
+                    bail!("Restored file length mismatch");
+                }
+                content.add_body(&catalog.body)?;
+                continue;
+            }
+            if catalog.entries.len() >= MAX_PAGE_ITEMS {
+                bail!("Page exceeds body or item limit");
+            }
+
+            let name = entry.path().last().unwrap();
+            let item = if source.length <= MAX_METAINFO as u64
+                && name.to_ascii_lowercase().ends_with(".torrent")
             {
                 let mut bytes = Vec::new();
-                open(source)?.read_to_end(&mut bytes)?;
+                open(source)?
+                    .take(source.length + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != source.length {
+                    bail!("Restored file length mismatch");
+                }
                 if let Ok(child) = Feed::from_metainfo(&bytes) {
                     // Catalogs with another post identity remain ordinary links.
                     if child.fields().source.is_none() {
-                        let hash = hex(&child.infohash());
-                        self.wanted.entry(hash.clone()).or_insert(Some(bytes));
-                        catalog.entries.push(Item::Page { hash });
+                        let child_hash = hex(&child.infohash());
+                        if !self.wanted.contains_key(&child_hash)
+                            && !children.contains_key(&child_hash)
+                        {
+                            if self.wanted.len() + children.len() >= MAX_DRAFT_PAGES {
+                                bail!("Restored post exceeds 256 pages");
+                            }
+                            pending_bytes = pending_bytes.saturating_add(bytes.len());
+                            if pending_bytes > MAX_PENDING_METAINFO {
+                                bail!("Restored pending page metainfo exceeds 32 MiB");
+                            }
+                            children.insert(child_hash.clone(), Some(bytes));
+                        }
+                        catalog.entries.push(Item::Page { hash: child_hash });
                         continue;
                     }
                 }
                 if matches!(bep49::inspect_item(&bytes), bep49::ItemContent::Torrent(_)) {
-                    catalog.entries.push(Item::Entry(Entry::Torrent {
-                        name: entry.path().last().unwrap().clone(),
+                    Some(Entry::Torrent {
+                        name: name.clone(),
                         data: bytes,
                         original: Some(source.clone()),
-                    }));
+                    })
                 } else {
-                    catalog.entries.push(Item::Entry(Entry::Files {
-                        name: entry.path()[0].clone(),
-                        files: vec![source.clone()],
-                        linked: false,
-                        copy: true,
-                    }));
+                    None
                 }
             } else {
-                catalog.entries.push(Item::Entry(Entry::Files {
-                    name: entry.path()[0].clone(),
-                    files: vec![source.clone()],
-                    linked: false,
-                    copy: true,
-                }));
-            }
+                None
+            };
+            let item = item.unwrap_or_else(|| Entry::Files {
+                name: entry.path()[0].clone(),
+                files: vec![source.clone()],
+                linked: false,
+                copy: true,
+            });
+            content.add_entry(&item)?;
+            catalog.entries.push(Item::Entry(item));
         }
-        if self.wanted.len() > 256 {
-            bail!("Restored post exceeds 256 pages");
-        }
+        self.wanted.extend(children);
+        self.wanted.insert(hash.clone(), None);
         self.catalogs.insert(hash, catalog);
-        if serde_json::to_vec(self)?.len() > 32 * 1024 * 1024 {
-            bail!("Restored post metadata exceeds 32 MiB");
-        }
         Ok(())
     }
     pub fn finish(&self, library: &mut Library, id: &str) -> Result<bool> {
@@ -243,12 +305,14 @@ impl Job {
             hash: &str,
             draft: &mut Draft,
             refs: &mut BTreeMap<u64, PageRef>,
+            content: &mut DraftContentSize,
             depth: usize,
         ) -> Result<u64> {
-            if depth > 64 || draft.pages.len() >= 256 {
+            if depth > 64 || draft.pages.len() >= MAX_DRAFT_PAGES {
                 bail!("Restored page nesting exceeds limits");
             }
             let p = job.catalogs.get(hash).context("Restored page missing")?;
+            content.add_body(&p.body)?;
             let id = draft.pages.len() as u64 + 1;
             draft.pages.push(Page {
                 id,
@@ -267,9 +331,12 @@ impl Job {
             for entry in &p.entries {
                 entries.push(match entry {
                     Item::Page { hash } => Entry::Page {
-                        page: page(job, hash, draft, refs, depth + 1)?,
+                        page: page(job, hash, draft, refs, content, depth + 1)?,
                     },
-                    Item::Entry(entry) => entry.clone(),
+                    Item::Entry(entry) => {
+                        content.add_entry(entry)?;
+                        entry.clone()
+                    }
                 });
             }
             draft.pages[(id - 1) as usize].entries = entries;
@@ -280,7 +347,14 @@ impl Job {
             pages: Vec::new(),
         };
         let mut refs = BTreeMap::new();
-        page(self, &root, &mut draft, &mut refs, 1)?;
+        page(
+            self,
+            &root,
+            &mut draft,
+            &mut refs,
+            &mut DraftContentSize::default(),
+            1,
+        )?;
         draft.validate()?;
         post.revision = post
             .revision
@@ -311,10 +385,16 @@ mod tests {
     use super::*;
     use crate::publishing::Owned;
     use feedtorrent_bep::bep44::Bep44Signer;
-    use feedtorrent_posts::publishing::StreamData;
+    use feedtorrent_posts::publishing::{StreamData, MAX_DRAFT_BYTES};
     use std::io::Cursor;
 
-    fn fixture() -> (Library, String, Vec<Package>, BTreeMap<String, Vec<u8>>) {
+    type Fixture = (Library, String, Vec<Package>, BTreeMap<String, Vec<u8>>);
+
+    fn fixture() -> Fixture {
+        fixture_with_torrents(&[], [0, 0])
+    }
+
+    fn fixture_with_torrents(torrent: &[u8], counts: [usize; 2]) -> Fixture {
         let signer = Bep44Signer::from_seed(&[47; 32]);
         let key =
             feedtorrent_bep::bep44::MutableKey::new(signer.public_key(), vec![0, 255]).unwrap();
@@ -339,6 +419,29 @@ mod tests {
             body: "Nested body".into(),
             entries: Vec::new(),
         });
+        for (page, count) in draft.pages.iter_mut().zip(counts) {
+            for index in 0..count {
+                let name = format!("{}-{index}.torrent", page.id);
+                page.entries.push(Entry::Files {
+                    name: name.clone(),
+                    files: vec![SourceFile {
+                        path: vec![name],
+                        source: "torrent".into(),
+                        length: torrent.len() as u64,
+                        modified: "fixture".into(),
+                    }],
+                    linked: false,
+                    copy: true,
+                });
+            }
+        }
+        let payload = |file: &SourceFile| {
+            if file.source == "torrent" {
+                torrent
+            } else {
+                bytes.as_slice()
+            }
+        };
         let built = draft
             .build_streaming(
                 &key,
@@ -346,7 +449,7 @@ mod tests {
                 None,
                 1796720000,
                 &BTreeMap::new(),
-                |_| Ok(Cursor::new(&bytes)),
+                |file| Ok(Cursor::new(payload(file))),
             )
             .unwrap();
         let record = SignedRecord::from_record(
@@ -391,7 +494,7 @@ mod tests {
                     .map(|(index, file)| {
                         let data = match file.data {
                             StreamData::Bytes(data) => data,
-                            StreamData::File { .. } => bytes.clone(),
+                            StreamData::File { file, .. } => payload(&file).to_vec(),
                         };
                         let source = format!("sources/{hash}-{index}");
                         let length = data.len() as u64;
@@ -492,6 +595,124 @@ mod tests {
         discover(&library, &mut jobs);
         assert!(jobs.is_empty());
     }
+    fn large_torrent() -> Vec<u8> {
+        let comment = 2 * 1024 * 1024;
+        let mut data = format!("d7:comment{comment}:").into_bytes();
+        data.resize(data.len() + comment, b'x');
+        data.extend_from_slice(b"4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:");
+        data.extend_from_slice(&[0; 20]);
+        data.extend_from_slice(b"ee");
+        assert!(matches!(
+            bep49::inspect_item(&data),
+            bep49::ItemContent::Torrent(_)
+        ));
+        data
+    }
+
+    #[test]
+    fn recovery_restores_torrents_when_checkpoint_json_exceeds_draft_limit() {
+        let torrent = large_torrent();
+        let (mut library, id, mut packages, sources) = fixture_with_torrents(&torrent, [5, 1]);
+        let magnet = library.posts[&id].magnet.clone();
+        let mut jobs = BTreeMap::new();
+        discover(&library, &mut jobs);
+        let mut job = jobs.remove(&id).unwrap();
+        job.begin(&magnet, None).unwrap();
+
+        // The streaming builder emits the root after its child.
+        let root = packages.pop().unwrap();
+        assert_eq!(
+            job.root(&magnet).unwrap(),
+            hex(&Feed::from_metainfo(&root.metainfo).unwrap().infohash())
+        );
+        job.catalog(&magnet, root, |f| Ok(Cursor::new(&sources[&f.source])))
+            .unwrap();
+        assert!(!job.finish(&mut library, &id).unwrap());
+        let mut state = crate::application::State::web();
+        state.library.recoveries.insert(id.clone(), job.clone());
+        let recovering = state.sources();
+        assert_eq!(recovering.len(), 6);
+        assert!(recovering.iter().all(|source| sources.contains_key(source)));
+        state.library.recoveries.clear();
+        let checkpoint = serde_json::to_vec(&job).unwrap();
+        assert!(checkpoint.len() > MAX_DRAFT_BYTES);
+        let mut job: Job = serde_json::from_slice(&checkpoint).unwrap();
+        drop(checkpoint);
+
+        job.catalog(&magnet, packages.pop().unwrap(), |f| {
+            Ok(Cursor::new(&sources[&f.source]))
+        })
+        .unwrap();
+        assert!(job.finish(&mut library, &id).unwrap());
+        state.library = library.clone();
+        let restored = state.sources();
+        assert!(recovering.is_subset(&restored));
+        assert_eq!(restored.len(), 7);
+        let draft = &library.posts[&id].draft;
+        assert_eq!(draft.pages.len(), 2);
+        assert_eq!(draft.pages[0].body, "# Exact body");
+        assert_eq!(draft.pages[1].body, "Nested body");
+        assert!(matches!(draft.pages[0].entries[0], Entry::Page { page: 2 }));
+        assert!(draft.pages[0].entries.iter().any(|entry| matches!(entry,
+            Entry::Files { files, .. } if sources[&files[0].source] == vec![37; 65539]
+        )));
+        for (page, count) in draft.pages.iter().zip([5, 1]) {
+            let restored = page
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Torrent {
+                        name,
+                        data,
+                        original,
+                    } => Some((name, data, original)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(restored.len(), count);
+            for (index, (name, data, original)) in restored.into_iter().enumerate() {
+                assert_eq!(*name, format!("{}-{index}.torrent", page.id));
+                assert!(data == &torrent, "restored metainfo differs");
+                let source = original.as_ref().unwrap();
+                assert!(
+                    sources[&source.source] == torrent,
+                    "original metainfo differs"
+                );
+                assert_eq!(source.path, std::slice::from_ref(name));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_combined_binary_content_over_draft_limit() {
+        let torrent = large_torrent();
+        let (mut library, id, mut packages, sources) = fixture_with_torrents(&torrent, [9, 8]);
+        let magnet = library.posts[&id].magnet.clone();
+        let mut jobs = BTreeMap::new();
+        discover(&library, &mut jobs);
+        let mut job = jobs.remove(&id).unwrap();
+        job.begin(&magnet, None).unwrap();
+
+        job.catalog(&magnet, packages.pop().unwrap(), |f| {
+            Ok(Cursor::new(&sources[&f.source]))
+        })
+        .unwrap();
+        let wanted = job.wanted.clone();
+        let error = job
+            .catalog(&magnet, packages.pop().unwrap(), |f| {
+                Ok(Cursor::new(&sources[&f.source]))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Draft content exceeds 32 MiB");
+        assert_eq!(job.wanted, wanted);
+        assert_eq!(job.catalogs.len(), 1);
+        assert!(!job.finish(&mut library, &id).unwrap());
+        assert_eq!(
+            library.posts[&id].draft,
+            Draft::new("Recovered root".into())
+        );
+    }
+
     #[test]
     fn recovery_never_replaces_local_edits_or_accepts_unverified_catalogs() {
         let (mut library, id, mut packages, mut sources) = fixture();

@@ -1,6 +1,41 @@
 const encoder=new TextEncoder(),decoder=new TextDecoder();
 let wasm,root,originRoot,db,building=false,queue=Promise.resolve();
 const handles=new Map();
+// WASM calls are serialized by the Worker. Keep raw bytes out of the JSON RPC
+// and finish all OPFS writes before exposing the new IndexedDB checkpoint.
+const staged=new Map();
+function stage_metainfo(ptr,len,start,count){
+ const memory=new Uint8Array(wasm.exports.memory.buffer);
+ const path=safe(decoder.decode(memory.subarray(ptr,ptr+len)));
+ if(!staged.has(path))staged.set(path,memory.slice(start,start+count));
+}
+async function persistMetainfo(value){
+ let result;
+ try{
+  result=call(value);
+  for(const [path,bytes] of staged){
+   const h=await handle(path,true);
+   const check=new Uint8Array(bytes.length);
+   const matches=()=>h.getSize()===bytes.length&&h.read(check,{at:0})===bytes.length&&check.every((b,i)=>b===bytes[i]);
+   if(!matches()){
+    h.truncate(0);
+    if(h.write(bytes,{at:0})!==bytes.length)throw Error('Incomplete torrent metadata write');
+    h.flush();
+    if(!matches())throw Error('Torrent metadata verification failed');
+   }
+  }
+  return result;
+ }catch(error){
+  if(result?.token)call({op:'app_rollback',token:result.token});
+  throw error;
+ }finally{staged.clear();}
+}
+async function openMetainfo(data){
+ const h=await handle(data.source);
+ if(h.getSize()!==data.length)throw Error('Torrent metadata length changed');
+}
+
+let cacheCheck;
 const safe=name=>{if(typeof name!=='string'||!/^([a-z0-9-]+\/)*[a-z0-9-]+$/.test(name))throw Error('Invalid storage path');return name;};
 async function directory(path){let dir=root;for(const name of path.split('/').filter(Boolean))dir=await dir.getDirectoryHandle(name,{create:true});return dir;}
 async function handle(path,create=false){safe(path);if(handles.has(path)){const h=handles.get(path);handles.delete(path);handles.set(path,h);return h;}
@@ -12,11 +47,18 @@ async function init(){
  root=originRoot=await navigator.storage.getDirectory();
  db=await new Promise((resolve,reject)=>{const req=indexedDB.open('feedtorrent-browser',1);req.onupgradeneeded=()=>req.result.createObjectStore('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);req.onblocked=()=>reject(Error('Close other FeedTorrent tabs to open browser storage'));});
  const bytes=await fetch('./feedtorrent.wasm').then(r=>{if(!r.ok)throw Error('Cannot load FeedTorrent WASM');return r.arrayBuffer();});
- wasm=(await WebAssembly.instantiate(bytes,{host:{random(ptr,len){const memory=new Uint8Array(wasm.exports.memory.buffer);for(let offset=0;offset<len;offset+=65536)crypto.getRandomValues(memory.subarray(ptr+offset,ptr+Math.min(len,offset+65536)));},read_file(ptr,len,offset,out,count){try{const name=decoder.decode(new Uint8Array(wasm.exports.memory.buffer,ptr,len));const h=handles.get(safe(name));if(!h)return -1;return h.read(new Uint8Array(wasm.exports.memory.buffer,out,count),{at:offset});}catch{return -1;}}}})).instance;
+ wasm=(await WebAssembly.instantiate(bytes,{host:{stage_metainfo,random(ptr,len){const memory=new Uint8Array(wasm.exports.memory.buffer);for(let offset=0;offset<len;offset+=65536)crypto.getRandomValues(memory.subarray(ptr+offset,ptr+Math.min(len,offset+65536)));},read_file(ptr,len,offset,out,count){try{const name=decoder.decode(new Uint8Array(wasm.exports.memory.buffer,ptr,len));const h=handles.get(safe(name));if(!h)return -1;return h.read(new Uint8Array(wasm.exports.memory.buffer,out,count),{at:offset});}catch{return -1;}}}})).instance;
  return true;
 }
 function call(value){const bytes=encoder.encode(JSON.stringify(value));const ptr=wasm.exports.ft_alloc(bytes.length);new Uint8Array(wasm.exports.memory.buffer,ptr,bytes.length).set(bytes);const out=wasm.exports.ft_call(ptr,bytes.length);const result=JSON.parse(decoder.decode(new Uint8Array(wasm.exports.memory.buffer,out,wasm.exports.ft_len())));if(!result.ok)throw Error(result.error);return result.value;}
-async function prepareSources(draft){const names=new Set();for(const page of draft.pages)for(const e of page.entries)if(e.kind==='files')for(const file of e.files)names.add(file.source);else if(e.kind==='torrent'&&e.original)names.add(e.original.source);closeAll();building=true;for(const name of names){const h=await handle(name);if(h.getSize()<0)throw Error('Source unavailable');}return names;}
+async function prepareSources(draft){
+ closeAll();building=true;
+ for(const page of draft.pages)for(const entry of page.entries){
+  if(entry.kind==='stored_torrent'){await openMetainfo(entry.data);continue;}
+  const files=entry.kind==='files'?entry.files:entry.kind==='torrent'&&entry.original?[entry.original]:[];
+  for(const file of files)if((await handle(file.source)).getSize()<0)throw Error('Source unavailable');
+ }
+}
 async function prepareTorrent(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)});const length=v.pieceLength;let piece=new Uint8Array(length),used=0,index=0;
  for(const entry of meta.entries){const file=v.files.find(f=>f.path.join('/')===entry.path.join('/'));if(!file&&!entry.padding)throw Error('Publication payload is incomplete: '+entry.path.join('/'));
   let offset=0;while(offset<entry.length){const count=Math.min(length-used,entry.length-offset);if(entry.padding){piece.fill(0,used,used+count);}else if(file.source){const h=await handle(file.source);if(h.read(piece.subarray(used,used+count),{at:offset})!==count)throw Error('Publication source is incomplete');}else piece.set(new Uint8Array(file.data).subarray(offset,offset+count),used);
@@ -31,8 +73,31 @@ async function verifiedPiece(meta,index){
  const h=await handle(`pieces/${meta.id}/${index}`),bytes=new Uint8Array(size);if(h.getSize()!==size||h.read(bytes,{at:0})!==size)throw Error('Piece is incomplete');
  const hash=new Uint8Array(await crypto.subtle.digest('SHA-1',bytes));if(!hash.every((byte,j)=>byte===meta.pieces[index*20+j]))throw Error('Piece verification failed');return bytes;
 }
-async function cached(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),pieces=[];for(let i=0;i<meta.pieces.length/20;i++){try{await verifiedPiece(meta,i);pieces.push(true);}catch{pieces.push(false);}}
+async function pieceAvailable(meta,index){
+ try{await verifiedPiece(meta,index);return true;}catch{return false;}
+}
+async function cached(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),pieces=[];for(let i=0;i<meta.pieces.length/20;i++)pieces.push(await pieceAvailable(meta,i));
  return call({op:'verified_files',meta,pieces});
+}
+async function cachedStep({id,metainfo}){
+ if(metainfo){
+  const meta=call({op:'inspect_torrent',data:Array.from(metainfo)});
+  if(meta.id!==id)throw Error('Torrent identity mismatch');
+  cacheCheck={meta,pieces:[]};
+ }
+ if(cacheCheck?.meta.id!==id)throw Error('Missing cache verification');
+ const {meta,pieces}=cacheCheck;
+ const count=meta.pieces.length/20;
+ const end=Math.min(pieces.length+16,count);
+ // Return to the RPC queue regularly so the Feed can query the same worker.
+ const deadline=performance.now()+12;
+ while(pieces.length<end){
+  pieces.push(await pieceAvailable(meta,pieces.length));
+  if(performance.now()>=deadline)break;
+ }
+ if(pieces.length<count)return null;
+ cacheCheck=undefined;
+ return {meta,files:call({op:'verified_files',meta,pieces})};
 }
 async function readCached(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),file=meta.entries[v.index];if(!file)throw Error('File unavailable');if(v.limit!==undefined&&file.length>v.limit)throw Error('Content metadata exceeds limit');
  const offset=meta.entries.slice(0,v.index).reduce((sum,f)=>sum+f.length,0),end=offset+file.length,parts=[];
@@ -40,14 +105,15 @@ async function readCached(v){const meta=call({op:'inspect_torrent',data:Array.fr
 }
 async function command(v){if(v.op==='init')return init();
  switch(v.op){
- case 'namespace':if(!/^[a-f0-9]{32}$/.test(v.value))throw Error('Invalid storage identity');closeAll();root=await originRoot.getDirectoryHandle('feedtorrent-'+v.value,{create:true});return true;
+ case 'namespace':if(!/^[a-f0-9]{32}$/.test(v.value))throw Error('Invalid storage identity');cacheCheck=undefined;closeAll();root=await originRoot.getDirectoryHandle('feedtorrent-'+v.value,{create:true});return true;
  case 'load':return transaction('readonly',(store,done)=>{const req=store.openCursor('app');req.onsuccess=()=>{const row=req.result;if(!row)done(null);else if(!row.value||typeof row.value!=='object'||Array.isArray(row.value))store.transaction.abort();else done(row.value);};});
  case 'save':return transaction('readwrite',store=>store.put(v.state,'app'));
  case 'wasm':{
-  if(v.value.op==='app_restore_prepare'&&v.value.action==='catalog'){try{await prepareSources({pages:[{entries:[{kind:'files',files:v.value.package.files}]}]});return call(v.value);}finally{building=false;closeAll();}}
+  if(v.value.op==='read_metainfo'){await openMetainfo(v.value.reference);return call(v.value);}
+  if(v.value.op==='app_restore_prepare'&&v.value.action==='catalog'){try{await prepareSources({pages:[{entries:[{kind:'files',files:v.value.package.files}]}]});return await persistMetainfo(v.value);}finally{building=false;closeAll();}}
   if(v.value.op==='build'||v.value.op==='build_torrent'||v.value.op==='import_draft'){try{await prepareSources(v.value.op==='import_draft'?{pages:[{entries:[{kind:'files',files:v.value.files}]}]}:v.value.draft||{pages:[{entries:[{kind:'files',files:v.value.files}]}]});return call(v.value);}finally{building=false;closeAll();}}
   if(v.value.op==='item_file'){await handle(v.value.file.source);try{return call(v.value);}finally{building=false;closeAll();}}
-  return call(v.value);
+  return persistMetainfo(v.value);
  }
  case 'put':{const h=await handle(`pieces/${v.hash}/${v.index}`,true);h.truncate(v.data.length);if(h.write(v.data,{at:0})!==v.data.length)throw Error('Browser storage write was incomplete');h.flush();return true;}
  case 'get':{const h=await handle(`pieces/${v.hash}/${v.index}`);const bytes=new Uint8Array(v.length??h.getSize()-(v.offset||0));if(h.read(bytes,{at:v.offset||0})!==bytes.length)throw Error('Piece is incomplete');return bytes;}
@@ -71,10 +137,12 @@ async function command(v){if(v.op==='init')return init();
  }
  case 'prepare':return prepareTorrent(v);
  case 'cached':return cached(v);
+ case 'cached_step':return cachedStep(v);
+ case 'cancel_cached':if(cacheCheck?.meta.id===v.id)cacheCheck=undefined;return true;
  case 'read_cached':return readCached(v);
  case 'delete':{const prefix=`pieces/${v.hash}/`;for(const [path,h]of handles)if(path.startsWith(prefix)){h.close();handles.delete(path);}const dir=await directory('pieces');try{await dir.removeEntry(v.hash,{recursive:true});}catch(error){if(error.name!=='NotFoundError')throw error;}return true;}
  case 'prune_sources':{closeAll();const dir=await directory('sources');for await(const [name] of dir.entries())if(!v.keep.includes('sources/'+name))await dir.removeEntry(name);return true;}
- case 'close':closeAll();db?.close();return true;
+ case 'close':cacheCheck=undefined;closeAll();db?.close();return true;
  default:throw Error('Unknown storage operation');
  }
 }

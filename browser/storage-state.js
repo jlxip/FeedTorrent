@@ -1,10 +1,10 @@
 export function migrateStorage(saved, namespace) {
- if(saved&&![1,2,3].includes(saved.version))throw Error('Unsupported FeedTorrent browser storage version');
- const state=structuredClone(saved||{version:3,application:null,checkpoint:null,transfers:{},retained:{},storage_namespace:namespace});
+ if(saved&&![1,2,3,4].includes(saved.version))throw Error('Unsupported FeedTorrent browser storage version');
+ const state=saved?.version>=3?{...saved}:structuredClone(saved||{version:4,application:null,checkpoint:null,transfers:{},retained:{},storage_namespace:namespace});
  state.storage_namespace||=namespace;state.retained||={};
  for(const records of [state.transfers,state.retained])for(const record of Object.values(records)){
   if(state.version<3){record.payload_enabled=record.authorized===true;record.permission=record.owners?.some(owner=>owner.startsWith('restoring:'))?'recovery':'policy';delete record.authorized;}
   if(typeof record.payload_enabled!=='boolean'||!['explicit','policy','recovery'].includes(record.permission))throw Error('Invalid transfer permission');
  }
- state.version=3;return state;
+ state.version=4;return state;
 }

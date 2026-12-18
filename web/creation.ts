@@ -6,7 +6,7 @@ import {size} from './reader.js';
 import type {Snapshot} from './types.js';
 export interface SourceFile {path:string[];source:string;length:number;modified:string;}
 export interface FilesEntry {kind:'files';name:string;files:SourceFile[];linked:boolean;copy:boolean;}
-type Entry=FilesEntry|{kind:'page';page:number}|{kind:'torrent';name:string;data:number[];original?:SourceFile};
+type Entry=FilesEntry|{kind:'page';page:number}|{kind:'torrent';name:string;data:number[];original?:SourceFile}|{kind:'stored_torrent';name:string;data:{source:string;length:number;sha256:string;infohash:string};original?:SourceFile};
 interface Page {id:number;title:string;body:string;entries:Entry[];}
 export interface Draft {root:number;pages:Page[];}
 interface DraftView {id:string;revision:number;post:boolean;copy_files:boolean;draft:Draft;phase:string;error:string;done:number;total:number;operation:number;result:string|null;}

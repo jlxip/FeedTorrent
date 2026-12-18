@@ -34,9 +34,11 @@ export interface PublishingState {
   posts: OwnPost[];
   error: string;
 }
+type TorrentEntry = { kind: "torrent"; name: string; data: number[]; original?:SourceFile }
+  | { kind: "stored_torrent"; name: string; data: {sha256:string;infohash:string;length:number;source:string}; original?:SourceFile };
 type Entry = FilesEntry
   | { kind: "page"; page: number }
-  | { kind: "torrent"; name: string; data: number[]; original?:SourceFile };
+  | TorrentEntry;
 interface Page {
   id: number;
   title: string;
@@ -91,13 +93,13 @@ export class PublishingUI {
   private localHistory:PostHistory;
   private position=new ReaderHistory($("own-preview"),'ownReader',$("own-heading"));
   private readRoute='';
-  private torrentIds=new WeakMap<number[],string>();
+  private torrentIds=new WeakMap<TorrentEntry['data'],string>();
   private metadataKey='';
   private publishOrigin:{id:string;page:number;route:string}|null=null;
   private publishedDates=new Map<string,{dates:Record<string,{created_at:number|null;updated_at:number}|null>;differs:boolean}>();
   private bodyCache=new Map<string,MarkdownNode>();
   private bodyRequest='';
-  private adding=new Set<number[]>();
+  private adding=new Set<TorrentEntry['data']>();
   private importPreparing=new Set<string>();
   constructor(
     private link: (uri: string) => void,
@@ -407,7 +409,7 @@ export class PublishingUI {
       const label =
         e.kind === "page"
           ? button(name, () => this.openPage(e.page), "link")
-          : this.reading && e.kind==='torrent'
+          : this.reading && (e.kind==='torrent'||e.kind==='stored_torrent')
             ? button(
                 name,
                 () => void this.downloadOwn(e),
@@ -540,6 +542,7 @@ export class PublishingUI {
     for(const meta of value.torrent_ids||[]){
       const local=s.draft.pages.find(p=>p.id===meta.page)?.entries[meta.index];
       const remote=value.draft.pages.find((p:Page)=>p.id===meta.page)?.entries[meta.index];
+      if(local?.kind==='stored_torrent'&&remote?.kind==='stored_torrent'&&local.data.sha256===remote.data.sha256&&local.data.infohash===meta.infohash)this.torrentIds.set(local.data,meta.infohash);
       if(local?.kind==='torrent'&&remote?.kind==='torrent'&&local.data.length===remote.data.length&&local.data.every((v,i)=>v===remote.data[i]))this.torrentIds.set(local.data,meta.infohash);
     }
   }
@@ -557,7 +560,7 @@ export class PublishingUI {
     const nested=torrentRoute();
     if(nested){
       const parts=location.hash.split('/'),rootId=parts[6];
-      const entry=p.entries.find((e):e is Extract<Entry,{kind:'torrent'}>=>e.kind==='torrent'&&this.torrentIds.get(e.data)===rootId);
+      const entry=p.entries.find((e):e is TorrentEntry=>(e.kind==='torrent'||e.kind==='stored_torrent')&&this.torrentIds.get(e.data)===rootId);
       if(!entry){this.content.leave();this.reader.header.update({title:'Torrent unavailable',connected:this.connected,noTorrent:true});this.reader.dates(null);this.reader.content('unavailable',null);this.reader.entries([],false);this.reader.breadcrumbs([...trail,{name:'Torrent unavailable',href:location.hash}]);return;}
       const crumbs=[...trail];for(let i=6;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i]))crumbs.push({name:this.state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:parts.slice(0,i+1).join('/')});
       this.content.render({id:nested.id,parent:nested.id===rootId?undefined:nested.parent,post:this.id,state:this.state,connected:this.connected,crumbs,position:this.position,source:this.post()?.title,signature:`${s.revision}/${s.edits}/${s.saved}`,
@@ -573,7 +576,7 @@ export class PublishingUI {
       let name:string;try{name=decodeURIComponent(target).replace(/^\.\//,'');}catch{return null;}
       const entry=p.entries.find(e=>(e.kind!=='page'?e.name:s.draft.pages.find(p=>p.id===e.page)?.title+'.torrent')===name);
       if(entry?.kind==='page')return ()=>this.openPage(entry.page);
-      if(entry?.kind==='torrent')return ()=>{const id=this.torrentIds.get(entry.data);if(id&&this.state?.transfers.some(t=>t.id===id))location.hash=this.readHref(p.id)+'/torrent/'+id;else void this.downloadOwn(entry);};
+      if(entry?.kind==='torrent'||entry?.kind==='stored_torrent')return ()=>{const id=this.torrentIds.get(entry.data);if(id&&this.state?.transfers.some(t=>t.id===id))location.hash=this.readHref(p.id)+'/torrent/'+id;else void this.downloadOwn(entry);};
       return null;
     },ownImages(this.id,p.id,s.revision,s.edits,s.saved));
     const entries:ReaderEntry[]=p.entries.map((e,index)=>{
@@ -591,11 +594,16 @@ export class PublishingUI {
     }
 
   }
-  private async downloadOwn(entry:Extract<Entry,{kind:'torrent'}>){
+  private async downloadOwn(entry:TorrentEntry){
     const id=this.torrentIds.get(entry.data),route=location.hash;if(!id||!this.connected||this.adding.has(entry.data))return;
     if(this.state?.transfers.some(t=>t.id===id))return;
     this.adding.add(entry.data);this.drawReading();
-    try{await this.addTorrent(entry.data,id,this.id);}catch(e){if(location.hash===route)this.error(e);}
+    const post=this.id,page=this.page();
+    try{
+      if(!page)return;
+      const data=entry.kind==='torrent'?entry.data:(await api({action:'inspect_entry',id:post,page:page.id,infohash:id,sha256:entry.data.sha256})).source;
+      await this.addTorrent(data,id,post);
+    }catch(e){if(location.hash===route)this.error(e);}
     finally{this.adding.delete(entry.data);if(location.hash===route)this.drawReading();}
   }
 

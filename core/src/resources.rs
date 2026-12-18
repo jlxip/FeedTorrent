@@ -31,6 +31,27 @@ impl Need {
         }
     }
 }
+fn materialize_body(native: &Materialized<'_>, id: &str, mut value: Value) -> Result<Value> {
+    if let Some(key) = value.as_object_mut().unwrap().remove("body_path") {
+        let index = key
+            .as_str()
+            .and_then(|path| path.rsplit('/').next())
+            .context("Invalid body resource")?
+            .parse::<usize>()?;
+        match native.read_file(id, index, feedtorrent_posts::publishing::MAX_BODY) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes).context("Markdown must be UTF-8")?;
+                value["body"] = json!(feedtorrent_posts::markdown::parse(text)?);
+            }
+            Err(error) => {
+                value["body_state"] = json!("pending");
+                value["body_error"] = json!(error.to_string());
+            }
+        }
+    }
+    Ok(value)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Data {
     pub bytes: Option<Vec<u8>>,
@@ -172,6 +193,9 @@ pub enum Query {
         #[serde(default)]
         offset: usize,
     },
+    Body {
+        id: String,
+    },
     Dates {
         id: String,
     },
@@ -200,7 +224,7 @@ pub fn query(
     let view = Snapshot {
         transfers,
         posts: manager.views(),
-        publishing: crate::publishing::view(&state.library, String::new()),
+        publishing: crate::publishing::summary(&state.library, String::new()),
     };
     let native = Materialized {
         view: &view,
@@ -218,29 +242,12 @@ pub fn query(
                 reader.content_reference(&parent, &id)?;
                 json!({"ok":true})
             }
-            Query::Content { id, parent, offset } => {
-                let mut value = reader.read_content(&id, parent.as_deref(), offset)?;
-                if let Some(key) = value["body_path"].as_str() {
-                    let index = key
-                        .rsplit('/')
-                        .next()
-                        .context("Invalid body resource")?
-                        .parse::<usize>()?;
-                    match native.read_file(&id, index, feedtorrent_posts::publishing::MAX_BODY) {
-                        Ok(bytes) => {
-                            let text =
-                                std::str::from_utf8(&bytes).context("Markdown must be UTF-8")?;
-                            value["body"] = json!(feedtorrent_posts::markdown::parse(text)?);
-                        }
-                        Err(error) => {
-                            value["body_state"] = json!("pending");
-                            value["body_error"] = json!(error.to_string());
-                        }
-                    }
-                }
-                value.as_object_mut().unwrap().remove("body_path");
-                value
-            }
+            Query::Content { id, parent, offset } => materialize_body(
+                &native,
+                &id,
+                reader.read_content(&id, parent.as_deref(), offset)?,
+            )?,
+            Query::Body { id } => materialize_body(&native, &id, reader.read_body_source(&id)?)?,
             Query::Dates { id } => {
                 let dates = reader.catalog_dates(&id);
                 json!({"created_at":dates.and_then(|d|d.created_at),"updated_at":dates.map(|d|d.updated_at)})
