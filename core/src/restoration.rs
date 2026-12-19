@@ -21,6 +21,12 @@ const MAX_PENDING_METAINFO: usize = 32 * 1024 * 1024;
 pub struct Job {
     #[serde(default)]
     pub operation: u64,
+    #[serde(default)]
+    synchronization: bool,
+    #[serde(default)]
+    pub explicit: bool,
+    #[serde(default)]
+    discard: bool,
     pub revision: u64,
     pub record: SignedRecord,
     pub phase: String,
@@ -58,6 +64,9 @@ pub fn discover(library: &Library, jobs: &mut BTreeMap<String, Job>) {
             if let Some(record) = &p.record {
                 jobs.entry(id.clone()).or_insert_with(|| Job {
                     operation: 0,
+                    synchronization: false,
+                    explicit: true,
+                    discard: false,
                     revision: p.revision,
                     record: record.clone(),
                     phase: "Resolving post…".into(),
@@ -84,6 +93,53 @@ pub fn assign_operations(library: &mut Library) -> Result<()> {
     Ok(())
 }
 impl Job {
+    pub(crate) fn synchronize(
+        operation: u64,
+        revision: u64,
+        record: SignedRecord,
+        explicit: bool,
+        discard: bool,
+    ) -> Self {
+        Self {
+            operation,
+            revision,
+            record,
+            explicit,
+            discard,
+            synchronization: true,
+            phase: "Resolving update…".into(),
+            error: String::new(),
+            retry_at: 0,
+            wanted: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_synchronization(&self) -> bool {
+        self.synchronization
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.synchronization && !self.explicit
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.error == "Download update to continue"
+    }
+
+    pub(crate) fn can_finish(&self, post: &crate::publishing::Owned) -> bool {
+        post.revision == self.revision
+            && post.pending.is_none()
+            && !post.active
+            && if self.synchronization {
+                post.synchronization.target.as_ref().is_some_and(|target| {
+                    target.sequence == self.record.sequence && target.value == self.record.value
+                }) && (self.discard || crate::synchronization::clean(post))
+            } else {
+                post.draft == Draft::new(post.title.clone())
+            }
+    }
+
     pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
         self.catalogs
             .values_mut()
@@ -125,7 +181,9 @@ impl Job {
         let root = self.root(magnet)?;
         self.wanted.entry(root).or_insert(None);
         self.phase = "Downloading post…".into();
-        self.error.clear();
+        if !self.automatic() {
+            self.error.clear();
+        }
         self.retry_at = 0;
         Ok(())
     }
@@ -280,6 +338,7 @@ impl Job {
         self.wanted.extend(children);
         self.wanted.insert(hash.clone(), None);
         self.catalogs.insert(hash, catalog);
+        self.error.clear();
         Ok(())
     }
     pub fn finish(&self, library: &mut Library, id: &str) -> Result<bool> {
@@ -292,11 +351,7 @@ impl Job {
             return Ok(false);
         }
         let post = library.posts.get_mut(id).context("Own post not found")?;
-        if post.revision != self.revision
-            || post.pending.is_some()
-            || post.active
-            || post.draft != Draft::new(post.title.clone())
-        {
+        if !self.can_finish(post) {
             bail!("Post changed during recovery");
         }
         let root = self.root(&post.magnet)?;
@@ -369,12 +424,33 @@ impl Job {
         {
             post.published_sequence = None;
         }
+        if self.synchronization {
+            post.synchronization.adopted_from = if self.discard {
+                None
+            } else {
+                Some(post.synchronization.adopted_from.unwrap_or(self.revision))
+            };
+            post.synchronization.baseline = Some(post.draft.fingerprint());
+            post.synchronization.target = None;
+            post.synchronization.externally_adopted = true;
+            post.published_sequence = Some(self.record.sequence);
+        }
         post.record = Some(self.record.clone());
         post.signed_revision = post.revision;
         post.published_revision = post.revision;
         post.pages = refs.clone();
+        for page in refs.values() {
+            if !post.history.contains(&page.hash) {
+                post.history.push(page.hash.clone());
+            }
+        }
         post.published = Some(Published { root, pages: refs });
-        post.state = "Restored; publishing disabled".into();
+        post.state = if self.synchronization {
+            "Published"
+        } else {
+            "Restored; publishing disabled"
+        }
+        .into();
         post.error.clear();
         Ok(true)
     }
@@ -462,6 +538,7 @@ mod tests {
         library.posts.insert(
             id.clone(),
             Owned {
+                synchronization: Default::default(),
                 id: id.clone(),
                 magnet: bep46::format_magnet(&key),
                 title: "Recovered root".into(),
@@ -515,6 +592,157 @@ mod tests {
             .collect();
         (library, id, packages, sources)
     }
+    #[test]
+    fn synchronization_commits_complete_versions_and_keeps_late_edits() {
+        let (mut library, id, packages, sources) = fixture();
+        library.vault = Some(
+            feedtorrent_keys::Vault::create_with_entropy(
+                &feedtorrent_keys::Password("synchronization fixture".into()),
+                [47; 32],
+                [19; 28],
+            )
+            .unwrap(),
+        );
+        let post = library.posts.get_mut(&id).unwrap();
+        let incoming = post.record.clone().unwrap();
+        let magnet = post.magnet.clone();
+        let key = bep46::parse_magnet(&magnet).unwrap();
+        let signer = Bep44Signer::from_seed(&[47; 32]);
+        let old = SignedRecord::from_record(
+            TorrentPointer::sign(
+                &signer,
+                [11; 20],
+                incoming.sequence - 1,
+                key.salt().to_vec(),
+            )
+            .unwrap()
+            .record(),
+        );
+        post.published_sequence = Some(old.sequence);
+        post.record = Some(old.clone());
+        post.published = Some(Published {
+            root: hex(&[11; 20]),
+            pages: BTreeMap::from([(
+                1,
+                PageRef {
+                    hash: hex(&[11; 20]),
+                    fingerprint: String::new(),
+                },
+            )]),
+        });
+        post.draft.pages[0].body = "Previously published".into();
+        post.state = "Error".into();
+        post.error = "External revision differs; publication blocked".into();
+        let baseline = post.draft.clone();
+        let base_revision = post.revision;
+
+        assert!(crate::synchronization::observe(&mut library, &id, incoming.clone()).unwrap());
+        assert!(!crate::synchronization::observe(&mut library, &id, old.clone()).unwrap());
+        assert!(library.recoveries[&id].automatic());
+        assert_eq!(
+            library.posts[&id].draft.pages[0].body,
+            "Previously published"
+        );
+        let mut job = library.recoveries[&id].clone();
+        job.begin(&magnet, None).unwrap();
+        let root = job.root(&magnet).unwrap();
+        assert!(!job.finish(&mut library, &id).unwrap());
+        let mut packages = packages;
+        packages.sort_by_key(|pkg| {
+            hex(&Feed::from_metainfo(&pkg.metainfo).unwrap().infohash()) != root
+        });
+        for package in packages {
+            job.catalog(&magnet, package, |file| {
+                Ok(Cursor::new(&sources[&file.source]))
+            })
+            .unwrap();
+        }
+        let mut job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+        let mut dirty = library.clone();
+        let mut local = baseline.clone();
+        local.pages[0].body = "Not published".into();
+        let save = |state: &Library, revision, draft| {
+            crate::publishing::command(
+                state,
+                crate::publishing::Command::SaveDraft {
+                    id: id.clone(),
+                    revision,
+                    draft,
+                },
+                Default::default(),
+                0,
+                [0; 64],
+            )
+            .unwrap()
+            .library
+        };
+        dirty = save(&dirty, base_revision, local.clone());
+        assert!(!dirty.recoveries.contains_key(&id));
+        assert!(job.finish(&mut dirty, &id).is_err());
+        let revision = dirty.posts[&id].revision;
+        let reverted = save(&dirty, revision, baseline);
+        assert!(reverted.recoveries[&id].automatic());
+        assert!(crate::synchronization::request(
+            &mut dirty,
+            &id,
+            revision,
+            &old.sequence.to_string(),
+            true
+        )
+        .is_err());
+        crate::synchronization::request(
+            &mut dirty,
+            &id,
+            revision,
+            &incoming.sequence.to_string(),
+            true,
+        )
+        .unwrap();
+        let mut discard = dirty.recoveries[&id].clone();
+        assert!(discard.explicit);
+        assert!(!discard.finish(&mut dirty, &id).unwrap());
+        assert_eq!(dirty.posts[&id].draft, local);
+        discard.wanted.clone_from(&job.wanted);
+        discard.catalogs.clone_from(&job.catalogs);
+        assert!(discard.finish(&mut dirty, &id).unwrap());
+
+        assert!(job.finish(&mut library, &id).unwrap());
+        library.recoveries.remove(&id);
+        assert_eq!(
+            library.posts[&id].published_sequence,
+            Some(incoming.sequence)
+        );
+        assert_eq!(library.posts[&id].draft.pages[1].body, "Nested body");
+        assert!(library.posts[&id].error.is_empty());
+        assert!(library.local_records.is_empty());
+        assert!(!library.posts[&id].active);
+        let late = save(&library, base_revision, local.clone());
+        assert_eq!(late.posts[&id].draft, local);
+        assert!(
+            crate::publishing::view(&late, String::new()).posts[0]
+                .synchronization
+                .as_ref()
+                .unwrap()
+                .conflict
+        );
+
+        let new = SignedRecord::from_record(
+            TorrentPointer::sign(
+                &signer,
+                [12; 20],
+                incoming.sequence + 1,
+                key.salt().to_vec(),
+            )
+            .unwrap()
+            .record(),
+        );
+        let mut late = late;
+        assert!(crate::synchronization::observe(&mut late, &id, new).unwrap());
+        assert!(!late.recoveries.contains_key(&id));
+        job.revision = late.posts[&id].revision;
+        assert!(job.finish(&mut late, &id).is_err());
+    }
+
     #[test]
     fn keys_only_recovery_is_verified_atomic_and_resumes_with_nested_pages() {
         let (mut library, id, mut packages, sources) = fixture();

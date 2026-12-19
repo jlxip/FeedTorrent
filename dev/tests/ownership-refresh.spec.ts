@@ -47,3 +47,52 @@ test('importing only an identity refreshes authorship without changing sidebar r
   state.editable_posts=[];await publish();await expect(row.getByRole('img',{name:'Followed post',exact:true})).toBeVisible();
  }finally{await cleanup(root,app);}
 });
+
+test('a synchronization conflict preserves the draft and fences its discard confirmation',async({page})=>{
+ const root=await temporary(),app=await startApp(join(root,'app'));
+ try{
+  const password='synchronization editor fixture';
+  await app.api('/api/publishing',{action:'create_key',password,confirmation:password});
+  const {id}=await app.api('/api/publishing',{action:'create_post',title:'Welcome!'});
+  const value=await app.api('/api/publishing',{action:'get_post',id});
+  value.draft.pages[0].body='Local changes';
+  const state=await wait(async()=>{const s=await app.api();return s.publishing.posts.some(p=>p.id===id)&&s;},'own fixture');
+  const own=state.publishing.posts.find(p=>p.id===id);
+  own.synchronization={sequence:'9007199254740993',conflict:true,downloading:false,waiting:false,error:''};
+  await page.addInitScript(()=>{class Events extends EventTarget{close(){}constructor(){super();(window as any).ownershipEvents=this;}}(window as any).EventSource=Events;});
+  let command:any=null;
+  await page.route('**/api/snapshot',route=>route.fulfill({json:state}));
+  await page.route('**/api/publishing',async route=>{
+   const c=route.request().postDataJSON();
+   if(c.action==='get_post')return route.fulfill({json:value});
+   if(c.action==='synchronize_post'){command=c;return route.fulfill({json:{ok:true}});}
+   return route.fallback();
+  });
+  await page.setViewportSize({width:320,height:740});
+  await page.goto(app.url+'/#/own/'+id);
+  const body=page.locator('#own-body'),dialog=page.locator('#own-discard-dialog');
+  await expect(body).toHaveValue('Local changes');
+  await expect(body).toBeEnabled();
+  await expect(page.locator('#own-publish')).toBeDisabled();
+  await expect(page.locator('#own-sync')).toContainText('Version 9007199254740993 is available, but you have unpublished local changes.');
+  await page.locator('#own-sync-action').click();
+  await expect(dialog).toContainText('Load version 9007199254740993');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(body).toHaveValue('Local changes');
+  expect(command).toBeNull();
+
+  await page.locator('#own-sync-action').click();
+  own.synchronization.sequence='9007199254740994';
+  await page.evaluate(s=>(window as any).ownershipEvents.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)})),state);
+  await expect(dialog).toBeHidden();
+  expect(command).toBeNull();
+
+  await page.locator('#own-sync-action').click();
+  await expect(dialog).toContainText('Load version 9007199254740994');
+  await page.locator('#own-discard-submit').click();
+  await expect.poll(()=>command).toEqual({action:'synchronize_post',id,revision:value.revision,sequence:'9007199254740994',discard:true});
+  await expect(body).toHaveValue('Local changes');
+  await expect(dialog).toBeHidden();
+ }finally{await cleanup(root,app);}
+});

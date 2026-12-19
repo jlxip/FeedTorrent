@@ -305,17 +305,26 @@ pub fn organization_inputs(
 ) -> Vec<organization::Input> {
     let mut input = posts
         .iter()
-        .filter(|f| !publication.posts.iter().any(|p| p.id == f.id))
+        .filter(|f| {
+            publication.profile_magnet.as_deref() != Some(&f.magnet)
+                && !publication.posts.iter().any(|p| p.id == f.id)
+        })
         .map(|f| organization::Input {
             key: format!("followed:{}", f.id),
             stamp: f.head.clone().unwrap_or_default(),
             changed_at: now_us,
         })
         .collect::<Vec<_>>();
-    input.extend(publication.posts.iter().map(|f| organization::Input {
-        key: format!("own:{}", f.id),
-        stamp: format!("{}:{}", f.revision, f.changed_at_us),
-        changed_at: f.changed_at_us,
-    }));
+    input.extend(
+        publication
+            .posts
+            .iter()
+            .filter(|f| publication.profile_magnet.as_deref() != Some(&f.magnet))
+            .map(|f| organization::Input {
+                key: format!("own:{}", f.id),
+                stamp: format!("{}:{}", f.revision, f.changed_at_us),
+                changed_at: f.changed_at_us,
+            }),
+    );
     input
 }

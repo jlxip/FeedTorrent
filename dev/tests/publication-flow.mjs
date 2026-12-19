@@ -9,7 +9,7 @@ import bencode from 'bencode';
 import {createHash} from 'node:crypto';
 import {temporary,startApp,wait,cleanup} from './helpers.mjs';
 import {evidencePath} from './runtime.mjs';
-export async function publicationFlow(){
+export async function publicationFlow({synchronizationOnly=false}={}){
  const root=await temporary(),nodes=[],report={checks:[]};let app,reader,rejectPuts=true;
  const pass=s=>{report.checks.push(s);console.log('PASS',s)},password='publication flow test password';
  try{
@@ -24,6 +24,51 @@ export async function publicationFlow(){
   await wait(()=>nodes.every(n=>n.nodes.toArray().length>=5),'publication flow routing');
   const args=['--dht-bootstrap',`127.0.0.1:${nodes[0].address().port}`];
   app=await startApp(join(root,'publisher'),args);const pub=body=>app.api('/api/publishing',body);
+  const verifySynchronization=async()=>{
+   const synchronized=(await pub({action:'create_post',title:'Welcome!'})).id;
+   const syncPost=async ()=>(await app.api()).publishing.posts.find(p=>p.id===synchronized);
+   const ownDraft=await pub({action:'get_post',id:synchronized});
+   ownDraft.draft.pages[0].body='Original publication';
+   const base=(await pub({action:'save_draft',id:synchronized,revision:ownDraft.revision,draft:ownDraft.draft})).revision;
+   await pub({action:'publish',id:synchronized,revision:base,password});
+   await wait(async()=> (await syncPost())?.published_sequence==='0','original publication',90000);
+   const backup=await fetch(app.url+'/api/publishing/backup?full=false',{headers:{Cookie:app.cookie}});
+   assert(backup.ok);
+   reader=await startApp(join(root,'second-publisher'),args);
+   const imported=await fetch(reader.url+'/api/publishing/import',{method:'POST',
+     headers:{Cookie:reader.cookie,Origin:reader.url,'Content-Type':'application/x-tar','X-FeedTorrent-Password':Buffer.from(password).toString('hex')},
+     body:await backup.arrayBuffer()});
+   assert(imported.ok,await imported.text());
+   await reader.command({type:'prepare_post_edit',id:synchronized});
+   const remote=async ()=>(await reader.api()).publishing.posts.find(p=>p.id===synchronized);
+   const other=await wait(async()=>{
+    const draft=await reader.api('/api/publishing',{action:'get_post',id:synchronized});
+    return draft.draft.pages[0].body==='Original publication'&&draft;
+   },'restore second publisher',90000);
+   other.draft.pages[0].body='Updated elsewhere';
+   const updated=await reader.api('/api/publishing',{action:'save_draft',id:synchronized,revision:other.revision,draft:other.draft});
+   await reader.api('/api/publishing',{action:'publish',id:synchronized,revision:updated.revision,password});
+   await wait(async()=> (await remote())?.published_sequence==='1','second device publication',90000);
+   await app.command({type:'refresh_post',id:synchronized});
+   await wait(async()=> {const p=await syncPost();return p?.published_sequence==='1'&&!p.synchronization;},'clean native editor synchronizes',90000);
+   assert.equal((await pub({action:'get_post',id:synchronized})).draft.pages[0].body,'Updated elsewhere');
+   assert.equal((await syncPost()).active,false);
+   await app.stop();app=await startApp(join(root,'publisher'),args);
+   const latest=await pub({action:'get_post',id:synchronized});
+   assert.equal(latest.draft.pages[0].body,'Updated elsewhere');
+   latest.draft.pages[0].body='Published after synchronizing';
+   const afterSync=await pub({action:'save_draft',id:synchronized,revision:latest.revision,draft:latest.draft});
+   await pub({action:'publish',id:synchronized,revision:afterSync.revision,password});
+   await wait(async()=> (await syncPost())?.published_sequence==='2','publication uses adopted catalog after restart',90000);
+   pass('native synchronization adopts a verified external publication, survives restart and can publish from the adopted catalog');
+  };
+  if(synchronizationOnly){
+   rejectPuts=false;
+   await pub({action:'create_key',password,confirmation:password});
+   await verifySynchronization();
+   report.status='pass';
+   return;
+  }
   await pub({action:'create_key',password,confirmation:password});const {id}=await pub({action:'create_post',title:'Publication flow'});
   let {draft,revision}=await pub({action:'get_post',id});draft.pages[0].body='This snapshot is published.';
   revision=(await pub({action:'save_draft',id,revision,draft})).revision;
@@ -92,6 +137,7 @@ export async function publicationFlow(){
   await app.stop();app=await startApp(join(root,'publisher'),args);
   assert((await app.api()).transfers.some(t=>t.id===old&&t.pinned));assert.equal((await app.api()).library_posts.length,0);
   pass('Library derives three confirmed roots, excludes subpages from history, preserves verified dates, readonly persistence, Pin and standalone recovery after post removal');
+  await verifySynchronization();
   report.status='pass';
  }catch(error){
   report.status='fail';report.error=String(error.stack||error);
@@ -103,4 +149,4 @@ export async function publicationFlow(){
   await writeFile(evidencePath('publication-flow.json'),JSON.stringify(report,null,2)+'\n');
  }
 }
-if(process.argv[1]===fileURLToPath(import.meta.url))await publicationFlow();
+if(process.argv[1]===fileURLToPath(import.meta.url))await publicationFlow({synchronizationOnly:process.argv.includes('--synchronization-only')});

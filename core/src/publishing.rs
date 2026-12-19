@@ -1,3 +1,4 @@
+use crate::synchronization;
 use anyhow::{anyhow, bail, Context, Result};
 use feedtorrent_bep::valid_id;
 use feedtorrent_bep::{
@@ -14,8 +15,11 @@ use zeroize::Zeroize;
 pub struct View {
     #[serde(skip)]
     pub published_roots: BTreeMap<String, Option<String>>,
+    #[serde(skip)]
+    pub externally_adopted: BTreeSet<String>,
     pub has_key: bool,
     pub public_key: String,
+    pub profile_magnet: Option<String>,
     pub posts: Vec<OwnView>,
     pub error: String,
     #[serde(skip)]
@@ -34,6 +38,15 @@ pub struct View {
     pub recovery_operations: BTreeMap<String, u64>,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct SynchronizationView {
+    pub sequence: String,
+    pub conflict: bool,
+    pub downloading: bool,
+    pub waiting: bool,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct OwnView {
     pub id: String,
     pub title: String,
@@ -45,6 +58,9 @@ pub struct OwnView {
     pub published_sequence: Option<String>,
     pub pending_sequence: Option<String>,
     pub state: String,
+    pub profile_conflict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synchronization: Option<SynchronizationView>,
     pub error: String,
     pub active: bool,
     pub operation: Option<u64>,
@@ -86,6 +102,8 @@ pub fn reader_torrent_ids(draft: &Draft) -> Vec<serde_json::Value> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Owned {
+    #[serde(default, skip_serializing_if = "synchronization::State::is_empty")]
+    pub synchronization: synchronization::State,
     pub id: String,
     pub magnet: String,
     pub title: String,
@@ -196,6 +214,8 @@ pub struct CatalogData {
 pub enum Command {
     CreateFromDraft {
         token: String,
+        #[serde(default)]
+        profile: bool,
         draft: Draft,
         password: Password,
         confirmation: Password,
@@ -242,6 +262,12 @@ pub enum Command {
         id: String,
         revision: u64,
         password: Password,
+    },
+    SynchronizePost {
+        id: String,
+        revision: u64,
+        sequence: String,
+        discard: bool,
     },
     RetryPublication {
         id: String,
@@ -396,6 +422,18 @@ pub fn recover(lib: &mut Library, now: u64) -> Result<bool> {
         }
     }
     lib.next_operation = next;
+    let missing = lib
+        .posts
+        .values()
+        .filter(|post| {
+            post.synchronization.target.is_some() && !lib.recoveries.contains_key(&post.id)
+        })
+        .map(|post| post.id.clone())
+        .collect::<Vec<_>>();
+    for id in missing {
+        synchronization::schedule(lib, &id, false, false)?;
+        changed |= lib.recoveries.contains_key(&id);
+    }
     Ok(changed)
 }
 pub fn validate(lib: &Library) -> Result<()> {
@@ -410,11 +448,7 @@ pub fn validate(lib: &Library) -> Result<()> {
     }
     for (id, job) in &lib.recoveries {
         let post = lib.posts.get(id).context("Recovery post unavailable")?;
-        if job.revision != post.revision
-            || post.active
-            || post.pending.is_some()
-            || post.draft != Draft::new(post.title.clone())
-        {
+        if !job.can_finish(post) {
             bail!("Post changed during recovery");
         }
         if job.operation >= lib.next_operation {
@@ -440,6 +474,7 @@ pub fn validate(lib: &Library) -> Result<()> {
             bail!("Publishing identity mismatch")
         };
         f.draft.validate()?;
+        synchronization::verify(f)?;
         if let Some(p) = &f.pending {
             p.validate(f, lib.next_operation, &mut operations)?;
         }
@@ -511,6 +546,12 @@ pub fn summary(lib: &Library, error: String) -> View {
         })
         .collect();
     View {
+        externally_adopted: lib
+            .posts
+            .values()
+            .filter(|post| post.synchronization.externally_adopted)
+            .map(|post| post.id.clone())
+            .collect(),
         published_roots: lib
             .posts
             .iter()
@@ -535,6 +576,11 @@ pub fn summary(lib: &Library, error: String) -> View {
             .iter()
             .map(|(id, j)| (id.clone(), j.wanted.keys().cloned().collect()))
             .collect(),
+        profile_magnet: lib
+            .vault
+            .as_ref()
+            .and_then(|v| profile_key(&v.public_key).ok())
+            .map(|key| bep46::format_magnet(&key)),
         has_key: lib.vault.is_some(),
         public_key: lib
             .vault
@@ -547,13 +593,30 @@ pub fn summary(lib: &Library, error: String) -> View {
             .values()
             .map(|f| OwnView {
                 id: f.id.clone(),
-                restoration: lib.recoveries.get(&f.id).map(|job| RestorationView {
-                    phase: job.phase.clone(),
-                    error: job.error.clone(),
-                    retry_at: job.retry_at,
-                    verified: 0,
-                    total: 0,
+                synchronization: f.synchronization.target.as_ref().map(|record| {
+                    let job = lib.recoveries.get(&f.id);
+                    SynchronizationView {
+                        sequence: record.sequence.to_string(),
+                        conflict: !synchronization::clean(f),
+                        downloading: job.is_some_and(|job| job.explicit),
+                        waiting: job.is_some_and(|job| job.waiting()),
+                        error: job
+                            .filter(|job| !job.waiting())
+                            .map(|job| job.error.clone())
+                            .unwrap_or_default(),
+                    }
                 }),
+                restoration: lib
+                    .recoveries
+                    .get(&f.id)
+                    .filter(|job| !job.is_synchronization())
+                    .map(|job| RestorationView {
+                        phase: job.phase.clone(),
+                        error: job.error.clone(),
+                        retry_at: job.retry_at,
+                        verified: 0,
+                        total: 0,
+                    }),
                 title: f.title.clone(),
                 magnet: f.magnet.clone(),
                 revision: f.revision,
@@ -567,6 +630,7 @@ pub fn summary(lib: &Library, error: String) -> View {
                     .and_then(|p| p.signed.as_ref())
                     .map(|r| r.sequence.to_string()),
                 state: f.state.clone(),
+                profile_conflict: f.error == PROFILE_OCCUPIED,
                 error: f.error.clone(),
                 active: f.active,
                 operation: f.pending.as_ref().map(|p| p.id),
@@ -624,7 +688,11 @@ pub fn command(
     | Command::Publish { id, .. }
     | Command::SetActive { id, active: true } = &command
     {
-        if library.recoveries.contains_key(id) {
+        if library
+            .recoveries
+            .get(id)
+            .is_some_and(|job| !job.is_synchronization())
+        {
             bail!("Wait for post recovery before editing or publishing");
         }
     }
@@ -662,6 +730,7 @@ impl Controller {
             }
             Command::CreateFromDraft {
                 token,
+                profile,
                 draft,
                 password,
                 confirmation,
@@ -683,14 +752,21 @@ impl Controller {
                 }
                 let v = c.vault.as_ref().context("No publishing key")?;
                 drop(v.unlock(&password)?);
-                let key = MutableKey::new(
-                    unhex(&v.public_key)?
-                        .try_into()
-                        .map_err(|_| anyhow!("Invalid key"))?,
-                    format!("draft:{token}").into_bytes(),
-                )?;
+                let key = if profile {
+                    profile_key(&v.public_key)?
+                } else {
+                    MutableKey::new(
+                        unhex(&v.public_key)?
+                            .try_into()
+                            .map_err(|_| anyhow!("Invalid key"))?,
+                        format!("draft:{token}").into_bytes(),
+                    )?
+                };
                 let id = hex(&key.target());
                 if c.posts.contains_key(&id) {
+                    if profile {
+                        bail!("A profile already exists locally");
+                    }
                     return Ok(serde_json::json!({"id":id,"revision":c.posts[&id].revision}));
                 }
                 if c.posts.len() >= 256 {
@@ -706,6 +782,7 @@ impl Controller {
                 c.posts.insert(
                     id.clone(),
                     Owned {
+                        synchronization: Default::default(),
                         id: id.clone(),
                         magnet: bep46::format_magnet(&key),
                         title,
@@ -795,6 +872,7 @@ impl Controller {
                 )?;
                 let id = hex(&key.target());
                 let f = Owned {
+                    synchronization: Default::default(),
                     id: id.clone(),
                     magnet: bep46::format_magnet(&key),
                     title,
@@ -839,7 +917,12 @@ impl Controller {
             } => {
                 draft.validate()?;
                 let f = lib.posts.get(&id).context("Own post not found")?;
-                if revision != f.revision {
+                let adopted = f
+                    .synchronization
+                    .adopted_from
+                    .is_some_and(|base| base <= revision && revision < f.revision)
+                    && f.revision == f.published_revision;
+                if revision != f.revision && !adopted {
                     bail!("Draft changed in another tab; reload before editing")
                 };
                 if f.draft == draft {
@@ -847,6 +930,13 @@ impl Controller {
                 }
                 let mut c = lib.clone();
                 let f = c.posts.get_mut(&id).unwrap();
+                if synchronization::clean(f) && f.synchronization.baseline.is_none() {
+                    f.synchronization.baseline = Some(f.draft.fingerprint());
+                }
+                f.synchronization.adopted_from = None;
+                if adopted && f.synchronization.target.is_none() {
+                    f.synchronization.target = f.record.clone();
+                }
                 f.changed_at_us = self.now_us;
                 f.title = draft
                     .pages
@@ -861,10 +951,30 @@ impl Controller {
                     .checked_add(1)
                     .context("Draft revision exhausted")?;
                 let revision = f.revision;
+                synchronization::saved(&mut c, &id)?;
                 *lib = c;
                 Ok(serde_json::json!({"revision":revision}))
             }
+            Command::SynchronizePost {
+                id,
+                revision,
+                sequence,
+                discard,
+            } => {
+                let mut candidate = lib.clone();
+                synchronization::request(&mut candidate, &id, revision, &sequence, discard)?;
+                *lib = candidate;
+                Ok(serde_json::json!({"ok":true}))
+            }
             Command::SetActive { id, active } => {
+                if active
+                    && lib
+                        .posts
+                        .get(&id)
+                        .is_some_and(|post| post.synchronization.target.is_some())
+                {
+                    bail!("Synchronize this post before publishing");
+                }
                 if lib.posts.get(&id).is_some_and(|f| f.pending.is_some())
                     || self.running.contains(&id)
                 {
@@ -899,6 +1009,9 @@ impl Controller {
                 password,
             } => {
                 let f = lib.posts.get(&id).context("Own post not found")?;
+                if f.synchronization.target.is_some() {
+                    bail!("Synchronize this post before publishing");
+                }
                 if f.pending.is_some() {
                     bail!("Publication busy; wait or cancel the current operation")
                 }
@@ -1088,6 +1201,9 @@ pub fn finished(
                 }
             }
             f.published_revision = p.revision;
+            f.synchronization.baseline = Some(p.draft.fingerprint());
+            f.synchronization.adopted_from = None;
+            f.synchronization.externally_adopted = false;
             f.pending = None;
             f.state = "Published".into();
             f.error.clear();
@@ -1114,6 +1230,26 @@ pub fn finished(
         renew_at,
     })
 }
+pub const PROFILE_OCCUPIED: &str = "This profile already has a published revision";
+
+pub fn profile_key(public_key: &str) -> Result<MutableKey> {
+    Ok(MutableKey::new(
+        unhex(public_key)?
+            .try_into()
+            .map_err(|_| anyhow!("Invalid key"))?,
+        Vec::new(),
+    )?)
+}
+
+#[derive(Debug)]
+pub struct ExternalRevision(pub SignedRecord);
+impl std::fmt::Display for ExternalRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("External revision differs; publication blocked")
+    }
+}
+impl std::error::Error for ExternalRevision {}
+
 pub fn preflight(
     f: &Owned,
     pending: &Pending,
@@ -1122,15 +1258,26 @@ pub fn preflight(
     let key = bep46::parse_magnet(&f.magnet)?;
     let known = f.record.as_ref().map(|r| r.verify(&key)).transpose()?;
     if let Some(r) = remote {
-        let r = r.verify(&key)?;
+        let record = r;
+        let r = record.verify(&key)?;
         if let Some(k) = &known {
+            if key.salt().is_empty()
+                && f.published_revision == 0
+                && r.sequence() >= k.sequence()
+                && r.value() != k.value()
+            {
+                bail!(PROFILE_OCCUPIED);
+            }
             if r.sequence() >= k.sequence() {
                 select_mutable(Some(k), r.clone())?;
             }
             if r.sequence() > k.sequence() && r.value() != k.value() {
-                bail!("External revision differs; publication blocked");
+                return Err(ExternalRevision(record.clone()).into());
             }
         } else {
+            if key.salt().is_empty() {
+                bail!(PROFILE_OCCUPIED);
+            }
             bail!("Post identity already has a published revision");
         }
     }
@@ -1224,6 +1371,7 @@ pub fn next_renewal(
         .values()
         .find(|f| {
             f.active
+                && f.synchronization.target.is_none()
                 && f.pending.is_none()
                 && f.state == "Published"
                 && f.record.is_some()
@@ -1231,4 +1379,25 @@ pub fn next_renewal(
                 && due.contains(&f.id)
         })
         .map(|f| f.id.clone())
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn profile_uses_the_bep46_unsalted_target() {
+        let key = "8543d3e6115f0f98c944077a4493dcd543e49c739fd998550a1f614ab36ed63e";
+        let profile = profile_key(key).unwrap();
+        let magnet = format!("magnet:?xs=urn:btpk:{key}");
+        assert_eq!(bep46::format_magnet(&profile), magnet);
+        assert_eq!(
+            hex(&profile.target()),
+            "cc3f9d90b572172053626f9980ce261a850d050b"
+        );
+        for salt in ["00".to_owned(), "00".repeat(32)] {
+            let other = bep46::parse_magnet(&format!("{magnet}&s={salt}")).unwrap();
+            assert_ne!(other.target(), profile.target());
+        }
+    }
 }

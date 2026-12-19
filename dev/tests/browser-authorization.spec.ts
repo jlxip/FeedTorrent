@@ -5,6 +5,7 @@ import {join,resolve,extname,sep} from 'node:path';
 import {temporary} from './helpers.mjs';
 import {firefoxOptions} from './firefox.mjs';
 import {identity,signedRecord} from './client-fixture.mjs';
+import {checkSignature} from './dht-gateway-fixture.mjs';
 import {createHash} from 'node:crypto';
 import bencode from 'bencode';
 const hash='42'.repeat(20),pointer=signedRecord(hash,1);
@@ -222,5 +223,66 @@ test('Web moves v3 metainfo to OPFS atomically and reads only on use', async ({b
   },{id,infohash});
   expect(after.count).toBe(3);expect(after.errors).toHaveLength(2);
   for(const error of after.errors)expect(error).toMatch(/metadata does not match/);
+ }finally{await f.close();}
+});
+
+
+test('Web My profile publishes without a salt and recovers the signed pointer after local deletion',async({browserName})=>{
+ const f=await fixture(browserName);
+ const password='Web profile fixture password';
+ try{
+  await f.page.goto(f.base+'/#/library');
+  await f.page.waitForFunction(()=>!!(window as any).feedtorrentServices);
+  const call=(kind:string,command?:object)=>f.page.evaluate(({kind,command})=>
+    (window as any).feedtorrentServices.execute({kind,command}),{kind,command});
+  const snapshot=await call('snapshot');
+  await call('command',{type:'configure',settings:{...snapshot.settings,browser_gateways:[f.base],webtorrent_trackers:[]}});
+  await call('publishing',{action:'create_key',password,confirmation:password});
+  const key=(await call('snapshot')).publishing.public_key;
+  const id=createHash('sha1').update(Buffer.from(key,'hex')).digest('hex');
+  let outage=true, pointer:any=null, puts=0;
+  await f.page.route(url=>url.pathname==='/dht/mutable/'+key,async(route:any)=>{
+   expect(new URL(route.request().url()).searchParams.get('salt')).toBe('');
+   if(route.request().method()==='PUT'){
+    const record=route.request().postDataJSON();
+    const bytes=Buffer.from(bencode.encode({seq:Number(record.sequence),v:bencode.decode(Buffer.from(record.value,'hex'))})).subarray(1,-1);
+    expect(checkSignature(Buffer.from(record.signature,'hex'),bytes,Buffer.from(key,'hex'))).toBe(true);
+    puts++;
+    pointer={key,salt:'',...record};
+    await route.fulfill({json:{target:id,acknowledged_nodes:1}});
+   }else if(outage){
+    await route.fulfill({status:503,body:'Unavailable'});
+   }else if(pointer){
+    await route.fulfill({json:pointer});
+   }else{
+    await route.fulfill({status:404,body:'Missing'});
+   }
+  });
+  const control=f.page.getByRole('button',{name:'My profile',exact:true});
+  await control.click();
+  await expect(f.page.locator('#my-profile-error')).toContainText('503');
+  await expect(f.page.locator('#my-profile-create')).toBeHidden();
+  outage=false;
+  await f.page.locator('#my-profile-retry').click();
+  await f.page.locator('#my-profile-create').click();
+  await f.page.locator('#creation-body').fill('About this Web publisher');
+  await expect(f.page.locator('#creation-status')).toHaveText('Draft saved');
+  await f.page.locator('#creation-submit').click();
+  await f.page.locator('#creation-password').fill(password);
+  await f.page.locator('#creation-password-submit').click();
+  await expect.poll(async()=> (await call('snapshot')).publishing.posts[0]?.published_sequence).toBe('0');
+  expect(puts).toBeGreaterThan(0);
+  const published=pointer;
+  await expect(f.page.locator('#post-tree [data-key="own:'+id+'"]')).toHaveCount(0);
+  await control.click();
+  await expect(f.page.locator('#own-preview')).toContainText('About this Web publisher');
+  await f.page.locator('#own-profile-delete').click();
+  await f.page.locator('#post-remove-submit').click();
+  await expect(f.page).toHaveURL(url => url.hash === '#/library');
+  await control.click();
+  await expect(f.page).toHaveURL(new RegExp('#/own/'+id+'/read'));
+  const recovered=(await call('snapshot')).publishing.posts.find((p:any)=>p.id===id);
+  expect(recovered).toMatchObject({magnet:'magnet:?xs=urn:btpk:'+key,sequence:'0',active:false});
+  expect(pointer).toEqual(published);
  }finally{await f.close();}
 });

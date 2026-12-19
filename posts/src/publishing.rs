@@ -189,6 +189,12 @@ pub struct StreamPublication {
 }
 
 impl Draft {
+    pub fn fingerprint(&self) -> String {
+        hex(&Sha1::digest(
+            serde_json::to_vec(self).expect("serializable draft"),
+        ))
+    }
+
     /// Host-provided readers keep payloads and local paths out of metainfo and RAM.
     pub fn build_streaming<F, R>(
         &self,

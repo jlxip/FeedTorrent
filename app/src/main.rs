@@ -128,6 +128,7 @@ struct Snapshot {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     TakeInitialPost,
+    RecoverProfile,
     PreparePostEdit {
         id: String,
     },
@@ -399,6 +400,7 @@ struct Engine {
     native: LibtorrentBackend,
     publication_native: Option<publishing::Bridge>,
     publication_view: Option<watch::Receiver<publishing::View>>,
+    publication_client: Option<publishing::Client>,
     posts: Option<posts::PostHost>,
     store: Store,
     dir: PathBuf,
@@ -472,6 +474,7 @@ impl Engine {
             native,
             publication_native: None,
             publication_view: None,
+            publication_client: None,
             posts: Some(posts::PostHost::new(&dir, args.isolated)),
             store,
             dir,
@@ -703,6 +706,7 @@ impl Engine {
             | Command::AbortPostDelete { .. }
             | Command::FailCleanup { .. } => bail!("Lifecycle command dispatched incorrectly"),
             Command::PreparePostEdit { .. }
+            | Command::RecoverProfile
             | Command::TakeInitialPost
             | Command::InspectSource { .. }
             | Command::NewsPage { .. }
@@ -922,6 +926,31 @@ impl Engine {
                 organization::now_us() / 1000,
             )?;
             host.persist(&self.dir)?;
+            if let Some(client) = &self.publication_client {
+                let mut revisions = Vec::new();
+                for post in &publication.posts {
+                    if post.published_revision == 0
+                        || post.operation.is_some()
+                        || !host.manager.followed(&post.id)
+                    {
+                        continue;
+                    }
+                    if let Some(record) = host.manager.latest_record(&post.id)? {
+                        let baseline = post
+                            .synchronization
+                            .as_ref()
+                            .map(|sync| sync.sequence.as_str())
+                            .or(post.sequence.as_deref());
+                        if baseline
+                            .and_then(|seq| seq.parse::<i64>().ok())
+                            .is_some_and(|seq| record.sequence > seq)
+                        {
+                            revisions.push((post.id.clone(), record));
+                        }
+                    }
+                }
+                client.observe(revisions);
+            }
         }
         let input = feedtorrent_core::migration::organization_inputs(
             &self
@@ -1311,6 +1340,12 @@ async fn command(
             return Json(serde_json::json!({"ok":true,"kind":"post","magnet":feedtorrent_bep::bep46::format_magnet(&key),"id":feedtorrent_posts::hex(&key.target())})).into_response();
         }
     }
+    if matches!(command, Command::RecoverProfile) {
+        return match app.publishing.recover_profile().await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => api_error(StatusCode::BAD_REQUEST, error),
+        };
+    }
     if let Command::PreparePostEdit { .. } = &command {
         return match engine_call(&app, command).await {
             Ok(source) => match serde_json::from_value::<publishing::Command>(
@@ -1638,6 +1673,7 @@ async fn main() -> Result<()> {
     let (publication_tx, publication_rx) = mpsc::sync_channel(16);
     let (publishing, publishing_thread) = publishing::start(&dir, publication_tx)?;
     let publication_view = publishing.view.clone();
+    let publication_client = publishing.clone();
     let (views, view) = watch::channel(first);
     let (jobs, receiver) = mpsc::sync_channel::<Job>(32);
     let (init_tx, init_rx) = oneshot::channel();
@@ -1653,6 +1689,7 @@ async fn main() -> Result<()> {
         };
         engine.publication_native = Some(publishing::Bridge::new(publication_rx));
         engine.publication_view = Some(publication_view);
+        engine.publication_client = Some(publication_client);
         engine.refresh()?;
         views.send_replace(engine.view.clone());
         let _ = init_tx.send(Ok(()));

@@ -183,7 +183,17 @@ impl State {
         manager: &feedtorrent_posts::PostManager,
         transfers: &[crate::transfer::Transfer],
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let ids = self.library.posts.keys().cloned().collect::<Vec<_>>();
+        let mut synchronized = false;
+        for id in ids {
+            if !manager.followed(&id) {
+                continue;
+            }
+            if let Some(record) = manager.latest_record(&id)? {
+                synchronized |= crate::synchronization::observe(&mut self.library, &id, record)?;
+            }
+        }
         self.library
             .recoveries
             .retain(|id, _| self.library.posts.contains_key(id));
@@ -211,7 +221,7 @@ impl State {
             references: manager.retention_references(),
         };
         self.retention = retention::reconcile(&self.retention, input)?;
-        Ok(())
+        Ok(synchronized)
     }
     pub fn next_publication(&self, running: &BTreeSet<String>, now: u64) -> Option<String> {
         if running.len() >= publishing::MAX_PARALLEL_PUBLICATIONS {
@@ -240,7 +250,12 @@ impl State {
                     | publishing::Command::SetActive { id, active: true } => Some(id),
                     _ => None,
                 } {
-                    if state.library.recoveries.contains_key(id) {
+                    if state
+                        .library
+                        .recoveries
+                        .get(id)
+                        .is_some_and(|job| !job.is_synchronization())
+                    {
                         bail!("Wait for post recovery before editing or publishing");
                     }
                 }
@@ -271,9 +286,10 @@ impl State {
                 creation::Action::GetDraft { id } => {
                     json!(creation::get(&state.creation, state.draft_id(&id))?)
                 }
-                creation::Action::CreateDraft => json!(creation::create(
+                creation::Action::CreateDraft { profile } => json!(creation::create(
                     &mut state.creation,
-                    context.entropy[..20].try_into().unwrap()
+                    context.entropy[..20].try_into().unwrap(),
+                    profile,
                 )?),
                 creation::Action::SaveDraft {
                     id,
@@ -324,6 +340,7 @@ impl State {
                         &state.library,
                         publishing::Command::CreateFromDraft {
                             token: id.clone(),
+                            profile: d.profile,
                             draft: d.draft,
                             password,
                             confirmation,
@@ -448,7 +465,12 @@ impl State {
                     let d = creation::import(&mut state.creation, &id, revision, draft)?;
                     json!({"draft":d.draft,"revision":d.revision})
                 } else if owner_kind == "own" {
-                    if state.library.recoveries.contains_key(&id) {
+                    if state
+                        .library
+                        .recoveries
+                        .get(&id)
+                        .is_some_and(|job| !job.is_synchronization())
+                    {
                         bail!("Wait for post recovery before importing files");
                     }
                     let result = publishing::command(
@@ -501,6 +523,7 @@ impl State {
                     error,
                     transient,
                     credentials,
+                    external,
                 } => {
                     let result = if let Some(message) = error {
                         Err(publishing::Failure { message, transient })
@@ -520,6 +543,13 @@ impl State {
                         publishing::DEFAULT_RETRY_MS,
                     )?;
                     state.library = update.library;
+                    if let Some(record) = external {
+                        crate::synchronization::observe(
+                            &mut state.library,
+                            &id,
+                            parse_record(record)?,
+                        )?;
+                    }
                     if update.complete {
                         state.recovery_assets.remove(&operation);
                     }
@@ -680,6 +710,8 @@ pub enum Event {
         transient: bool,
         #[serde(default)]
         credentials: bool,
+        #[serde(default)]
+        external: Option<Value>,
     },
     Created {
         id: String,

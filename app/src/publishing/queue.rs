@@ -176,7 +176,7 @@ struct Manager {
     views: watch::Sender<View>,
     running: BTreeMap<String, Running>,
     secrets: BTreeMap<u64, Secrets>,
-    recovering: BTreeMap<String, Arc<AtomicBool>>,
+    recovering: BTreeMap<String, Running>,
     handles: Vec<std::thread::JoinHandle<()>>,
     renewals: BTreeMap<String, Instant>,
     retry_delay: Duration,
@@ -380,6 +380,10 @@ impl Manager {
             .secrets
             .get(&operation)
             .is_some_and(|s| s.lock().is_ok_and(|s| s.is_some()));
+        let external = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.external.clone());
         let outcome = feedtorrent_core::publishing::finished(
             &self.lib,
             id.clone(),
@@ -393,7 +397,16 @@ impl Manager {
             self.retry_delay.as_millis().try_into().unwrap_or(u64::MAX),
         );
         match outcome {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                if let Some(record) = external {
+                    if let Err(error) = feedtorrent_core::synchronization::observe(
+                        &mut outcome.library,
+                        &id,
+                        record,
+                    ) {
+                        self.error = format!("Publication synchronization: {error:#}");
+                    }
+                }
                 if outcome.renew_at.is_some() {
                     self.renewals.insert(
                         id,
@@ -417,14 +430,21 @@ impl Manager {
         revision: u64,
         job: feedtorrent_core::restoration::Job,
     ) -> Result<bool> {
-        if self.stopping
-            || !self
-                .lib
-                .recoveries
-                .get(id)
-                .is_some_and(|old| old.revision == revision && old.operation == job.operation)
+        let old = self
+            .lib
+            .recoveries
+            .get(id)
+            .filter(|old| {
+                !self.stopping && old.revision == revision && old.operation == job.operation
+            })
+            .context("Post recovery canceled")?;
+        if job.automatic()
+            && old.waiting()
+            && job.waiting()
+            && old.wanted == job.wanted
+            && old.catalogs.len() == job.catalogs.len()
         {
-            bail!("Post recovery canceled");
+            return Ok(false);
         }
         let mut candidate = self.lib.clone();
         let complete = job.finish(&mut candidate, id)?;
@@ -441,9 +461,14 @@ impl Manager {
         if self.stopping || self.disabled.is_some() {
             return;
         }
-        for (id, cancel) in &self.recovering {
-            if !self.lib.recoveries.contains_key(id) {
-                cancel.store(true, Ordering::Release);
+        for (id, worker) in &self.recovering {
+            if self
+                .lib
+                .recoveries
+                .get(id)
+                .is_none_or(|job| job.operation != worker.operation)
+            {
+                worker.cancel.store(true, Ordering::Release);
             }
         }
         let ready = self
@@ -459,26 +484,36 @@ impl Manager {
             let revision = job.revision;
             let operation = job.operation;
             let cancel = Arc::new(AtomicBool::new(false));
-            self.recovering.insert(id.clone(), cancel.clone());
+            self.recovering.insert(
+                id.clone(),
+                Running {
+                    operation,
+                    cancel: cancel.clone(),
+                },
+            );
             let tx = self.tx.clone();
             let native = self.native.clone();
             let dir = self.dir.clone();
             self.handles.push(std::thread::spawn(move || {
                 let result = (|| -> Result<()> {
                     let key = bep46::parse_magnet(&magnet)?;
-                    let remote = match call(&native, Native::Lookup(key), cancel.clone()) {
-                        Ok(NativeReply::Record(record)) => record,
-                        Ok(_) => bail!("Invalid DHT recovery reply"),
-                        Err(error) => {
-                            if matches!(
-                                error.downcast_ref::<native::Failure>(),
-                                Some(native::Failure::Dht(
-                                    feedtorrent_bep::bep44::DhtError::Conflict
-                                ))
-                            ) {
-                                return Err(error);
+                    let remote = if job.is_synchronization() {
+                        None
+                    } else {
+                        match call(&native, Native::Lookup(key), cancel.clone()) {
+                            Ok(NativeReply::Record(record)) => record,
+                            Ok(_) => bail!("Invalid DHT recovery reply"),
+                            Err(error) => {
+                                if matches!(
+                                    error.downcast_ref::<native::Failure>(),
+                                    Some(native::Failure::Dht(
+                                        feedtorrent_bep::bep44::DhtError::Conflict
+                                    ))
+                                ) {
+                                    return Err(error);
+                                }
+                                None
                             }
-                            None
                         }
                     };
                     job.begin(&magnet, remote)?;
@@ -512,6 +547,7 @@ impl Manager {
                                 operation,
                                 hash: hash.clone(),
                                 metainfo,
+                                automatic: job.automatic(),
                             },
                             cancel.clone(),
                         )?
@@ -632,8 +668,8 @@ impl Manager {
     }
     fn stop(&mut self) {
         self.stopping = true;
-        for cancel in self.recovering.values() {
-            cancel.store(true, Ordering::Release);
+        for worker in self.recovering.values() {
+            worker.cancel.store(true, Ordering::Release);
         }
         for r in self.running.values() {
             r.cancel.store(true, Ordering::Release);
@@ -654,6 +690,23 @@ impl Manager {
     }
     fn message(&mut self, message: Message) {
         match message {
+            Message::Observe(revisions) => {
+                let mut candidate = self.lib.clone();
+                let mut changed = false;
+                for (id, record) in revisions {
+                    match feedtorrent_core::synchronization::observe(&mut candidate, &id, record) {
+                        Ok(observed) => changed |= observed,
+                        Err(error) => {
+                            self.error = format!("Publication synchronization: {error:#}")
+                        }
+                    }
+                }
+                if changed {
+                    if let Err(error) = self.commit(candidate) {
+                        self.error = format!("Synchronization persistence: {error:#}");
+                    }
+                }
+            }
             Message::RecoveryStep {
                 id,
                 revision,
@@ -671,6 +724,16 @@ impl Manager {
             } => {
                 self.recovering.remove(&id);
                 if let Some(error) = error {
+                    if let Some(job) = self.lib.recoveries.get_mut(&id).filter(|job| {
+                        job.revision == revision
+                            && job.operation == operation
+                            && job.automatic()
+                            && job.waiting()
+                            && job.error == error
+                    }) {
+                        job.retry_at = now_ms().saturating_add(1000);
+                        return;
+                    }
                     let mut candidate = self.lib.clone();
                     if let Some(job) = candidate
                         .recoveries
@@ -679,7 +742,8 @@ impl Manager {
                     {
                         job.error = error;
                         job.phase = "Post recovery failed".into();
-                        job.retry_at = now_ms().saturating_add(30000);
+                        job.retry_at =
+                            now_ms().saturating_add(if job.waiting() { 1000 } else { 30000 });
                         if let Err(error) = self.commit(candidate) {
                             self.error = format!("Recovery persistence: {error:#}");
                         }
@@ -749,6 +813,7 @@ impl Manager {
                         })
                         .map(|lib| {
                             self.lib = lib;
+                            self.views.send_replace(self.current_view());
                             serde_json::json!({"ok":true})
                         })
                 } else {
@@ -809,6 +874,7 @@ pub(super) fn start(
     let (views, view_rx) = watch::channel(view(&lib, disabled.clone().unwrap_or_default()));
     let client = Client {
         tx: tx.clone(),
+        native: native.clone(),
         view: view_rx,
     };
     let thread = std::thread::spawn(move || {

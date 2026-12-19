@@ -87,6 +87,9 @@ export class BrowserApp {
   }}
  async execute(operation,signal){if(signal?.aborted)throw signal.reason;
   if(operation.kind==='source_preview'){if(this.closed)throw Error('FeedTorrent is closed');return this.previews.resolve(operation.uri,signal);}
+  if(operation.kind==='command' && operation.command.type==='recover_profile'){
+    return this.recoverProfile(signal);
+  }
   const work=async()=>{if(this.closed)throw Error('FeedTorrent is closed');switch(operation.kind){
    case 'snapshot':return this.snapshot();
    case 'command':return this.command(operation.command);
@@ -156,25 +159,51 @@ export class BrowserApp {
   }
   default:{const result=await this.core({kind:'publishing',command});await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
  }}
+ async recoverProfile(signal) {
+   if (this.closed) throw Error('FeedTorrent is closed');
+   const {publishing} = this.domain;
+   if (!publishing.has_key) return {id:null};
+   const {public_key:key, profile_magnet:magnet} = publishing;
+   const own = publishing.posts.find(post => post.magnet === magnet);
+   if (own) return {id:own.id};
+   const record = await this.network.lookup({key,salt:'',magnet},signal);
+   if (!record) return {id:null};
+   const encoded = await this.storage.wasm({op:'profile_record',key,record});
+   const result = await this.execute({kind:'publishing',command:{action:'prepare_edit',magnet,title:'Profile',record:encoded}},signal);
+   this.restorations.pump();
+   return result;
+ }
  async creation(command){const result=await this.core({kind:'creation',command});if(command.action==='list'||command.action==='get_draft')return result;await this.reconcile();void this.pumpPublications().catch(error=>this.warning(error));return result;}
  async pumpPublications(){if(this.pumping||this.closed)return;this.pumping=true;try{for(;;){const ready=await this.core({kind:'event',event:{type:'start_publication'}});if(!ready)break;const operation=Number(ready.operation),id=ready.id;const job=this.publish(id,operation).finally(()=>{this.jobs.delete(id);this.changed();});this.jobs.set(id,job);}}finally{this.pumping=false;}}
  async publicationEvent(type,id,operation,fields={}){return this.core({kind:'event',event:{type,id,operation,...fields}});}
- async publish(id,operation){try{if(this.closed)return;
+ async publish(id,operation){let external=null;try{if(this.closed)return;
    let job=await this.storage.wasm({op:'app_job',id,operation,remote:null});const url=new URL(job.magnet),key=url.searchParams.get('xs').slice('urn:btpk:'.length),salt=url.searchParams.get('s')||'';
-   const remote=await this.network.lookup({key,salt,magnet:job.magnet});job=await this.storage.wasm({op:'app_job',id,operation,remote});
+   const remote=await this.network.lookup({key,salt,magnet:job.magnet});external=remote;job=await this.storage.wasm({op:'app_job',id,operation,remote});
    if(this.closed)return;let record=job.signed;if(!record){await this.storage.wasm({op:'app_unlock',id,operation});await this.publicationEvent('phase',id,operation,{phase:'Preparing'});const previous=(await this.resources({type:'own_previous',id})).previous;
     const built=await this.storage.wasm({op:'build',draft:job.draft,magnet:job.magnet,previous,previous_root:job.previous_root,time:job.time});if(this.closed)return;
     await this.publicationEvent('phase',id,operation,{phase:'Checking catalogs'});for(const pack of [...built.linked,...built.catalogs]){await this.storage.wasm({op:'app_job',id,operation,remote});await this.transfers.seed(pack,'own:'+id,operation);}
     // Same native ordering: verify/seed, sign, durably store the immutable record, then PUT.
     record=await this.storage.wasm({op:'app_sign',id,operation,hash:built.root,sequence:job.sequence});
     const pages={};for(const [page,p]of Object.entries(built.previous)){const hash=built.catalogs.find(c=>String(c.page)===page)?.id||job.previous_refs[page]?.hash;if(!hash)throw Error('Built catalog reference missing');pages[page]={fingerprint:p.fingerprint,hash};}
+    if (!salt) {
+      const current = await this.network.lookup({key,salt,magnet:job.magnet});
+      await this.storage.wasm({op:'app_job',id,operation,remote:current});
+    }
     await this.publicationEvent('signed',id,operation,{record,pages,hashes:[...built.linked,...built.catalogs].map(p=>p.id)});
    }else if(job.recovery_assets){for(const pack of [...job.recovery_assets.linked,...job.recovery_assets.catalogs])await this.transfers.seed(pack,'own:'+id,operation);}
    if(job.signed){for(const page of Object.values(job.pages)){const record=this.transfers.record(page.hash);if(!record.metainfo||(await this.transfers.cached(record)).some(file=>!file.ready))throw Error('Published files are not downloaded and verified');}}
    // A paused or evicted published package must not be announced as locally available.
-   await this.publicationEvent('phase',id,operation,{phase:'Publishing'});if(this.closed)return;const fresh=await this.network.lookup({key,salt,magnet:job.magnet});await this.storage.wasm({op:'app_job',id,operation,remote:fresh});
+   await this.publicationEvent('phase',id,operation,{phase:'Publishing'});if(this.closed)return;const fresh=await this.network.lookup({key,salt,magnet:job.magnet});external=fresh;await this.storage.wasm({op:'app_job',id,operation,remote:fresh});
    if(this.closed)return;const acknowledgement=await this.network.put(record,job.magnet);if(this.closed)return;await this.publicationEvent('finished',id,operation,{acknowledgements:acknowledgement.acknowledged_nodes,error:null});
-  }catch(error){if(this.closed)return;try{const credentials=await this.storage.wasm({op:'app_has_credentials',operation});await this.publicationEvent('finished',id,operation,{error:String(error.message||error),transient:!!error.transient,credentials});}catch{/* A superseded operation cannot commit a late result. */}}
+  }catch(error){
+   if(this.closed)return;
+   try{
+    const credentials=await this.storage.wasm({op:'app_has_credentials',operation});
+    const message=String(error.message||error);
+    const revision=message.startsWith('External revision differs')?external:null;
+    await this.publicationEvent('finished',id,operation,{error:message,transient:!!error.transient,credentials,external:revision});
+   }catch{/* A superseded operation cannot commit a late result. */}
+  }
  }
  async createTorrent(d,task){try{const pack=await this.storage.wasm({op:'build_torrent',name:d.draft.pages.find(p=>p.id===d.draft.root).title,draft:d.draft});if(task.canceled)throw Error('Creation canceled; draft preserved');const record=await this.transfers.seed(pack,null);if(task.canceled)throw Error('Creation canceled; draft preserved');await this.core({kind:'pin',id:record.id});await this.core({kind:'event',event:{type:'created',id:d.id,operation:d.operation,hash:record.id,error:null}});}catch(error){await this.core({kind:'event',event:{type:'created',id:d.id,operation:d.operation,hash:null,error:String(error.message||error)}}).catch(e=>this.warning(e));}finally{this.creating.delete(d.id);this.changed();}}
  async beginRemoval(target,revision){await this.reconcile();await this.scanCatalogs();const {job}=await this.core({kind:'begin_removal',target,revision});await this.core({kind:'detach_removal',job});await this.collect();const pending=(await this.storage.wasm({op:'app_cleanup',running:[...this.jobs.keys(),...this.restorations.running.keys()]})).find(p=>p.job.id===job);if(pending?.job.error)throw Error(pending.job.error);return {ok:true,job,cleanup_pending:!!pending};}

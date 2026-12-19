@@ -268,7 +268,6 @@ export class NewsUI {
       const description=`Version ${entry.sequence} · ${date?'Detected '+date.toLocaleString():'Detection time unavailable'}`;
       if(date)time.dateTime=date.toISOString();else time.removeAttribute('datetime');
       time.textContent=date?shortTime.format(date):'';
-      if(link.dataset.actionTooltip!==description)link.dataset.actionTooltip=description;
       row.lastElementChild!.textContent=description;
       (row.querySelector('.news-read') as HTMLElement).hidden=!entry.read;
       (row.querySelector('.news-dot') as HTMLElement).hidden=entry.read;

@@ -10,6 +10,8 @@ pub struct DraftView {
     pub id: String,
     pub revision: u64,
     pub post: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile: bool,
     pub copy_files: bool,
     pub draft: Draft,
     pub phase: String,
@@ -48,7 +50,11 @@ pub fn validate(state: &Library) -> Result<()> {
     if state.drafts.len() > 256 {
         bail!("Backup has too many creation drafts");
     }
+    let mut profile = false;
     for (id, d) in &state.drafts {
+        if d.profile && (!d.post || std::mem::replace(&mut profile, true)) {
+            bail!("Invalid or duplicate profile draft");
+        }
         if !valid_id(id)
             || id != &d.id
             || d.revision == 0
@@ -60,7 +66,16 @@ pub fn validate(state: &Library) -> Result<()> {
     }
     Ok(())
 }
-pub fn create(state: &mut Library, entropy: [u8; 20]) -> Result<DraftView> {
+pub fn create(state: &mut Library, entropy: [u8; 20], profile: bool) -> Result<DraftView> {
+    if profile {
+        if let Some(draft) = state
+            .drafts
+            .values()
+            .find(|d| d.profile && d.result.is_none())
+        {
+            return Ok(draft.clone());
+        }
+    }
     state.drafts.retain(|_, d| d.result.is_none());
     if state.drafts.len() >= 256 {
         bail!("There are 256 unfinished drafts");
@@ -73,8 +88,9 @@ pub fn create(state: &mut Library, entropy: [u8; 20]) -> Result<DraftView> {
         id: id.clone(),
         revision: 1,
         post: true,
+        profile,
         copy_files: true,
-        draft: Draft::new("Untitled".into()),
+        draft: Draft::new(if profile { "Profile" } else { "Untitled" }.into()),
         phase: "Draft".into(),
         error: String::new(),
         done: 0,
@@ -116,6 +132,9 @@ pub fn save(
     check(d, revision)?;
     if d.result.is_some() {
         bail!("Completed drafts cannot be changed");
+    }
+    if d.profile && !post {
+        bail!("A profile must be a post");
     }
     for p in &mut draft.pages {
         for e in &mut p.entries {
@@ -222,7 +241,7 @@ pub fn bound(state: &mut Library, id: &str, revision: u64, bound: String) -> Res
 }
 pub fn list(state: &Library) -> Value {
     let drafts=state.drafts.values().map(|d|{let title=d.draft.pages.iter().find(|p|p.id==d.draft.root).map(|p|p.title.as_str()).unwrap_or("Untitled");
-        json!({"id":d.id,"revision":d.revision,"post":d.post,"copy_files":d.copy_files,"phase":d.phase,"error":d.error,"done":d.done,"total":d.total,"operation":d.operation,"result":d.result,"draft":{"root":d.draft.root,"pages":[{"id":d.draft.root,"title":title,"body":"","entries":[]}]}})
+        json!({"id":d.id,"revision":d.revision,"post":d.post,"profile":d.profile,"copy_files":d.copy_files,"phase":d.phase,"error":d.error,"done":d.done,"total":d.total,"operation":d.operation,"result":d.result,"draft":{"root":d.draft.root,"pages":[{"id":d.draft.root,"title":title,"body":"","entries":[]}]}})
     }).collect::<Vec<_>>();
     json!({"drafts":drafts})
 }
@@ -231,7 +250,10 @@ pub fn list(state: &Library) -> Value {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     List,
-    CreateDraft,
+    CreateDraft {
+        #[serde(default)]
+        profile: bool,
+    },
     GetDraft {
         id: String,
     },
@@ -333,4 +355,32 @@ pub fn common_files(draft: &Draft) -> Result<Vec<CommonFile>> {
         bail!("Torrent has no downloadable bytes");
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn one_profile_draft_survives_reload_and_cannot_become_a_torrent() {
+        let mut library = Library::default();
+        let normal = create(&mut library, [1; 20], false).unwrap();
+        let profile = create(&mut library, [2; 20], true).unwrap();
+        let mut library: Library =
+            serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        validate(&library).unwrap();
+        assert_eq!(create(&mut library, [3; 20], true).unwrap().id, profile.id);
+        assert_eq!(library.drafts.len(), 2);
+        assert!(!get(&library, &normal.id).unwrap().profile);
+        assert_eq!(profile.draft.pages[0].title, "Profile");
+        assert!(save(
+            &mut library,
+            &profile.id,
+            profile.revision,
+            false,
+            true,
+            profile.draft
+        )
+        .is_err());
+    }
 }

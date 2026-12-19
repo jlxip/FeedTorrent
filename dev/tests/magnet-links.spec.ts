@@ -131,3 +131,28 @@ test('invalid magnets and late identification cannot add targets or replace a ne
   await page.getByRole('link',{name:'Torrent',exact:true}).click();await expect(page).toHaveURL(new RegExp(`#/library/${torrent}$`));await expect(page.locator('dialog[open]')).toHaveCount(0);expect(x.mutations()).toEqual([]);
  }finally{for(const release of releases)release();await cleanup(x.root,x.app);}
 });
+
+
+test('Publisher opens an unsalted profile and retains the unsaved local alias', async ({page}) => {
+ const x=await fixture(page);
+ try {
+  await x.open();
+  const publisher=page.locator('#own-preview .publisher-label');
+  await publisher.click();
+  const alias=page.locator('#publisher-name');
+  await alias.fill('An unsaved alias');
+  await page.getByRole('button',{name:'Open profile',exact:true}).click();
+  const magnet=x.origin.magnet.replace(/&s=.*$/,'');
+  await expect(page.locator('#post-magnet')).toHaveValue(magnet);
+  expect(x.mutations()).toEqual([]);
+  await page.locator('#post-dialog [data-close]').click();
+  await publisher.click();
+  await expect(alias).toHaveValue('An unsaved alias');
+  const source=await x.app.command({type:'inspect_source',uri:magnet});
+  x.snapshot.posts.push(followed({...x.origin,id:source.id,magnet}));
+  await page.getByRole('button',{name:'Open profile',exact:true}).click();
+  await expect(page).toHaveURL(new RegExp('#/posts/'+source.id+'$'));
+  await expect(page.locator('#post-dialog')).toBeHidden();
+  expect(x.mutations()).toEqual([]);
+ } finally { await cleanup(x.root,x.app); }
+});

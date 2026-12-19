@@ -9,7 +9,7 @@ export interface FilesEntry {kind:'files';name:string;files:SourceFile[];linked:
 type Entry=FilesEntry|{kind:'page';page:number}|{kind:'torrent';name:string;data:number[];original?:SourceFile}|{kind:'stored_torrent';name:string;data:{source:string;length:number;sha256:string;infohash:string};original?:SourceFile};
 interface Page {id:number;title:string;body:string;entries:Entry[];}
 export interface Draft {root:number;pages:Page[];}
-interface DraftView {id:string;revision:number;post:boolean;copy_files:boolean;draft:Draft;phase:string;error:string;done:number;total:number;operation:number;result:string|null;}
+interface DraftView {id:string;revision:number;post:boolean;profile?:boolean;copy_files:boolean;draft:Draft;phase:string;error:string;done:number;total:number;operation:number;result:string|null;}
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id)! as T;
 function el(tag:string,text='',cls=''){const n=document.createElement(tag);n.textContent=text;n.className=cls;return n;}
 function button(text:string,fn:()=>void,variant='outline'){const b=el('button',text,'btn') as HTMLButtonElement;b.type='button';b.dataset.variant=variant;b.onclick=fn;return b;}
@@ -56,9 +56,16 @@ export class CreationUI {
   private title(d:DraftView){return d.draft.pages.find(p=>p.id===d.draft.root)?.title||'Untitled';}
   private page(){return this.current?.draft.pages.find(p=>p.id===this.pageId);}
   private error(e:unknown){$('creation-error').textContent=String(e);}
-  private async create(){if(this.busy||!this.connected)return;this.busy=true;
-    try{await this.flush();const d:DraftView=await creationCall({action:'create_draft'});this.current=d;this.edits=this.saved=0;this.pageId=d.draft.root;this.drafts.push(d);location.hash=`#/create/${d.id}`;this.draw();this.drawLists();}
-    catch(e){this.error(e);}finally{this.busy=false;}
+  async profileDraft(): Promise<string|undefined> {
+    const {drafts} = await creationCall({action:'list'}) as {drafts:DraftView[]};
+    return drafts.find(d => d.profile && !d.result)?.id;
+  }
+  async create(profile=false){if(this.busy||!this.connected)return;this.busy=true;
+    try{await this.flush();const d:DraftView=await creationCall({action:'create_draft',...(profile?{profile:true}:{})});
+      if (this.current?.id===d.id) { location.hash='#/create/'+d.id; return; }
+      this.drafts=this.drafts.filter(existing=>existing.id!==d.id);
+      this.current=d;this.edits=this.saved=0;this.pageId=d.draft.root;this.drafts.push(d);location.hash=`#/create/${d.id}`;this.draw();this.drawLists();}
+    catch(e){if(profile)throw e;this.error(e);}finally{this.busy=false;}
   }
   private changed(){this.edits++;this.error('');$('creation-status').textContent='Saving…';if(this.timer)clearTimeout(this.timer);this.timer=setTimeout(()=>void this.flush().catch(e=>this.error(e)),400);}
   async flushPending(){
@@ -126,7 +133,7 @@ export class CreationUI {
       void this.flush().catch(e=>this.error(e)).then(()=>creationCall({action:'get_draft',id})).then((d:DraftView)=>{if(location.hash!==`#/create/${id}`)return;if(d.id!==id)history.replaceState(history.state,'',`#/create/${d.id}`);this.current=d;this.pageId=d.draft.root;this.edits=this.saved=0;this.draw();}).catch(e=>this.error(e)).finally(()=>{if(this.loading===id)this.loading='';});
     }
     this.status();if(connected&&!before)void this.poll();this.drawLists();
-    if(this.drafts.some(d=>!d.result&&d.post))$('no-posts').hidden=true;
+    if(this.drafts.some(d=>!d.result&&d.post&&!d.profile))$('no-posts').hidden=true;
     if(this.drafts.some(d=>!d.result&&!d.post))$('empty').hidden=true;
     for(const a of $('creation-post-drafts').querySelectorAll<HTMLAnchorElement>('a'))a.setAttribute('aria-current',a.hash===location.hash?'page':'false');
   }
@@ -138,6 +145,7 @@ export class CreationUI {
     if(d.error)this.error(d.error);
   }
   private draw(){const d=this.current,p=this.page();if(!d||!p)return;
+    $('creation-type-options').hidden=!!d.profile;
     $<HTMLInputElement>('creation-post').checked=d.post;$<HTMLInputElement>('creation-regular').checked=!d.post;
     $<HTMLInputElement>('creation-title').value=p.title;$('creation-heading').textContent=this.title(d);$<HTMLTextAreaElement>('creation-body').value=p.body;
     for(const id of ['creation-body-field','creation-new-page'])$(id).hidden=!d.post;
@@ -162,7 +170,7 @@ export class CreationUI {
     if(!entries.length)list.append(el('p','No items','muted'));
   }
   private drawLists(){
-    const drafts=this.drafts.filter(d=>!d.result);const signature=JSON.stringify(drafts.map(d=>[d.id,d.post,this.title(d),d.phase]));if(signature===this.listSignature)return;this.listSignature=signature;
+    const drafts=this.drafts.filter(d=>!d.result&&!d.profile);const signature=JSON.stringify(drafts.map(d=>[d.id,d.post,this.title(d),d.phase]));if(signature===this.listSignature)return;this.listSignature=signature;
     const posts=$('creation-post-drafts'),library=$('creation-library');posts.replaceChildren();library.replaceChildren();
     for(const d of drafts){const link=el('a',this.title(d)) as HTMLAnchorElement;link.href=`#/create/${d.id}`;
       if(d.post){const li=el('li');link.className='btn post-link';link.dataset.variant='ghost';link.append(el('span',' · Draft','muted'));li.append(link);posts.append(li);}

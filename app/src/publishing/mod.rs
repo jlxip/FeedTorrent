@@ -57,6 +57,7 @@ fn reader_dates(dir: &Path, f: &Owned) -> serde_json::Value {
 struct PublicationFailure {
     message: String,
     transient: bool,
+    external: Option<SignedRecord>,
 }
 impl From<anyhow::Error> for PublicationFailure {
     fn from(e: anyhow::Error) -> Self {
@@ -66,10 +67,14 @@ impl From<anyhow::Error> for PublicationFailure {
         Self {
             message: format!("{e:#}"),
             transient,
+            external: e
+                .downcast_ref::<feedtorrent_core::publishing::ExternalRevision>()
+                .map(|error| error.0.clone()),
         }
     }
 }
 enum Message {
+    Observe(Vec<(String, SignedRecord)>),
     Command(
         Command,
         oneshot::Sender<std::result::Result<serde_json::Value, String>>,
@@ -124,9 +129,52 @@ enum Message {
 #[derive(Clone)]
 pub struct Client {
     tx: mpsc::SyncSender<Message>,
+    native: mpsc::SyncSender<NativeTask>,
     pub view: watch::Receiver<View>,
 }
 impl Client {
+    pub fn observe(&self, revisions: Vec<(String, SignedRecord)>) {
+        if !revisions.is_empty() {
+            let _ = self.tx.try_send(Message::Observe(revisions));
+        }
+    }
+
+    pub async fn recover_profile(&self) -> Result<serde_json::Value> {
+        let key = {
+            let view = self.view.borrow();
+            if !view.has_key {
+                return Ok(serde_json::json!({"id":null}));
+            }
+            let key = feedtorrent_core::publishing::profile_key(&view.public_key)?;
+            let id = hex(&key.target());
+            if view.posts.iter().any(|post| post.id == id) {
+                return Ok(serde_json::json!({"id":id}));
+            }
+            key
+        };
+        let magnet = bep46::format_magnet(&key);
+        let native = self.native.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            queue::call(
+                &native,
+                Native::Lookup(key),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        })
+        .await??;
+        match reply {
+            NativeReply::Record(Some(record)) => self
+                .call(Command::PrepareEdit {
+                    magnet,
+                    title: "Profile".into(),
+                    record: Some(serde_json::to_string(&record)?),
+                })
+                .await
+                .map_err(anyhow::Error::msg),
+            NativeReply::Record(None) => Ok(serde_json::json!({"id":null})),
+            _ => bail!("Unexpected DHT response"),
+        }
+    }
     pub async fn pause_renewals(&self, paused: bool) -> std::result::Result<(), String> {
         let (tx, rx) = oneshot::channel();
         let mut message = Message::PauseRenewals(paused, tx);
@@ -481,6 +529,23 @@ fn publish(
         let record = SignedRecord::from_record(pointer.record());
         (record, pages)
     };
+    if key.salt().is_empty() && f.published_revision == 0 {
+        let NativeReply::Record(latest) = work.call(native, Native::Lookup(key.clone()))? else {
+            bail!("Unexpected DHT response");
+        };
+        feedtorrent_core::publishing::preflight(f, pending, latest.as_ref())?;
+    }
+    if f.published_revision > 0 {
+        let NativeReply::Record(latest) = work.call(native, Native::Lookup(key.clone()))? else {
+            bail!("Unexpected DHT response");
+        };
+        feedtorrent_core::publishing::preflight(f, pending, latest.as_ref())?;
+        if latest.is_some_and(|latest| {
+            latest.sequence >= record.sequence && latest.value != record.value
+        }) {
+            bail!("Publication sequence conflict");
+        }
+    }
     work.signed(record.clone(), pages)?;
     work.phase("Publishing")?;
     let NativeReply::Stored(count) = work.call(native, Native::Put(record.verify(&key)?))? else {

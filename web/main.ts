@@ -1,4 +1,4 @@
-import {initPublisherDialog,setPublisherView} from './publisher.js';
+import {initPublisherDialog,profileMagnet,setPublisherView} from './publisher.js';
 import {execute, events, capabilities,services} from './services.js';
 import {renderCapabilities} from './capabilities.js';
 import {initialPostRoute} from './initial-post.js';
@@ -224,8 +224,89 @@ initPublisherDialog(async command=>{
   await send(command);
   setPublisherView(command.key,null);
   await sync();
-});
+},key=>void openMagnetLink(profileMagnet(key)));
 const creationUI=new CreationUI();
+const myProfileDialog=$<HTMLDialogElement>('#my-profile-dialog');
+const myProfileCreate=$<HTMLButtonElement>('#my-profile-create');
+const myProfileRetry=$<HTMLButtonElement>('#my-profile-retry');
+let profileRequest=0;
+function profileStatus(status:string,error='') {
+  $('#my-profile-status').textContent=status;
+  $('#my-profile-status').hidden=!status;
+  $('#my-profile-error').textContent=error;
+  $('#my-profile-error').hidden=!error;
+}
+function currentOwnProfile() {
+  const publishing=state?.publishing;
+  return publishing?.profile_magnet
+    ? publishing.posts.find(post=>post.magnet===publishing.profile_magnet)
+    : undefined;
+}
+async function openMyProfile() {
+  if(!connected || !state?.ready)return;
+  const own=currentOwnProfile();
+  if(own){
+    myProfileDialog.close();
+    location.hash='#/own/'+own.id+(own.published_revision>0?'/read':'');
+    return;
+  }
+  const request=++profileRequest;
+  const origin=location.hash;
+  const current=()=>myProfileDialog.open&&request===profileRequest&&location.hash===origin;
+  if(!myProfileDialog.open)myProfileDialog.showModal();
+  myProfileCreate.hidden=myProfileRetry.hidden=true;
+  profileStatus('Checking for your profile…');
+  try {
+    const draft=await creationUI.profileDraft();
+    if(!current())return;
+    if(draft){
+      myProfileDialog.close();
+      location.hash='#/create/'+draft;
+      return;
+    }
+    const followed=state?.posts.find(post=>post.magnet===state?.publishing.profile_magnet&&post.head);
+    const result=await command(followed
+      ? {type:'prepare_post_edit',id:followed.id}
+      : {type:'recover_profile'});
+    if(!current())return;
+    if(result.id){
+      myProfileDialog.close();
+      location.hash='#/own/'+result.id+'/read';
+      return;
+    }
+    profileStatus('');
+    myProfileCreate.hidden=false;
+    myProfileCreate.focus();
+  } catch(error) {
+    if(!current())return;
+    profileStatus('',String(error));
+    myProfileRetry.hidden=false;
+    myProfileRetry.focus();
+  }
+}
+$('#my-profile-open').onclick=()=>void openMyProfile();
+myProfileRetry.onclick=()=>void openMyProfile();
+myProfileCreate.onclick=async()=>{
+  myProfileCreate.disabled=true;
+  try {
+    if(currentOwnProfile()){await openMyProfile();return;}
+    await creationUI.create(true);
+    myProfileDialog.close();
+  }catch(error){profileStatus('',String(error));}
+  finally{myProfileCreate.disabled=false;}
+};
+window.addEventListener('hashchange',()=>myProfileDialog.close());
+$('#own-profile-delete').onclick=()=>{
+  const profile=currentOwnProfile();
+  if(profile)organizationUI.openRemove('own:'+profile.id,$('#own-profile-delete'));
+};
+$('#own-profile-remote').onclick=()=>{
+  const profile=currentOwnProfile();
+  if(!profile || !profile.profile_conflict)return;
+  if(state?.posts.some(post=>post.id===profile.id))location.hash='#/posts/'+profile.id;
+  else postUI.follow(profile.magnet);
+};
+
 async function action(c: Command) {
   try {
     notice("");
@@ -278,6 +359,15 @@ function render() {
   updateOpenButtons();
   postUI.render(state,connected);
   publishingUI.render(state,connected);
+  const ownProfile=currentOwnProfile();
+  const route=location.hash.split('/');
+  const inProfile=!!ownProfile&&route[1]==='own'&&route[2]===ownProfile.id;
+  $('#my-profile-open').toggleAttribute('disabled',!connected||!state?.ready);
+  $('#my-profile-open').setAttribute('aria-current',inProfile?'page':'false');
+  $('#own-profile-delete').hidden=!inProfile;
+  $('#own-profile-delete').toggleAttribute('disabled',!connected);
+  $('#own-profile-remote').hidden=!inProfile||!ownProfile?.profile_conflict;
+  $('#own-profile-remote').toggleAttribute('disabled',!connected);
   newsUI.render(state,connected);
   organizationUI.render(state,connected);
   renderCleanup();

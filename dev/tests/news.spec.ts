@@ -117,6 +117,12 @@ test('New posts anchored pagination, history position and responsive Vega list',
     await expect(page.locator('.news-row')).toHaveCount(100);
     await expect(page.locator('#news-range')).toHaveText('1–100 / 105');
     await expect(page.locator('#news-previous')).toBeDisabled();
+    const first=page.locator('.news-open').first();
+    await first.hover();
+    await expect(page.locator('#action-tooltip')).toBeHidden();
+    await first.focus();
+    await expect(page.locator('#action-tooltip')).toBeHidden();
+    await expect(first).toHaveAccessibleDescription(/^Version 9007199254741098 · Detected /);
     await page.locator('#news-next').click();
     await expect(page.locator('.news-row')).toHaveCount(5);
     await expect(page.locator('#news-range')).toHaveText('101–105 / 105');

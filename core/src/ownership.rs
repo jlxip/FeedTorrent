@@ -43,6 +43,7 @@ pub fn prepare(
     candidate.posts.insert(
         id.clone(),
         Owned {
+            synchronization: Default::default(),
             id,
             magnet: bep46::format_magnet(&key),
             title: title.clone(),
@@ -90,7 +91,9 @@ pub fn synchronize(view: &View, manager: &mut PostManager, now: u64, wall_ms: u6
                 || (post.state == "Restored; publishing disabled" && post.operation.is_none())
             {
                 manager.receive_record(&post.id, record.verify(&key)?, now)?;
-                read.push((post.id.clone(), record.clone()));
+                if !view.externally_adopted.contains(&post.id) {
+                    read.push((post.id.clone(), record.clone()));
+                }
             }
         }
         if let Some(record) = view.local_records.get(&post.id) {
@@ -107,7 +110,8 @@ pub fn synchronize(view: &View, manager: &mut PostManager, now: u64, wall_ms: u6
         }
         if let Some(known) = manager.latest_record(&post.id)? {
             let root = hex(&TorrentPointer::from_record(&key, known.verify(&key)?)?.infohash());
-            if view.published_roots.get(&post.id).and_then(|r| r.as_ref()) == Some(&root)
+            if !view.externally_adopted.contains(&post.id)
+                && view.published_roots.get(&post.id).and_then(|r| r.as_ref()) == Some(&root)
                 && post
                     .published_sequence
                     .as_ref()

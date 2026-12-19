@@ -36,6 +36,7 @@ fn fixture(count: usize) -> (PathBuf, Library, Vec<String>) {
         lib.posts.insert(
             id.clone(),
             Owned {
+                synchronization: Default::default(),
                 id: id.clone(),
                 magnet: bep46::format_magnet(&key),
                 title: format!("Post {i}"),
@@ -551,7 +552,7 @@ async fn unsigned_timeout_retries_the_snapshot_and_signs_above_canceled_sequence
             };
             let _ = task.reply.send(result);
         }
-        assert_eq!(lookups, 2);
+        assert_eq!(lookups, 3);
     });
     let (client, thread) = start(&dir, native, Duration::from_millis(10)).unwrap();
     client
@@ -604,6 +605,7 @@ fn permanent_failure_does_not_resume_the_previous_record() {
         id.clone(),
         op,
         Err(PublicationFailure {
+            external: None,
             message: "Incorrect password".into(),
             transient: false,
         }),
@@ -909,6 +911,7 @@ fn readers_keep_confirmed_dates_through_signed_retries_cancellation_and_backups(
         id.clone(),
         second_operation,
         Err(PublicationFailure {
+            external: None,
             message: "temporary DHT failure".into(),
             transient: true,
         }),

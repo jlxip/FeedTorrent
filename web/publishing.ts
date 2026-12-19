@@ -16,6 +16,7 @@ export interface OwnPost {
   revision: number;
   published_revision: number;
   sequence: string | null;
+  profile_conflict?: boolean;
   published_sequence: string | null;
   pending_sequence: string | null;
   state: string;
@@ -25,12 +26,14 @@ export interface OwnPost {
   pending_revision: number | null;
   phase: string;
   next_retry_at: number | null;
+  synchronization?:{sequence:string;conflict:boolean;downloading:boolean;waiting:boolean;error:string};
   restoration?:{phase:string;error:string;retry_at:number;verified:number;total:number};
   availability?:{announced:boolean;local_seed:boolean;replicas:number|null};
 }
 export interface PublishingState {
   has_key: boolean;
   public_key: string;
+  profile_magnet?: string | null;
   posts: OwnPost[];
   error: string;
 }
@@ -163,6 +166,13 @@ export class PublishingUI {
         this.error(e);
       }
     };
+    $('own-sync-action').onclick=()=>void this.openSynchronization();
+    $('own-discard-form').onsubmit=event=>{
+      event.preventDefault();
+      const confirmation=this.discardConfirmation;
+      if(confirmation)void this.synchronize(confirmation,true);
+    };
+    $('own-discard-dialog').addEventListener('close',()=>{this.discardConfirmation=null;});
     $("own-retry").onclick = () => void this.publicationAction("retry_publication");
     bindAction($('own-publish'),()=>this.intent(),()=>void this.submit());
     /* The confirmation keeps its explicit text and password handling below. */
@@ -275,6 +285,7 @@ export class PublishingUI {
         if(id==='own-publish-dialog')this.publishOrigin=null;
       });
     window.addEventListener("hashchange", () => {
+      $<HTMLDialogElement>('own-discard-dialog').close();
       if(this.publishOrigin&&location.hash!==this.publishOrigin.route){
         this.publishOrigin=null;$<HTMLDialogElement>('own-publish-dialog').close();
       }
@@ -284,6 +295,59 @@ export class PublishingUI {
       this.render(this.state, this.connected);
     });
   }
+  private discardConfirmation:{id:string;revision:number;sequence:string}|null=null;
+
+  private async openSynchronization(){
+    const id=this.id;
+    try{
+      await this.flush(id);
+      const post=this.post(),session=this.session(),sync=post?.synchronization;
+      if(id!==this.id||!post||!session||!sync)return;
+      const target={id,revision:session.revision,sequence:sync.sequence};
+      if(sync.conflict){
+        this.discardConfirmation=target;
+        $('own-discard-message').textContent=`Load version ${sync.sequence} and discard your unpublished local changes?`;
+        $('own-discard-error').textContent='';
+        $<HTMLDialogElement>('own-discard-dialog').showModal();
+      }else{
+        await this.synchronize(target,false);
+      }
+    }catch(error){this.error(error);}
+  }
+
+  private async synchronize(target:{id:string;revision:number;sequence:string},discard:boolean){
+    const button=$<HTMLButtonElement>(discard?'own-discard-submit':'own-sync-action');
+    button.disabled=true;
+    try{
+      const session=this.session();
+      if(this.id!==target.id||session?.revision!==target.revision||session.edits!==session.saved||
+         this.post()?.synchronization?.sequence!==target.sequence)throw Error('Post changed; review the update again');
+      await api({action:'synchronize_post',...target,discard});
+      if(discard&&this.discardConfirmation===target)$<HTMLDialogElement>('own-discard-dialog').close();
+    }catch(error){
+      if(discard&&this.discardConfirmation===target)$('own-discard-error').textContent=String(error);
+      else if(this.id===target.id)this.error(error);
+    }finally{button.disabled=false;}
+  }
+
+  private showSynchronization(post:OwnPost,session?:Session){
+    const sync=post.synchronization;
+    const pending=!!session&&session.edits!==session.saved;
+    const conflict=!!sync&&(sync.conflict||pending);
+    const confirmation=this.discardConfirmation;
+    if(confirmation&&(confirmation.id!==post.id||confirmation.sequence!==sync?.sequence||
+      confirmation.revision!==post.revision))$<HTMLDialogElement>('own-discard-dialog').close();
+    $('own-sync').hidden=!sync||(!conflict&&!sync.waiting&&!sync.downloading&&!sync.error);
+    $('own-sync-title').textContent=conflict?'Synchronization conflict':sync?.downloading?'Downloading update':'Update available';
+    $('own-sync-message').textContent=conflict
+      ?`Version ${sync!.sequence} is available, but you have unpublished local changes.`+(sync!.error?` ${sync!.error}`:'')
+      :sync?.error|| (sync?.waiting?`Download version ${sync.sequence} to update this post.`:'');
+    const action=$<HTMLButtonElement>('own-sync-action');
+    action.textContent=conflict?'Discard local changes':'Download update';
+    action.hidden=!conflict&&!sync?.waiting&&!sync?.error;
+    action.disabled=!session||pending||!this.connected||!!sync?.downloading&&!sync.error;
+  }
+
   private forget(id:string){
     const session=this.sessions.get(id);if(session?.timer)clearTimeout(session.timer);
     this.sessions.delete(id);this.publishedDates.delete(id);this.epochs.set(id,(this.epochs.get(id)||0)+1);
@@ -546,11 +610,25 @@ export class PublishingUI {
       if(local?.kind==='torrent'&&remote?.kind==='torrent'&&local.data.length===remote.data.length&&local.data.every((v,i)=>v===remote.data[i]))this.torrentIds.set(local.data,meta.infohash);
     }
   }
+  private findTrail(page:number){
+    const draft=this.session()?.draft;
+    if(!draft)return null;
+    const find=(id:number,path:number[]):number[]|null=>{
+      const trail=[...path,id];
+      if(id===page)return trail;
+      for(const entry of draft.pages.find(p=>p.id===id)?.entries||[]){
+        if(entry.kind!=='page')continue;
+        const found=find(entry.page,trail);
+        if(found)return found;
+      }
+      return null;
+    };
+    return find(draft.root,[]);
+  }
   private drawReading(){
     const s=this.session(),p=this.page();if(!s)return;
     if(!p){this.content.leave();this.reader.header.update({title:'Page unavailable',connected:this.connected,noTorrent:true});this.reader.dates(null);this.reader.content('missing',null);this.reader.entries([],false);this.reader.breadcrumbs([{name:this.post()?.title||'Post',href:this.readHref(s.draft.root)},{name:'Page unavailable',href:location.hash}]);return;}
-    const find=(id:number,path:number[]):number[]|null=>{if(id===p.id)return [...path,id];for(const e of s.draft.pages.find(p=>p.id===id)?.entries||[])if(e.kind==='page'){const found=find(e.page,[...path,id]);if(found)return found;}return null;};
-    this.trail=find(s.draft.root,[])||[p.id];
+    this.trail=this.findTrail(p.id)||[p.id];
     const trail=this.trail.map(id=>({name:s.draft.pages.find(p=>p.id===id)?.title||'Page',href:this.readHref(id)}));
     const key=`${this.id}/${s.revision}/${s.edits}/${this.post()?.published_revision}`;
     if(this.connected&&s.edits===s.saved&&this.metadataKey!==key){
@@ -652,9 +730,14 @@ export class PublishingUI {
       return;
     }
     let session = this.sessions.get(id);
-    if(session&&f.revision>session.revision&&session.edits===session.saved){
+    const importingFiles=this.importPreparing.has(id)||!!importing({kind:'own',id});
+    let previousPage: {id:number;title:string}|undefined;
+    if(session&&f.revision>session.revision&&session.edits===session.saved&&!importingFiles){
+      previousPage=session.draft.pages.find(page=>page.id===this.current);
       this.sessions.delete(id);this.current=0;session=undefined;
     }
+    const restoration=!f.synchronization&&f.restoration;
+    this.showSynchronization(f,session);
     // The input and its heading must share a draft: delayed snapshots must not
     // reflow the actions after autosave has already reported success.
     const title=session&&(session.edits!==session.saved||session.revision>=f.revision)
@@ -663,21 +746,21 @@ export class PublishingUI {
     this.indicator();
     $<HTMLButtonElement>('own-toggle').disabled=!!this.pendingEdit;
     $("own-retry").hidden = !f?.operation || f.next_retry_at === null;
-    const task=importing({kind:'own',id:this.id}),preparing=this.importPreparing.has(this.id)||!!f.restoration;
+    const task=importing({kind:'own',id:this.id}),preparing=this.importPreparing.has(this.id)||!!restoration;
     action($('own-publish'),task||f?.operation!=null?'x':'arrow-up',task||f?.operation!=null?'Cancel':'Publish');
     if(task&&session)$('own-draft-status').textContent=`Importing · ${task.done} / ${task.total}`;
     for(const input of $('own-editor').querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input,textarea'))input.disabled=!!task||preparing||!session||!connected;
     for(const id of ['own-add-files','own-new-page'])$(id).toggleAttribute('disabled',!!task||preparing||!session||!connected);
     for(const input of $('own-entries').querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input,button,select'))if(task||preparing)input.disabled=true;
-    const blocked=!connected||!!f.restoration;
+    const blocked=!connected||!!restoration;
     $<HTMLButtonElement>('own-retry').disabled=blocked;
     // Do not open a publication dialog for a route that Edit is about to leave.
-    $<HTMLButtonElement>('own-publish').disabled=blocked||(!task&&(preparing||!!this.pendingEdit&&f.operation==null));
-    const problem = this.session()?.error || f.restoration?.error || state?.publishing.error || "";
+    $<HTMLButtonElement>('own-publish').disabled=blocked||(!task&&(!!f.synchronization||preparing||!!this.pendingEdit&&f.operation==null));
+    const problem = this.session()?.error || (restoration&&restoration.error) || state?.publishing.error || "";
     if ($("own-error").firstElementChild!.textContent !== problem) $("own-error").firstElementChild!.textContent = problem;
     $("own-error").hidden = !problem;
-    if(f.restoration)$("own-draft-status").textContent=this.restorationLabel(f);
-    if (!f.restoration && !task && session && f && session.edits === session.saved)
+    if(restoration)$("own-draft-status").textContent=this.restorationLabel(f);
+    if (!restoration && !task && session && f && session.edits === session.saved)
       $("own-draft-status").textContent =
         "Draft saved" +
         (f.published_revision > 0 && session.revision > f.published_revision
@@ -699,8 +782,9 @@ export class PublishingUI {
             error: "",
           });
           if (this.id === id) {
-            this.current = value.draft.root;
-            this.trail = [this.current];
+            const page=previousPage&&value.draft.pages.find((p:Page)=>p.id===previousPage.id&&p.title===previousPage.title);
+            this.current = page?.id??value.draft.root;
+            this.trail = this.findTrail(this.current)??[this.current];
             this.rememberIds(value);if(this.reading)this.readPage();
             this.draw();this.render(this.state,this.connected);
           }
@@ -726,6 +810,12 @@ export class PublishingUI {
     const details: string[] = [];
     if (!this.connected) {
       label = "Server disconnected";
+    } else if(f?.synchronization){
+      const sync=f.synchronization;
+      const conflict=sync.conflict||!!session&&session.edits!==session.saved;
+      color=conflict?"error":"pending";
+      label=conflict?"Synchronization conflict":sync.downloading?"Downloading update":"Update available";
+      if(conflict)details.push(`Version ${sync.sequence} is available, but you have unpublished local changes.`);
     } else if(f?.restoration){
       color=f.restoration.error?"error":"pending";label=this.restorationLabel(f);
       if(f.restoration.error)details.push(f.restoration.error,`Next retry: ${new Date(f.restoration.retry_at).toLocaleTimeString()}`);

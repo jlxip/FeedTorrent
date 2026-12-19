@@ -52,6 +52,7 @@ pub struct Seed {
 }
 pub enum Native {
     RecoverCatalog {
+        automatic: bool,
         post: String,
         operation: u64,
         hash: String,
@@ -100,6 +101,7 @@ struct Checking {
     reply: mpsc::Sender<std::result::Result<NativeReply, Failure>>,
 }
 struct Recovering {
+    automatic: bool,
     post: String,
     operation: u64,
     hash: String,
@@ -157,6 +159,7 @@ impl Bridge {
             let cancel = task.cancel;
             match task.command {
                 Native::RecoverCatalog {
+                    automatic,
                     post,
                     operation,
                     hash,
@@ -172,6 +175,19 @@ impl Bridge {
                         }) {
                             bail!("Post recovery canceled");
                         }
+                        if automatic {
+                            let ready = e
+                                .store
+                                .records
+                                .iter()
+                                .any(|r| r.id == hash && r.active && !r.held)
+                                && e.view.transfers.iter().any(|t| {
+                                    t.id == hash && t.progress == 1.0 && t.state != "Checking"
+                                });
+                            if !ready {
+                                bail!("Download update to continue");
+                            }
+                        }
                         if let Some(record) = e.store.records.iter().find(|r| r.id == hash) {
                             if !record.active {
                                 bail!("Catalog is paused; resume it in Library");
@@ -185,9 +201,9 @@ impl Bridge {
                             bytes,
                             magnet,
                             Some(crate::lifecycle::SourceOrigin::Followed { id: post.clone() }),
-                            "catalog",
+                            "owned_catalog",
                             true,
-                            false,
+                            true,
                         )?;
                         if actual != hash {
                             bail!("Recovery catalog identity mismatch");
@@ -197,6 +213,7 @@ impl Bridge {
                     })();
                     match result {
                         Ok(()) => self.recovering.push(Recovering {
+                            automatic,
                             post,
                             operation,
                             hash,
@@ -337,6 +354,7 @@ impl Bridge {
                             {
                                 record.seed = true;
                                 record.held = false;
+                                record.magnet = false;
                             }
                             e.persist()?;
                             ids.push(s.id);
@@ -429,6 +447,9 @@ impl Bridge {
                     bail!("Post recovery canceled");
                 }
                 let record = e.record(&task.hash)?;
+                if task.automatic && (!record.active || record.held) {
+                    bail!("Download update to continue");
+                }
                 if !record.active {
                     bail!("Catalog is paused; resume it in Library");
                 }
@@ -490,6 +511,7 @@ impl Bridge {
                         source: source.to_string_lossy().into_owned(),
                     });
                 }
+                atomic(&storage::sidecar(record, "info")?, &description.info)?;
                 Ok(Some(feedtorrent_core::restoration::Package {
                     metainfo,
                     files,

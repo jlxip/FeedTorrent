@@ -64,6 +64,7 @@ fn identical_catalog_and_draft_keep_confirmation_through_retry_cancel_restart_an
         id.clone(),
         same,
         Err(PublicationFailure {
+            external: None,
             message: "No acknowledgements".into(),
             transient: true,
         }),
@@ -101,6 +102,7 @@ fn identical_catalog_and_draft_keep_confirmation_through_retry_cancel_restart_an
         id.clone(),
         next,
         Err(PublicationFailure {
+            external: None,
             message: "Permanent failure".into(),
             transient: false,
         }),

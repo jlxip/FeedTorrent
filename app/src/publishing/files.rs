@@ -8,7 +8,14 @@ pub(super) struct Package {
 }
 pub(super) fn paths(dir: &Path, hash: &str) -> Result<Package> {
     let root = package_path(dir, hash)?;
-    let metainfo = read(&dir.join("published").join(format!("{hash}.source")))?;
+    let catalog_dir = dir.join("published");
+    let mut metainfo = read(&catalog_dir.join(format!("{hash}.source")))?;
+    if metainfo.starts_with(b"magnet:") {
+        let info = read_limited(&catalog_dir.join(format!("{hash}.info")))?;
+        metainfo = b"d4:info".to_vec();
+        metainfo.extend_from_slice(&info);
+        metainfo.push(b'e');
+    }
     let desc = LibtorrentBackend::describe_torrent(&metainfo)?;
     if desc.id != hash {
         bail!("Catalog identity mismatch");
@@ -225,6 +232,7 @@ pub(super) fn build(
                     copy: *copy,
                 });
                 let d = crate::creation::DraftView {
+                    profile: false,
                     id: hex(&random),
                     draft,
                     revision: 1,

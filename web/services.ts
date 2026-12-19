@@ -9,13 +9,14 @@ export type PublishingCommand=
  |{action:'create_from_draft';token:string;draft:Draft;password:string;confirmation:string}
  |{action:'get_post'|'remove_post';id:string}
  |{action:'save_draft';id:string;revision:number;draft:Draft}
+ |{action:'synchronize_post';id:string;revision:number;sequence:string;discard:boolean}
  |{action:'publish';id:string;revision:number;password:string}
  |{action:'retry_publication'|'cancel_publication';id:string;operation:number}
  |{action:'set_active';id:string;active:boolean}
  |{action:'inspect_entry';id:string;page:number;infohash:string;sha256?:string}
  |{action:'preview';body:string};
 export type CreationCommand=
- |{action:'list'|'create_draft'}|{action:'get_draft';id:string}
+ |{action:'list'}|{action:'create_draft';profile?:boolean}|{action:'get_draft';id:string}
  |{action:'save_draft';id:string;revision:number;post:boolean;copy_files:boolean;draft:Draft}
  |{action:'delete_draft'|'create_torrent';id:string;revision:number}
  |{action:'cancel';id:string;operation:number}

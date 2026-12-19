@@ -22,3 +22,5 @@ pub mod transfer;
 pub use feedtorrent_bep::valid_id;
 
 pub mod restoration;
+
+pub mod synchronization;

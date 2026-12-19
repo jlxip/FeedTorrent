@@ -249,7 +249,7 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
     let service = &app.creation;
     let _serial = if matches!(
         &action,
-        Action::CreateDraft
+        Action::CreateDraft { .. }
             | Action::SaveDraft { .. }
             | Action::DeleteDraft { .. }
             | Action::CreateTorrent { .. }
@@ -267,10 +267,10 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                 .map_err(|_| anyhow!("Draft service stopped"))?;
             Ok(rules::list(&state))
         }
-        Action::CreateDraft => service.change(|s| {
+        Action::CreateDraft { profile } => service.change(|s| {
             let mut random = [0u8; 20];
             getrandom::fill(&mut random).map_err(|_| anyhow!("Cannot obtain draft entropy"))?;
-            Ok(json!(rules::create(s, random)?))
+            Ok(json!(rules::create(s, random, profile)?))
         }),
         Action::GetDraft { id } => Ok(json!(service.get(&id)?)),
         Action::SaveDraft {
@@ -402,6 +402,7 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
                 .publishing
                 .call(publishing::Command::CreateFromDraft {
                     token: id.clone(),
+                    profile: d.profile,
                     draft: d.draft,
                     password,
                     confirmation,

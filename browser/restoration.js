@@ -29,7 +29,7 @@ export class Restorations {
  }
  async begin(job){
    const app=this.app,uri=new URL(job.magnet);let record=null;
-   try{record=await app.network.lookup({key:uri.searchParams.get('xs').slice('urn:btpk:'.length),salt:uri.searchParams.get('s')||'',magnet:job.magnet});}
+   try{if(!job.synchronization)record=await app.network.lookup({key:uri.searchParams.get('xs').slice('urn:btpk:'.length),salt:uri.searchParams.get('s')||'',magnet:job.magnet});}
    catch(error){if(error.conflict)throw error;} // A verified backup pointer remains useful offline.
    if(app.closed)return;await this.change(job,'begin',{record});
  }
@@ -37,13 +37,23 @@ export class Restorations {
   try{
    let resumed=wait?.record;
    if(resumed&&(wait.operation!==job.operation||resumed.id!==job.next?.hash||app.transfers.records[resumed.id]!==resumed))resumed=null;
-   if(!resumed)await this.begin(job);
+   if(!resumed&&(!job.synchronization||!job.next))await this.begin(job);
    for(;;){
     if(app.closed)return;
     if(!resumed)job=await this.job(id);
     if(!job)return;if(!job.next)throw Error('Recovery has no pending catalog');
     const {hash,metainfo}=job.next;
-    const record=resumed||await app.transfers.add(metainfo?new Uint8Array(metainfo):`magnet:?xt=urn:btih:${hash}`,{permission:'recovery',pinned:false,owner:'restoring:'+id});
+    let record=resumed;
+    if(job.automatic){
+     record=app.transfers.records[hash];
+     if(!record?.active || !record.payload_enabled || !app.transfers.live.get(hash)?.done){
+      throw Error('Download update to continue');
+     }
+     await app.reserveSource({id:hash,owner:'restoring:'+id});
+    }else if(!record){
+     record=await app.transfers.add(metainfo?new Uint8Array(metainfo):`magnet:?xt=urn:btih:${hash}`,
+      {permission:'recovery',pinned:false,owner:'restoring:'+id});
+    }
     if(!record.active)throw Error('Catalog is paused; resume it in Library');
     resumed=null;
     const pending={record,operation:job.operation};
@@ -58,6 +68,13 @@ export class Restorations {
     const result=await this.change(job,'catalog',{package:{metainfo:Array.from(record.metainfo),files}});
     if(result.complete){await app.reconcile();return;}
    }
-  }catch(error){if(app.closed||!await this.job(id))return;await this.change(job,'error',{error:String(error.message||error)});}
+  }catch(error){
+   if(app.closed)return;
+   const current=await this.job(id);
+   if(current?.operation!==job.operation)return;
+   const message=String(error.message||error);
+   if(job.automatic&&current.error===message&&message==='Download update to continue')return;
+   await this.change(job,'error',{error:message});
+  }
  }
 }

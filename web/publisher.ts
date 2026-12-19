@@ -108,9 +108,21 @@ function updateSaving(pending:boolean) {
   field<HTMLButtonElement>('save').disabled=pending;
 }
 
-export function initPublisherDialog(save:(command:Extract<Command,{type:'set_publisher_name'}>)=>Promise<unknown>) {
+export function profileMagnet(key:string):string {
+  return 'magnet:?xs=urn:btpk:'+key;
+}
+
+export function initPublisherDialog(
+  save:(command:Extract<Command,{type:'set_publisher_name'}>)=>Promise<unknown>,
+  openProfile:(key:string)=>void,
+) {
   const modal=dialog();
   const input=field<HTMLInputElement>('name');
+  field<HTMLButtonElement>('profile').onclick=()=>{
+    const key=modal.dataset.key!;
+    modal.close();
+    openProfile(key);
+  };
   input.oninput=()=>drafts.set(modal.dataset.key!,input.value);
   field<HTMLFormElement>('form').onsubmit=async event=>{
     event.preventDefault();

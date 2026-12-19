@@ -21,7 +21,10 @@ pub fn export_library(lib: &Library, full: bool) -> Result<Library> {
     library.recoveries.clear();
     for f in library.posts.values_mut() {
         f.pending = None;
+        f.synchronization.adopted_from = None;
         if !full {
+            f.synchronization.target = None;
+            f.synchronization.baseline = None;
             f.draft = Draft::new(f.title.clone());
             f.pages.clear();
             f.published = None;

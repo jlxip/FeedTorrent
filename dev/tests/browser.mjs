@@ -219,22 +219,71 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
     console.log(name,'native keys restore into a fresh browser store; existing recovered draft protected PASS');
    }
    if(name==='chromium'){
-    const sign=({sequence,hash})=>page.evaluate(async({pack,password,sequence,hash})=>{const {Storage}=await import('./browser/rpc.js'),{readBackup}=await import('./browser/backup.js');const library=JSON.parse(await readBackup(new Blob([new Uint8Array(pack)]))).library,storage=new Storage();try{await storage.call({op:'init'});return await storage.wasm({op:'sign',vault:library.vault,password,sequence,hash,salt:new URL(Object.values(library.posts)[0].magnet).searchParams.get('s')||''});}finally{await storage.close();}},{pack,password,sequence,hash});
-    const external=await sign({sequence:'2',hash:'88'.repeat(20)}),prior=publicationPut(post,'1'),recordId=prior.key+'/'+prior.salt;
-    const externalRecord={key:prior.key,salt:prior.salt,sequence:'2',signature:Buffer.from(external.signature).toString('hex'),value:Buffer.from(external.value).toString('hex')};
-    injectAfterGet={id:recordId,record:externalRecord};
-    const assertExternalUnchanged=message=>{
-     assert.deepEqual(records.get(recordId),externalRecord,message);
-     for(const put of puts.slice(count))assert.deepEqual(put,externalRecord,message);
+    const publishRemote=async (body,sequence)=>{
+     const draft=await call(other,'publishing',{action:'get_post',id:post.id});
+     draft.draft.pages[0].body=body;
+     const saved=await call(other,'publishing',{action:'save_draft',id:post.id,revision:draft.revision,draft:draft.draft});
+     await call(other,'publishing',{action:'publish',id:post.id,revision:saved.revision,password:nextPassword});
+     await until(()=>snapshot(other),v=>v.publishing.posts.find(p=>p.id===post.id)?.published_sequence===sequence,'publication from second device');
+     await call(page,'commands',{type:'refresh_post',id:post.id});
     };
-    const current=await call(page,'publishing',{action:'get_post',id:post.id}),count=puts.length;await call(page,'publishing',{action:'publish',id:post.id,revision:current.revision,password});
-    const conflict=await until(()=>snapshot(page),v=>v.publishing.posts.find(p=>p.id===post.id)?.state==='Error','signed sequence conflict');assert.match(conflict.publishing.posts.find(p=>p.id===post.id).error,/External revision differs|Newer external revision|conflict/i);assertExternalUnchanged('conflicting sequence must not be announced');
-    await call(page,'publishing',{action:'publish',id:post.id,revision:current.revision,password});const blocked=await until(()=>snapshot(page),v=>v.publishing.posts.find(p=>p.id===post.id)?.state==='Error','native external revision guard');assert.equal(blocked.publishing.posts.find(p=>p.id===post.id).published_sequence,'1');assertExternalUnchanged('explicit publish cannot overwrite an unrelated newer external revision');
+    const view=async ()=>(await snapshot(page)).publishing.posts.find(p=>p.id===post.id);
+    await page.goto(base+'/#/own/'+post.id);
+    await until(()=>page.locator('#own-body').inputValue(),text=>text.includes('Updated version'),'opened outdated editor');
+    await publishRemote('Externally published version 2','2');
+    await until(view,p=>p.published_sequence==='2'&&!p.synchronization,'automatic editor synchronization',60000);
+    await until(()=>page.locator('#own-body').inputValue(),text=>text==='Externally published version 2','open editor refreshed');
+    assert.equal((await view()).active,false);
+    assert.deepEqual((await call(page,'commands',{type:'news_page',offset:0,anchor:null,hide_read:true})).entries
+      .filter(e=>e.post===post.id).map(e=>e.sequence),['2']);
+
+    await page.locator('#own-body').fill('Unpublished local changes');
+    await until(()=>call(page,'publishing',{action:'get_post',id:post.id}),p=>p.draft.pages[0].body==='Unpublished local changes','local change saved');
+    await publishRemote('Externally published version 3','3');
+    await until(view,p=>p.synchronization?.conflict&&p.synchronization.sequence==='3','external conflict');
+    await page.locator('#own-sync-message').filter({hasText:/Version 3\b/}).waitFor({state:'visible'});
+    assert.equal(await page.locator('#own-body').inputValue(),'Unpublished local changes');
+    assert.equal(await page.locator('#own-publish').isDisabled(),true);
+    await page.locator('#own-sync-action').click();
+    await page.locator('#own-discard-submit').click();
+    await until(view,p=>p.published_sequence==='3'&&!p.synchronization,'confirmed discard',60000);
+    await until(()=>page.locator('#own-body').inputValue(),text=>text==='Externally published version 3','editor loaded after discard');
+    await page.reload();
+    await until(()=>page.evaluate(()=>!!window.feedtorrentServices),Boolean,'synchronized editor startup');
+    await until(view,p=>p?.published_sequence==='3','synchronized revision survived reload');
+
+    await call(page,'commands',{type:'configure_post',id:post.id,config:{name:'',mode:'current_catalog',automatic_limit:1}});
+    await publishRemote('Update requires approval','4');
+    const waiting=await until(view,p=>p.synchronization?.waiting&&p.synchronization.sequence==='4','automatic limit respected');
+    assert.equal(waiting.published_sequence,'3');
+    await page.locator('#own-sync-message').filter({hasText:/version 4\b/i}).waitFor({state:'visible'});
+    assert.equal(await page.locator('#own-body').inputValue(),'Externally published version 3');
+    await page.locator('#own-sync-action').click();
+    await until(view,p=>p.published_sequence==='4'&&!p.synchronization,'explicit download completes the update',60000);
+    await until(()=>page.locator('#own-body').inputValue(),text=>text==='Update requires approval','editor loaded after explicit download');
+
+    const sign=({sequence,hash})=>page.evaluate(async({pack,password,sequence,hash})=>{const {Storage}=await import('./browser/rpc.js'),{readBackup}=await import('./browser/backup.js');const library=JSON.parse(await readBackup(new Blob([new Uint8Array(pack)]))).library,storage=new Storage();try{await storage.call({op:'init'});return await storage.wasm({op:'sign',vault:library.vault,password,sequence,hash,salt:new URL(Object.values(library.posts)[0].magnet).searchParams.get('s')||''});}finally{await storage.close();}},{pack,password,sequence,hash});
+    const external=await sign({sequence:'6',hash:'88'.repeat(20)}),prior=publicationPut(post,'4'),recordId=prior.key+'/'+prior.salt;
+    const externalRecord={key:prior.key,salt:prior.salt,sequence:'6',signature:Buffer.from(external.signature).toString('hex'),value:Buffer.from(external.value).toString('hex')};
+    const current=await call(page,'publishing',{action:'get_post',id:post.id});
+    current.draft.pages[0].body='Another local edit';
+    const local=await call(page,'publishing',{action:'save_draft',id:post.id,revision:current.revision,draft:current.draft});
+    injectAfterGet={id:recordId,record:externalRecord};
+    const count=puts.length;
+    await call(page,'publishing',{action:'publish',id:post.id,revision:local.revision,password});
+    const blocked=await until(view,p=>p.synchronization?.conflict&&p.synchronization.sequence==='6','DHT publication guard');
+    assert.equal(blocked.published_sequence,'4');
+    await assert.rejects(call(page,'publishing',{action:'publish',id:post.id,revision:local.revision,password}),/Synchronize/);
+    assert.deepEqual(records.get(recordId),externalRecord);
+    for(const put of puts.slice(count))assert.deepEqual(put,externalRecord,'local changes must never be announced over the remote record');
     const lookup=()=>page.evaluate(async({base,post})=>{const {Storage}=await import('./browser/rpc.js'),{Network}=await import('./browser/network.js');const storage=new Storage();try{await storage.call({op:'init'});const uri=new URL(post.magnet);return await new Network(storage,()=>({browser_gateways:[base]})).lookup({key:uri.searchParams.get('xs').slice(9),salt:uri.searchParams.get('s')||'',magnet:post.magnet});}finally{await storage.close();}},{base,post});
     corruptGet=true;try{await assert.rejects(lookup(),/signature/i);}finally{corruptGet=false;}
     const currentRecord=await lookup();badAck=true;try{await assert.rejects(page.evaluate(async({base,record,magnet})=>{const {Storage}=await import('./browser/rpc.js'),{Network}=await import('./browser/network.js');const storage=new Storage();try{await storage.call({op:'init'});return await new Network(storage,()=>({browser_gateways:[base]})).put(record,magnet);}finally{await storage.close();}},{base,record:currentRecord,magnet:post.magnet}),/identity mismatch/);}finally{badAck=false;}
     records.set(recordId,prior);
     const damaged=pack.slice();damaged[0]^=1;await assert.rejects(restore(damaged,password),/backup/);
+    for(const {id,active} of (await snapshot(other)).transfers){
+     if(active)await call(other,'commands',{type:'pause',id});
+    }
     // A throttled independent peer leaves real verified OPFS pieces across reload.
     const peer=await c.newPage();await peer.goto(base+'/peer');const partial=await peer.evaluate(async({signal,stun})=>{const {default:WebTorrent,Buffer}=await import('./browser/webtorrent.js');class Memory {constructor(length){this.chunkLength=length;this.pieces=new Map();}put(i,b,cb){this.pieces.set(i,Buffer.from(b));cb(null);}get(i,o,cb){if(typeof o==='function'){cb=o;o={};}const b=this.pieces.get(i);if(!b)return cb(Error('Missing piece'));cb(null,b.subarray(o.offset||0,o.length===undefined?undefined:(o.offset||0)+o.length));}close(cb){cb?.();}destroy(cb){this.pieces.clear();cb?.();}}window.peerClient=new WebTorrent({dht:false,lsd:false,webSeeds:false,uploadLimit:65536,tracker:{rtcConfig:{iceServers:[{urls:'stun:'+stun}]}}});const bytes=Uint8Array.from({length:2*1024*1024+91},(_,i)=>(i*19+3)&255);const torrent=await new Promise((resolve,reject)=>{window.peerClient.once('error',reject);window.peerClient.seed(new File([bytes],'partial.bin'),{announce:[signal],pieceLength:16384,store:Memory},resolve);});return {id:torrent.infoHash,metainfo:Array.from(torrent.torrentFile)};},{signal,stun:stunServer});
     const ownReference=await call(other,'publishing',{action:'get_post',id:post.id});ownReference.draft.pages[0].entries.push({kind:'torrent',name:'partial.torrent',data:partial.metainfo});await call(other,'publishing',{action:'save_draft',id:post.id,revision:ownReference.revision,draft:ownReference.draft});
@@ -278,7 +327,13 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
   if(process.env.FEEDTORRENT_BROWSER_EXTENDED==='1')await resetDuringDownload(browser,name);
   // Stop publisher before restoring the same identity into a separate origin store.
   const exportPath=join(run,name+'-keys.tar');await writeFile(exportPath,new Uint8Array(pack));
-  await page.evaluate(id=>location.hash='#/own/'+id+'/read/1',post.id);await page.locator('#own-preview').waitFor({state:'visible'});await page.screenshot({path:join(run,name+'-desktop.png'),fullPage:true,animations:'disabled'});await receiver.setViewportSize({width:390,height:844});await receiver.evaluate(id=>location.hash='#/posts/'+id,post.id);await until(()=>receiver.locator('#post-reader').textContent(),text=>text?.includes('Verified content'),'mobile reader presentation');await receiver.screenshot({path:join(run,name+'-mobile.png'),fullPage:true,animations:'disabled'});assert.equal(await receiver.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await page.evaluate(id=>location.hash='#/own/'+id+'/read/1',post.id);await page.locator('#own-preview').waitFor({state:'visible'});await page.screenshot({path:join(run,name+'-desktop.png'),fullPage:true,animations:'disabled'});
+  await receiver.setViewportSize({width:390,height:844});
+  await receiver.evaluate(({id,catalog})=>location.hash='#/posts/'+id+'/'+catalog+'/0',{id:post.id,catalog});
+  await until(()=>receiver.locator('#post-help').textContent(),text=>text?.includes('Version 0'),'mobile reader version');
+  await receiver.locator('#post-reader .reader-body').filter({hasText:'Verified content.'}).waitFor({state:'visible'});
+  await receiver.screenshot({path:join(run,name+'-mobile.png'),fullPage:true,animations:'disabled'});
+  assert.equal(await receiver.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   const pauseId=(await snapshot(receiver)).transfers[0].id;await call(receiver,'commands',{type:'pause',id:pauseId});await receiver.reload();await until(()=>receiver.evaluate(()=>!!window.feedtorrentServices),Boolean,'reload startup');await receiver.locator('#open-button:enabled').waitFor();assert.equal((await snapshot(receiver)).transfers.find(t=>t.id===pauseId).active,false);
   assert.equal(requests.some(p=>p.startsWith('/api/')),false,'browser operations must not reach an administrative HTTP API');
   results.push({engine:name,receiver:receiverEngine,ok:true,post:post.id,bytes:payload.length,sha256:createHash('sha256').update(new Uint8Array(payload)).digest('hex'),sequence:(await snapshot(page)).publishing.posts.find(p=>p.id===post.id).published_sequence,backup:pack.length,transfers:before.transfers.length,extended:process.env.FEEDTORRENT_BROWSER_EXTENDED==='1',native:!!native,stun_requests:stunRequests});console.log(name,'PASS');

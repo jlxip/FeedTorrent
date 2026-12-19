@@ -452,6 +452,7 @@ pub(super) fn import_reader(
                 drafts.insert(id.clone(), draft.clone());
             }
         }
+        crate::creation::validate_backup(&incoming)?;
         Some(incoming)
     } else {
         None
@@ -571,6 +572,7 @@ mod tests {
             });
         let id = "01".repeat(20);
         let d = crate::creation::DraftView {
+            profile: false,
             id: id.clone(),
             revision: 1,
             post: false,

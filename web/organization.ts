@@ -26,7 +26,7 @@ export class OrganizationUI {
   private drafts=new Map<string,{parent:string;position:string}>();
   private busy=false;
   private suppressClick=false;
-  private removing:Item|null=null;
+  private removing:{key:string}|null=null;
   private removeBusy=false;
   private removePreview:RemovalPreview|null=null;
   private previewRequest=0;
@@ -94,9 +94,15 @@ export class OrganizationUI {
   }
   openRemove(key:string,trigger?:HTMLElement){
     if(!this.connected||!this.state?.ready||this.removeBusy)return;
-    const item=this.items.find(n=>n.key===key);if(!item)return;
-    this.removing=item;this.returnFocus=trigger||document.activeElement as HTMLElement;
-    $('post-remove-name').textContent=item.name;
+    const [kind,id]=key.split(':');
+    const profile=this.state.publishing.profile_magnet;
+    const own=kind==='own' ? this.state.publishing.posts.find(p=>p.id===id&&p.magnet===profile) : undefined;
+    const followed=kind==='followed' ? this.state.posts.find(p=>p.id===id&&p.magnet===profile) : undefined;
+    const item=this.items.find(n=>n.key===key);
+    const name=item?.name ?? own?.title ?? followed?.name;
+    if(name===undefined)return;
+    this.removing={key};this.returnFocus=trigger||document.activeElement as HTMLElement;
+    $('post-remove-name').textContent=name;
     this.removePreview=null;this.previewRequest++;
     $('post-remove-description').textContent='Checking downloaded content…';
     $('post-remove-error').textContent='';
@@ -143,11 +149,12 @@ export class OrganizationUI {
     $<HTMLButtonElement>('post-remove-submit').disabled=this.removeBusy||!this.removePreview||!connected||!state?.ready;
     if(this.drag)return;
     const names=new Map<string,{name:string;href:string}>();
-    for(const f of state?.posts||[])if(!state?.publishing.posts.some(p=>p.id===f.id))names.set('followed:'+f.id,{name:f.name,href:`#/posts/${f.id}`});
-    for(const f of state?.publishing.posts||[])names.set('own:'+f.id,{name:f.title,href:`#/own/${f.id}/read`});
+    const profile=state?.publishing.profile_magnet;
+    for(const f of state?.posts||[])if(f.magnet!==profile&&!state?.publishing.posts.some(p=>p.id===f.id))names.set('followed:'+f.id,{name:f.name,href:`#/posts/${f.id}`});
+    for(const f of state?.publishing.posts||[])if(f.magnet!==profile)names.set('own:'+f.id,{name:f.title,href:`#/own/${f.id}/read`});
     const nodes=(state?.organization?.nodes||[]).filter(n=>names.has(n.key));
     for(const key of names.keys())if(!nodes.some(n=>n.key===key))nodes.push({key,parent:null,archived:false});
-    this.items=nodes.map(n=>({...n,...names.get(n.key)!}));
+    this.items=nodes.map(n=>({...n,parent:n.parent&&names.has(n.parent)?n.parent:null,...names.get(n.key)!}));
     const signature=JSON.stringify([this.items,[...this.folded],connected,!!state?.ready,state?.editable_posts]);
     // Live draft saves can reorder the tree between pointerdown and click.
     // Keep the current menu/keyboard selection intact until Basecoat closes it.

@@ -32,6 +32,7 @@
             <div role="group" aria-label="Main"><ul>
               <li class="sidebar-new-row"><a href="#/new" id="new-nav"><span>Feed</span><span id="new-count" class="badge" data-variant="secondary" hidden></span></a><button type="button" class="btn sidebar-close" data-variant="ghost" data-size="icon-sm" aria-label="Close sections">×</button></li>
               <li><a href="#/library" id="transfers-nav"><span>Library</span></a></li>
+              <li><button type="button" id="my-profile-open" data-keep-mobile-sidebar-open>My profile</button></li>
             </ul></div>
             <div role="group" aria-labelledby="posts-label">
               <div class="side-heading"><h3 id="posts-label">Posts</h3>
@@ -93,7 +94,7 @@
       <section id="creation-view" hidden aria-labelledby="creation-heading">
         <div class="list-heading"><h2 id="creation-heading">Untitled</h2><button class="btn" data-variant="ghost" id="creation-delete" type="button">Delete draft</button></div>
         <div id="creation-error" class="transfer-error" role="alert"></div>
-        <div class="creation-options" role="radiogroup" aria-label="Content type"><label class="label"><input type="radio" name="creation-type" id="creation-post" class="input" checked> This is a post</label><label class="label"><input type="radio" name="creation-type" id="creation-regular" class="input"> This is a regular torrent</label></div>
+        <div id="creation-type-options" class="creation-options" role="radiogroup" aria-label="Content type"><label class="label"><input type="radio" name="creation-type" id="creation-post" class="input" checked> This is a post</label><label class="label"><input type="radio" name="creation-type" id="creation-regular" class="input"> This is a regular torrent</label></div>
         <nav id="creation-pages" class="breadcrumb" aria-label="Draft pages"></nav>
         <div class="own-fields"><div class="field"><label for="creation-title" class="label">Title</label><input id="creation-title" class="input" maxlength="256" autocomplete="off"></div><div class="field" id="creation-body-field"><div class="field-label"><label for="creation-body" class="label">Body</label><span class="muted">Markdown</span></div><textarea id="creation-body" class="textarea" rows="9" spellcheck="false"></textarea></div></div>
         <p id="creation-excluded" class="muted" hidden>Text and pages are kept in the draft and excluded from the regular torrent.</p>
@@ -103,8 +104,12 @@
       </section>
       <section id="own-view" hidden>
         <div id="own-unavailable" class="empty" hidden><header><h3>Post unavailable</h3></header><a class="btn" data-variant="outline" href="#/library">Library</a></div>
-        <div class="list-heading"><div class="own-heading-group field-label reader-title"><h2 id="own-heading">Own post</h2><button type="button" class="publication-indicator" id="own-indicator" data-state="draft" data-help="own-publication-help" aria-label="Draft" aria-describedby="own-publication-help"><span aria-hidden="true"></span></button><span class="field-tooltip publication-tooltip" id="own-publication-help" role="tooltip" hidden>Draft</span><button type="button" id="own-info" class="btn help-control" data-variant="ghost" data-size="icon-sm" data-help="own-post-help" aria-label="About own post" aria-describedby="own-post-help">ⓘ</button><span id="own-post-help" class="field-tooltip" role="tooltip" hidden></span></div><div class="own-actions" id="own-top-actions"><button class="btn" data-variant="ghost" id="own-copy">Copy post magnet</button><button class="btn" id="own-toggle" data-variant="outline">Public view</button></div></div>
+        <div class="list-heading"><div class="own-heading-group field-label reader-title"><h2 id="own-heading">Own post</h2><button type="button" class="publication-indicator" id="own-indicator" data-state="draft" data-help="own-publication-help" aria-label="Draft" aria-describedby="own-publication-help"><span aria-hidden="true"></span></button><span class="field-tooltip publication-tooltip" id="own-publication-help" role="tooltip" hidden>Draft</span><button type="button" id="own-info" class="btn help-control" data-variant="ghost" data-size="icon-sm" data-help="own-post-help" aria-label="About own post" aria-describedby="own-post-help">ⓘ</button><span id="own-post-help" class="field-tooltip" role="tooltip" hidden></span></div><div class="own-actions" id="own-top-actions"><button type="button" class="btn" data-variant="ghost" id="own-profile-remote" hidden>Open published profile</button><button type="button" class="btn" data-variant="ghost" id="own-profile-delete" hidden>Delete profile</button><button class="btn" data-variant="ghost" id="own-copy">Copy post magnet</button><button class="btn" id="own-toggle" data-variant="outline">Public view</button></div></div>
         <p class="sr-only" id="own-status" role="status" aria-live="polite"></p><div id="own-error" class="alert" data-variant="destructive" role="alert" hidden><section></section></div><nav class="breadcrumb" id="own-breadcrumb" aria-label="Page"></nav>
+        <div id="own-sync" class="alert" hidden>
+          <h3 id="own-sync-title"></h3>
+          <section><p id="own-sync-message" role="status"></p><button type="button" class="btn" data-variant="outline" id="own-sync-action"></button></section>
+        </div>
         <div id="own-editor" class="own-fields"><div class="field"><label for="own-title" class="label">Title</label><input id="own-title" maxlength="256" autocomplete="off" class="input" type="text" aria-describedby="own-error"></div><div class="field"><div class="field-label"><label class="label" for="own-body">Body</label><span class="muted">Markdown</span></div><textarea id="own-body" rows="9" spellcheck="false" class="textarea" aria-describedby="own-error"></textarea></div></div>
         <div id="own-preview"></div><div id="own-contents-heading" class="list-heading"><h3>Contents</h3><div class="own-actions"><button class="btn" id="own-new-page" data-variant="outline">New page</button><button type="button" class="btn" id="own-add-files" data-variant="outline">Add files</button></div></div><div id="own-entries"></div>
         <div class="form-actions" id="own-editor-actions"><span class="muted" id="own-draft-status" role="status">Draft saved</span><div class="own-actions"><button type="button" class="btn" id="own-retry" hidden data-variant="outline">Retry</button><button class="btn" id="own-publish">Publish</button></div></div>
@@ -116,6 +121,16 @@
       ><span id="network">Connecting…</span>
     </footer>
     <dialog id="creation-password-dialog" class="dialog" aria-labelledby="creation-password-heading"><div class="dialog-surface"><header><h2 id="creation-password-heading">Publish post</h2></header><form id="creation-password-form"><div class="field"><label for="creation-password" class="label">Publishing password</label><input type="password" id="creation-password" class="input" required autocomplete="current-password"></div><div class="field" id="creation-confirm-field"><label for="creation-confirm" class="label">Confirm password</label><input type="password" id="creation-confirm" class="input" autocomplete="new-password"></div><p id="creation-password-error" class="transfer-error" role="alert"></p><div class="form-actions"><button class="btn" id="creation-password-submit">Publish post</button></div></form><button type="button" class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close aria-label="Close">×</button></div></dialog>
+    <dialog id="own-discard-dialog" aria-labelledby="own-discard-heading" aria-describedby="own-discard-message" class="dialog">
+      <div class="dialog-surface">
+        <header><h2 id="own-discard-heading">Discard local changes?</h2></header>
+        <p id="own-discard-message"></p>
+        <form id="own-discard-form"><p id="own-discard-error" class="transfer-error" role="alert"></p>
+          <div class="form-actions"><button class="btn" data-variant="destructive" id="own-discard-submit">Discard local changes</button></div>
+        </form>
+        <button type="button" class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close aria-label="Close">×</button>
+      </div>
+    </dialog>
     <dialog id="own-publish-dialog" aria-labelledby="own-publish-heading" class="dialog">
       <div class="dialog-surface">
         <header><h2 id="own-publish-heading">Publish post</h2></header>
@@ -297,6 +312,18 @@
         <button class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close type="button" aria-label="Close"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 6-12 12M6 6l12 12" /></svg></button>
       </div>
     </dialog>
+    <dialog id="my-profile-dialog" class="dialog" aria-labelledby="my-profile-heading">
+      <div class="dialog-surface">
+        <header><h2 id="my-profile-heading">My profile</h2></header>
+        <p id="my-profile-status" class="muted" role="status" hidden></p>
+        <p id="my-profile-error" class="transfer-error" role="alert" hidden></p>
+        <div class="form-actions">
+          <button id="my-profile-create" class="btn" type="button" hidden>Create profile</button>
+          <button id="my-profile-retry" class="btn" type="button" hidden>Retry</button>
+        </div>
+        <button class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close type="button" aria-label="Close">×</button>
+      </div>
+    </dialog>
     <dialog id="publisher-dialog" class="dialog" aria-labelledby="publisher-heading">
       <div class="dialog-surface">
         <header><h2 id="publisher-heading">Publisher</h2></header>
@@ -304,7 +331,10 @@
           <div class="field"><label class="label" for="publisher-key">Public key</label><input id="publisher-key" class="input" type="text" readonly spellcheck="false" /></div>
           <div class="field"><label class="label" for="publisher-name">Name</label><input id="publisher-name" class="input" type="text" autocomplete="off" aria-describedby="publisher-error" /></div>
           <p id="publisher-error" class="transfer-error" role="alert"></p>
-          <button id="publisher-save" class="btn" type="submit">Save</button>
+          <div class="own-actions">
+            <button id="publisher-save" class="btn" type="submit">Save</button>
+            <button id="publisher-profile" class="btn" type="button" data-variant="outline">Open profile</button>
+          </div>
         </form>
         <button class="btn modal-close" data-variant="ghost" data-size="icon-sm" data-close type="button" aria-label="Close">×</button>
       </div>

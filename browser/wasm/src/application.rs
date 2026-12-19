@@ -79,7 +79,8 @@ fn load(v: &Value, caps: &Capabilities) -> Result<Value> {
             v["elapsed"].as_u64().unwrap_or(0),
             now,
         )?;
-        state.reconcile(&manager, &records, now)
+        state.reconcile(&manager, &records, now)?;
+        Ok(())
     })?;
     let checkpoint = serde_json::to_string(&state)?;
     let changed = Some(checkpoint.as_str()) != saved;
@@ -121,7 +122,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             let Some(post)=app.library.posts.get(id) else{return Ok(Value::Null)};
             if post.revision!=job.revision {bail!("Post changed during recovery");}
             let next=job.wanted.iter().find(|(hash,_)|!job.catalogs.contains_key(*hash)).map(|(hash,data)|json!({"hash":hash,"metainfo":data}));
-            Ok::<_,anyhow::Error>(json!({"id":id,"revision":job.revision,"operation":job.operation,"magnet":post.magnet,"next":next}))
+            Ok::<_,anyhow::Error>(json!({"id":id,"revision":job.revision,"operation":job.operation,"magnet":post.magnet,"synchronization":job.is_synchronization(),"automatic":job.automatic(),"error":job.error,"next":next}))
         })?,
         "app_restore_prepare"=>{
             let mut state=APP.with(|app|app.borrow().clone());let id=s(v,"id")?;
@@ -131,7 +132,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             match s(v,"action")? {
                 "begin"=>{let remote=if v["record"].is_null(){None}else{Some(SignedRecord::from_record(&record(&v["record"])?))};job.begin(&post.magnet,remote)?;}
                 "catalog"=>{job.catalog(&post.magnet,serde_json::from_value(v["package"].clone())?,open)?;}
-                "error"=>{job.error=s(v,"error")?.into();job.phase="Post recovery failed".into();job.retry_at=n(v,"now")?.saturating_add(30000);}
+                "error"=>{job.error=s(v,"error")?.into();job.phase="Post recovery failed".into();job.retry_at=n(v,"now")?.saturating_add(if job.waiting(){1000}else{30000});}
                 _=>bail!("Unsupported recovery action"),
             }
             let job=job.clone();
@@ -160,6 +161,12 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             feedtorrent_core::ownership::synchronize(&feedtorrent_core::publishing::summary(&app.borrow().library,String::new()),&mut manager,n(v,"now")?,n(v,"wall")?)?;
             Ok::<_,anyhow::Error>(Value::Null)
         }))?,
+        "profile_record" => {
+            let key = feedtorrent_core::publishing::profile_key(s(v, "key")?)?;
+            let record = feedtorrent_core::application::parse_record(v["record"].clone())?;
+            record.verify(&key)?;
+            json!(serde_json::to_string(&record)?)
+        }
         "app_edit_source"=>APP.with(|app|POSTS.with(|p|{
             let id=s(v,"id")?;let app=app.borrow();let manager=p.borrow();
             if let Some(post)=app.library.posts.get(id){return Ok(json!({"magnet":post.magnet,"title":post.title,"record":null}));}
@@ -167,8 +174,8 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             Ok::<_,anyhow::Error>(json!({"magnet":post.magnet,"title":post.name,"record":manager.latest_record(id)?.map(|record|serde_json::to_string(&record)).transpose()?}))
         }))?,
         "app_reconcile"=>{
-            let mut state=APP.with(|app|app.borrow().clone());POSTS.with(|p|state.reconcile(&p.borrow(),&transfers(v)?,n(v,"now")?))?;
-            if v["skip_unchanged"] == true && APP.with(|app| {
+            let mut state=APP.with(|app|app.borrow().clone());let synchronized=POSTS.with(|p|state.reconcile(&p.borrow(),&transfers(v)?,n(v,"now")?))?;
+            if !synchronized && v["skip_unchanged"] == true && APP.with(|app| {
                 let current=app.borrow();
                 state.organization==current.organization && state.retention==current.retention
                     && state.library.recoveries.len()==current.library.recoveries.len()
