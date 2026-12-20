@@ -377,7 +377,13 @@ export class PostsUI {
     this.reader.content(`${this.postId}/${this.catalogId}`,this.body,target=>{
       if(target.startsWith('magnet:'))return ()=>void this.host.openMagnet(target);
       return ()=>void this.relative(target);
-    },torrentImages(this.catalogId,this.postId,this.state));
+    },torrentImages(this.catalogId,this.postId,this.state), {
+      state: this.state,
+      catalog: this.connected && page?.catalog.ready ? {
+        id: this.catalogId, post: this.postId,
+        revision: JSON.stringify(page.catalog), read: this.host.call,
+      } : undefined,
+    });
     const entries=(page?.entries||[]).map(e=>this.entry(e));
     this.reader.entries(entries,!!page?.catalog.ready&&this.bodyLoaded);
     const pager=$('catalog-pages');pager.hidden=!page||page.total<=100;
@@ -391,6 +397,7 @@ export class PostsUI {
     const registered=!!e.infohash&&!!this.state?.transfers.some(t=>t.id===e.infohash);
     const item:ReaderEntry={key:String(e.index),name:e.name,kind:e.kind,size:e.total??(e.kind==='file'?e.length:null),error:e.error,disabled:!this.connected||!this.page?.catalog.ready||this.busy.has(e.index)};
     if((e.kind==='catalog'||e.kind==='torrent')&&e.infohash){
+      item.libraryTarget={kind:'torrent',id:e.infohash};
       item.href=this.version.href((location.hash.split('/')[3]?location.hash:`#/posts/${this.postId}/${this.catalogId}`)+`/torrent/${e.infohash}`);item.disabled=false;item.prepare=()=>{this.pendingTrail=[...this.trail];};
       item.label=registered?undefined:'Download';item.actionDisabled=!this.connected||!this.page?.catalog.ready||this.busy.has(e.index);item.action=()=>void this.download(e);
     }

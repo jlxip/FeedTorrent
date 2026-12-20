@@ -25,7 +25,16 @@ async function fixture(page:any){
   const snapshot=await app.api();snapshot.publishing.posts=snapshot.publishing.posts.filter((p:any)=>[origin.id,genesis.id].includes(p.id));
   snapshot.posts=[followed(origin),followed(target),followed(genesis)];snapshot.transfers=[transfer()];
   const commands:any[]=[],gates=new Map<string,Promise<void>>();
-  await page.addInitScript(()=>{class Events extends EventTarget{onerror:any=null;};(window as any).EventSource=Events;});
+  await page.addInitScript(() => {
+    class Events extends EventTarget {
+      onerror: any = null;
+      constructor() {
+        super();
+        (window as any).__magnetEvents = this;
+      }
+    }
+    (window as any).EventSource = Events;
+  });
   await page.route('**/api/snapshot',r=>r.fulfill({json:snapshot}));
   await page.route('**/api/commands',async r=>{
    const c=r.request().postDataJSON();commands.push(c);
@@ -42,7 +51,9 @@ async function fixture(page:any){
    const hash=reader==='own'?`#/own/${origin.id}/read/1`:reader==='followed'?`#/posts/${origin.id}`:`#/posts/${origin.id}/torrent/${catalog}`;
    await page.goto(app.url+'/'+hash);await expect(page.getByRole('link',{name:'Genesis',exact:true})).toBeVisible();return hash;
   };
-  return {root,app,origin,genesis,target,fresh,links,snapshot,commands,gates,mutations,open};
+  const publish=()=>page.evaluate(s=>(window as any).__magnetEvents.dispatchEvent(
+    new MessageEvent('snapshot',{data:JSON.stringify(s)})),snapshot);
+  return {root,app,origin,genesis,target,fresh,links,snapshot,commands,gates,mutations,open,publish};
  }catch(error){await cleanup(root,app);throw error;}
 }
 for(const reader of ['own','followed','nested'])test(`${reader} magnet links open existing targets without changing download state`,async({page})=>{
@@ -67,6 +78,38 @@ for(const reader of ['own','followed','nested'])test(`${reader} magnet links ope
   }
   expect(x.mutations()).toEqual([]);
  }finally{await cleanup(x.root,x.app);}
+});
+
+test('magnet colors follow Library membership without navigation or refocusing', async ({page}) => {
+  const x = await fixture(page);
+  try {
+    const route = await x.open();
+    const reader = page.locator('#own-preview');
+    const followed = reader.getByRole('link', {name: 'Following', exact: true});
+    const existing = reader.getByRole('link', {name: 'Torrent', exact: true});
+    await expect(followed).toHaveAccessibleDescription('Not in Library');
+    await expect(existing).toHaveAccessibleDescription('In Library');
+    await followed.focus();
+    x.snapshot.library_posts = [{
+      id: x.target.id, post_kind: 'followed', catalog_ids: [catalog],
+      representative: catalog, name: x.target.title, state: 'Paused', error: '',
+    }];
+    Object.assign(x.snapshot.transfers[0], {state: 'Paused', progress: .2, active: false});
+    await x.publish();
+    await expect(followed).toHaveAccessibleDescription('In Library');
+    await expect(existing).toHaveAccessibleDescription('In Library');
+    x.snapshot.library_posts = [];
+    x.snapshot.transfers = [];
+    await x.publish();
+    await expect(followed).toHaveAccessibleDescription('Not in Library');
+    await expect(existing).toHaveAccessibleDescription('Not in Library');
+    await expect(followed).toBeFocused();
+    await expect(page).toHaveURL(new RegExp(route + '$'));
+    expect(x.commands.filter(c => c.type === 'inspect_source')).toEqual([]);
+    expect(x.mutations()).toEqual([]);
+  } finally {
+    await cleanup(x.root, x.app);
+  }
 });
 
 test('new magnets request confirmation, retain the origin on cancellation and fit mobile and desktop',async({page},info)=>{

@@ -127,6 +127,15 @@ export class BrowserApp {
   case 'open_catalog':await f.call({op:'open_catalog',post:c.post,id:c.id});break;
   case 'download_entry':{const id=await f.call({op:'download',post:c.post,catalog:c.catalog,index:c.index});await f.pump();return {id};}
   case 'catalog_page':return {...await f.call({op:'page',post:c.post,catalog:c.catalog,offset:c.offset}),...await this.resources({type:'dates',id:c.catalog})};
+  case 'read_link_targets':{
+    if(c.post)return f.call({op:'link_targets',post:c.post,catalog:c.id,paths:c.paths});
+    const targets=Object.create(null);
+    // Materialize only the requested local metadata, in small batches in WASM.
+    for(let i=0;i<c.paths.length;i+=8){
+      Object.assign(targets,await this.resources({type:'link_targets',id:c.id,paths:c.paths.slice(i,i+8)}));
+    }
+    return targets;
+  }
   case 'read_catalog_body':return {body:(await this.resources({type:'body',id:c.catalog})).body};
   case 'read_content':return this.resources({type:'content',id:c.id,offset:c.offset||0,parent:c.parent||null});
   case 'read_post_version':return f.call({op:'version',post:c.post,catalog:c.catalog,sequence:c.sequence});

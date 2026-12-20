@@ -472,6 +472,10 @@ pub fn dispatch(v: Value) -> Result<Value> {
             "removed"=>p.removed(s(&v,"id")?),
             "open_catalog"=>p.open_catalog(s(&v,"post")?,s(&v,"id")?)?,
             "download"=>return Ok(json!(p.download_item(s(&v,"post")?,s(&v,"catalog")?,n(&v,"index")? as usize)?)),
+            "link_targets" => {
+                let paths: Vec<String> = serde_json::from_value(v["paths"].clone())?;
+                return Ok(json!(p.link_targets(s(&v, "post")?, s(&v, "catalog")?, &paths)?));
+            }
             "page"=>{let page=p.page(s(&v,"post")?,s(&v,"catalog")?,v["offset"].as_u64().unwrap_or(0) as usize)?;return Ok(json!({"catalog":page.catalog,"entries":page.entries,"offset":page.offset,"total":page.total}));},
             "version"=>return Ok(json!({"sequence":p.read_post_version(s(&v,"post")?,s(&v,"catalog")?,v["sequence"].as_str())?})),
             "news"=>return Ok(serde_json::to_value(p.news_page(v["offset"].as_u64().unwrap_or(0) as usize,v["anchor"].as_str(),v["hide_read"].as_bool().unwrap_or(false))?)?),

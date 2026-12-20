@@ -50,6 +50,64 @@ test('Library reads verified Markdown and ordinary files through the common view
   }finally{await cleanup(root,app);}
 });
 
+test('Library colors Markdown and Contents links from verified catalog entries', async ({page}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const child = torrent('Model files', [{path: ['model.txt'], data: Buffer.from('payload')}]);
+    const nested = torrent('Nested catalog', [{path: ['readme.txt'], data: Buffer.from('Nested page')}], true);
+    const parent = torrent('Catalog', [
+      {path: ['metadata', 'body.md'], data: Buffer.from(
+        '[Model](model%20files.torrent) · [Nested](nested.torrent) · [File](file-0.txt) · ' +
+        '[Unknown](missing.torrent) · [Website](https://example.invalid)'
+      )},
+      ...Array.from({length: 100}, (_, i) => ({path: [`file-${i}.txt`], data: Buffer.from('text')})),
+      {path: ['model files.torrent'], data: child.bytes},
+      {path: ['nested.torrent'], data: nested.bytes},
+    ], true);
+    await preload(root, app, parent);
+
+    const reader = page.locator('#library-reader');
+    const link = (name: string) => reader.getByRole('link', {name, exact: true});
+    await page.goto(app.url + '/#/library/' + parent.id);
+    await expect(link('Model')).toHaveAccessibleDescription('Not in Library');
+    await expect(link('Nested')).toHaveAccessibleDescription('Not in Library');
+    for (const name of ['File', 'Unknown', 'Website']) {
+      await expect(link(name)).not.toHaveAttribute('data-library-status', /.+/);
+    }
+
+    // The target is beyond the first Contents page.
+    await expect(link('Model files')).toHaveCount(0);
+    await reader.getByRole('button', {name: 'Next', exact: true}).click();
+    await expect(link('Model files')).toHaveAccessibleDescription('Not in Library');
+    await expect(link('Nested catalog')).toHaveAccessibleDescription('Not in Library');
+
+    await link('Model').focus();
+    const model = await link('Model').elementHandle();
+    await app.command({type: 'add_torrent', data: Array.from(child.bytes)});
+    await app.command({type: 'pause', id: child.id});
+    await expect(link('Model')).toHaveAccessibleDescription('In Library');
+    await expect(link('Model files')).toHaveAccessibleDescription('In Library');
+    await expect(link('Model')).toBeFocused();
+    expect(await model!.evaluate(e => e.isConnected)).toBe(true);
+    for (const [width, theme, present, absent] of [
+      [1280, 'light', 'rgb(128, 53, 176)', 'rgb(20, 90, 199)'],
+      [320, 'dark', 'rgb(216, 164, 255)', 'rgb(121, 186, 255)'],
+    ] as const) {
+      await page.setViewportSize({width, height: 740});
+      await page.emulateMedia({colorScheme: theme});
+      for (const name of ['Model', 'Model files']) await expect(link(name)).toHaveCSS('color', present);
+      for (const name of ['Nested', 'Nested catalog']) await expect(link(name)).toHaveCSS('color', absent);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await link('Nested catalog').click();
+    await expect(page).toHaveURL(new RegExp(`/torrent/${nested.id}$`));
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
 test('a catalog reference previews without registration, then Download stays in context',async({page})=>{
   const root=await temporary();let app;
   try{

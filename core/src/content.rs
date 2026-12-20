@@ -7,8 +7,9 @@ use feedtorrent_bep::{
     bep49::{self, Feed, FeedEntry, ItemContent},
     valid_id,
 };
-use feedtorrent_posts::{EntryView, FileDescription, PostView};
+use feedtorrent_posts::{markdown::LibraryTarget, EntryView, FileDescription, PostView};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Default)]
 pub struct Description {
     pub id: String,
@@ -229,6 +230,41 @@ impl Reader<'_> {
             }
         }
         row
+    }
+
+    pub fn link_targets(
+        &self,
+        id: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, LibraryTarget>> {
+        if !valid_id(id) {
+            bail!("Invalid torrent identifier");
+        }
+        self.native.ensure(id)?;
+        let Some(info) = self.native.info_bytes(id)? else {
+            return Ok(Default::default());
+        };
+        let Ok(catalog) = Feed::from_info(&info) else {
+            return Ok(Default::default());
+        };
+        let paths: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+        let mut matches = BTreeMap::new();
+        for entry in catalog.items() {
+            let path = entry.path()[0].as_str();
+            if paths.contains(path) {
+                matches
+                    .entry(path)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(Some(entry));
+            }
+        }
+        Ok(matches
+            .into_iter()
+            .filter_map(|(path, entry)| {
+                let target = self.content_entry(id, &catalog, entry?).library_target()?;
+                Some((path.to_owned(), target))
+            })
+            .collect())
     }
 
     pub fn read_content(&self, id: &str, parent: Option<&str>, offset: usize) -> Result<Value> {

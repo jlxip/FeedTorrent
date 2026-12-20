@@ -2,12 +2,13 @@ import {openPublisher,publisherPresentation,setPublisherView,type Publisher} fro
 import {sameReadingLocation} from './post-version.js';
 import {action as setAction,icon} from './actions.js';
 import type {Command,PostConfig,PostMode,Snapshot} from './types.js';
-import {markdown, type MarkdownNode} from './markdown.js';
+import {markdown, relativePath, type MarkdownNode, type LibraryTarget} from './markdown.js';
 import {activeImages,ImagePanel,type ImageContext} from './images.js';
 export interface ReaderDates {created_at?:number|null;updated_at?:number|null;last_published?:boolean;}
 export type Crumb={name:string;href:string};
 export interface ReaderEntry {
   key:string; name:string; kind:string; size?:number|null; href?:string;
+  libraryTarget?:LibraryTarget;
   prepare?:()=>void; action?:()=>void; label?:string; disabled?:boolean; actionDisabled?:boolean; error?:string;
 }
 const node=(tag:string,value='',cls='')=>{const e=document.createElement(tag);e.textContent=value;e.className=cls;return e;};
@@ -66,6 +67,18 @@ export class ReaderHistory {
     });
   }
 }
+type LinkTargets = Record<string, LibraryTarget>;
+interface ReaderLinks {
+  state: Snapshot | null;
+  relative?: (path: string) => LibraryTarget | undefined;
+  catalog?: {
+    id: string;
+    post?: string;
+    revision: string;
+    read: (command: Command, refresh: false) => Promise<LinkTargets>;
+  };
+}
+
 export class Reader {
   readonly body=node('div','','reader-body');
   private dateRow=node('div','','reader-dates');
@@ -77,6 +90,15 @@ export class Reader {
   private list=node('div','','reader-entries');
   private empty=node('div','','empty');
   private rows=new Map<string,HTMLElement>();private bodySignature='';private hasBody=false;private images:ImagePanel|null=null;
+  private librarySnapshot: Snapshot | null = null;
+  private libraryIds: Record<LibraryTarget['kind'], Set<string>> = {post: new Set(), torrent: new Set()};
+  private bodyLinks = new WeakMap<HTMLAnchorElement, MarkdownNode>();
+  private links: ReaderLinks | undefined;
+  private relativeTargets = new Map<string, LibraryTarget>();
+  private relativeSignature = '';
+  private relativeRequest = 0;
+  private relativePaths: string[] = [];
+
   constructor(readonly root:HTMLElement,private prefix:string){
     this.publisherLabel.type='button';
     this.publisherLabel.dir='auto';
@@ -92,6 +114,12 @@ export class Reader {
     this.contents.append(node('h3','Contents'),this.list);
     const header=node('header');header.append(node('h3','No items'));this.empty.append(header);this.empty.setAttribute('role','status');
     root.classList.add('reader');root.append(this.crumbs,this.dateRow,this.body,this.contents,this.empty);this.dateRow.hidden=true;
+    for (const [status, description] of [['present', 'In Library'], ['absent', 'Not in Library']]) {
+      const label = node('span', description);
+      label.id = `${prefix}-library-${status}`;
+      label.hidden = true;
+      root.append(label);
+    }
   }
   breadcrumbs(crumbs:Crumb[],prepare?:(href:string)=>boolean|void){
     const signature=JSON.stringify(crumbs);if(this.crumbs.dataset.signature===signature)return;
@@ -141,14 +169,95 @@ export class Reader {
       if(value?.last_published){const badge=node('span','Last published version','badge');badge.dataset.variant='secondary';this.dateRow.append(badge);}
     }
   }
-  content(key:string,tree:MarkdownNode|null,relative?:(target:string)=>(()=>void)|null,images?:ImageContext){
-    const signature=JSON.stringify([key,tree,images?.page]);if(signature===this.bodySignature&&!this.images?.disposed){if(images)this.images?.update(images);return;}
+  private paintLink(anchor: HTMLAnchorElement, target?: LibraryTarget) {
+    const status = target && this.librarySnapshot
+      ? this.libraryIds[target.kind].has(target.id) ? 'present' : 'absent'
+      : undefined;
+    const previous = anchor.dataset.libraryStatus;
+    if (previous === status) return;
+    if (status) anchor.dataset.libraryStatus = status;
+    else delete anchor.dataset.libraryStatus;
+
+    const prefix = `${this.prefix}-library-`;
+    const ids = (anchor.getAttribute('aria-describedby') || '').split(/\s+/)
+      .filter(id => id && id !== prefix + previous);
+    if (status) ids.push(prefix + status);
+    if (ids.length) anchor.setAttribute('aria-describedby', ids.join(' '));
+    else anchor.removeAttribute('aria-describedby');
+  }
+
+  private paintBodyLink(anchor: HTMLAnchorElement, link: MarkdownNode) {
+    const path = relativePath(link.target);
+    const target = link.library_target ?? (path
+      ? this.links?.relative?.(path) ?? this.relativeTargets.get(path)
+      : undefined);
+    this.paintLink(anchor, target);
+  }
+
+  private paintBodyLinks() {
+    this.body.querySelectorAll('a').forEach(anchor => {
+      const link = this.bodyLinks.get(anchor);
+      if (link) this.paintBodyLink(anchor, link);
+    });
+  }
+
+  private loadRelativeTargets() {
+    const catalog = this.links?.catalog;
+    if (!catalog || !this.relativePaths.length) return;
+    const {id, post, revision, read} = catalog;
+    const signature = JSON.stringify([id, post, revision]);
+    if (signature === this.relativeSignature) return;
+    this.relativeSignature = signature;
+    const request = ++this.relativeRequest;
+    const route = location.hash;
+    void read({type: 'read_link_targets', id, post, paths: this.relativePaths}, false).then(targets => {
+      if (request !== this.relativeRequest || route !== location.hash) return;
+      this.relativeTargets = new Map(Object.entries(targets));
+      this.paintBodyLinks();
+    }).catch(() => {
+      // The next reader update can retry an unavailable local lookup.
+      if (request === this.relativeRequest) this.relativeSignature = '';
+    });
+  }
+
+  content(key:string,tree:MarkdownNode|null,relative?:(target:string)=>(()=>void)|null,images?:ImageContext,links?:ReaderLinks){
+    this.links = links;
+    const state = links?.state;
+    if (state?.ready && state !== this.librarySnapshot) {
+      this.librarySnapshot = state;
+      this.libraryIds = {
+        post: new Set(state.library_posts.map(post => post.id)),
+        torrent: new Set(state.transfers.map(transfer => transfer.id)),
+      };
+    }
+    const signature=JSON.stringify([key,tree,images?.page]);
+    if(signature===this.bodySignature&&!this.images?.disposed){
+      if(images)this.images?.update(images);
+      this.paintBodyLinks();
+      this.loadRelativeTargets();
+      return;
+    }
+    this.relativeRequest++;
+    this.relativeSignature = '';
+    this.relativeTargets.clear();
+    const paths = new Set<string>();
+    const collect = (node: MarkdownNode) => {
+      const path = node.kind === 'link' && relativePath(node.target);
+      if (path) paths.add(path);
+      node.children.forEach(collect);
+    };
+    if (tree) collect(tree);
+    this.relativePaths = [...paths];
     this.images?.dispose();this.images=images&&tree?new ImagePanel(images):null;
     this.bodySignature=signature;this.body.replaceChildren();this.hasBody=!!tree?.children?.length;
-    if(tree)this.body.append(markdown(tree,relative,this.images||undefined));
+    if(tree)this.body.append(markdown(tree,relative,this.images||undefined,(anchor,link)=>{
+      this.bodyLinks.set(anchor,link);
+      this.paintBodyLink(anchor,link);
+    }));
     if(this.images){this.images.refresh();}
     this.body.querySelectorAll('a').forEach((a,index)=>a.id=`${this.prefix}-body-${index}`);
     this.body.hidden=!this.hasBody;
+    this.loadRelativeTargets();
   }
   entries(entries:ReaderEntry[],ready:boolean){
     for(const [key,row] of this.rows)if(!entries.some(e=>e.key===key)){row.remove();this.rows.delete(key);}
@@ -174,8 +283,8 @@ export class Reader {
       if(!title||(e.href?title.tagName!=='A':title.tagName!=='SPAN')){
         title=node(e.href?'a':'span','','entry-name');title.id=`${this.prefix}-entry-${e.key}`;name.replaceChildren(title);
       }
-      title.textContent=e.name;
-      if(title instanceof HTMLAnchorElement){title.href=e.href!;title.setAttribute('aria-disabled',String(!!e.disabled));title.onclick=ev=>{if(e.disabled){ev.preventDefault();return;}if(plainClick(ev))e.prepare?.();};}
+      if(title.textContent!==e.name)title.textContent=e.name;
+      if(title instanceof HTMLAnchorElement){this.paintLink(title,e.libraryTarget);title.href=e.href!;title.setAttribute('aria-disabled',String(!!e.disabled));title.onclick=ev=>{if(e.disabled){ev.preventDefault();return;}if(plainClick(ev))e.prepare?.();};}
       row.querySelector('.reader-size')!.textContent=e.kind==='page'||e.kind==='external_post'?'':size(e.size);
       const action=row.querySelector<HTMLElement>('.reader-action')!;
       if(e.label){let b=action.firstElementChild as HTMLButtonElement|null;if(!b){b=document.createElement('button');b.type='button';b.className='btn';action.append(b);}

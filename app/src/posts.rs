@@ -730,6 +730,24 @@ impl Engine {
         }
         Ok(())
     }
+    pub(super) fn read_link_targets(
+        &self,
+        id: &str,
+        post: Option<&str>,
+        paths: &[String],
+    ) -> Result<serde_json::Value> {
+        let targets = match post {
+            Some(post) => self
+                .posts
+                .as_ref()
+                .context("Post service unavailable")?
+                .manager
+                .link_targets(post, id, paths)?,
+            None => self.with_reader(|reader| reader.link_targets(id, paths))?,
+        };
+        Ok(serde_json::to_value(targets)?)
+    }
+
     pub(super) fn catalog_body(&self, post: &str, catalog: &str) -> Result<Option<PathBuf>> {
         let host = self.posts.as_ref().context("Post service unavailable")?;
         host.manager.page(post, catalog, 0)?;

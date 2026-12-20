@@ -224,6 +224,16 @@ body > footer {display:flex;justify-content:space-between;gap:16px;flex-wrap:wra
 .reader-icon {color:var(--muted-foreground);font-size:18px;}
 .reader-name {min-width:0;overflow-wrap:anywhere;}
 .reader-name a {color:inherit;text-decoration:none;display:inline-flex;align-items:center;min-height:32px;}
+.reader {
+  --library-link-present:#8035b0;
+  --library-link-absent:#145ac7;
+}
+.dark .reader {
+  --library-link-present:#d8a4ff;
+  --library-link-absent:#79baff;
+}
+.reader a[data-library-status="present"] {color:var(--library-link-present);}
+.reader a[data-library-status="absent"] {color:var(--library-link-absent);}
 .reader-name a:hover {text-decoration:underline;text-underline-offset:3px;}
 .reader-size {white-space:nowrap;}
 .reader-error {grid-column:2/-1;margin:0;}

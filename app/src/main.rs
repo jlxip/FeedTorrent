@@ -192,6 +192,11 @@ enum Command {
         catalog: String,
         sequence: Option<String>,
     },
+    ReadLinkTargets {
+        id: String,
+        post: Option<String>,
+        paths: Vec<String>,
+    },
     ReadCatalogBody {
         #[serde(alias = "feed")]
         post: String,
@@ -715,6 +720,7 @@ impl Engine {
             | Command::ReadPostVersion { .. }
             | Command::ReadPeers { .. }
             | Command::ReadContent { .. }
+            | Command::ReadLinkTargets { .. }
             | Command::ReadCatalogBody { .. } => {
                 bail!("Read-only command dispatched incorrectly")
             }
@@ -1733,6 +1739,7 @@ async fn main() -> Result<()> {
                         Command::FailCleanup{job,error}=>engine.change_retention(|g|{g.jobs.get_mut(&job).context("Cleanup unavailable")?.error=error;Ok(())}).map(|()|serde_json::json!({"ok":true})),
                         Command::NewsPage{offset,anchor,hide_read}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.news_page(offset,anchor.as_deref(),hide_read).map_err(Into::into)).and_then(|p|serde_json::to_value(p).map_err(Into::into)),
                         Command::ReadContent{id,parent,offset}=>engine.read_content(&id,parent.as_deref(),offset),
+                        Command::ReadLinkTargets { id, post, paths } => engine.read_link_targets(&id, post.as_deref(), &paths),
                         Command::ReadCatalogBody{post,catalog}=>engine.catalog_body(&post,&catalog).map(|p|serde_json::json!({"path":p})),
                         Command::CatalogPage{post,catalog,offset}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.page(&post,&catalog,offset).map_err(Into::into)).map(|p|serde_json::json!({"catalog":p.catalog,"entries":p.entries,"offset":p.offset,"total":p.total,"created_at":engine.catalog_dates(&p.catalog.id).and_then(|d|d.created_at),"updated_at":engine.catalog_dates(&p.catalog.id).map(|d|d.updated_at)})),
                         c=>engine.apply(c).map(|()|serde_json::json!({"ok":true})),

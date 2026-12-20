@@ -1427,6 +1427,33 @@ impl PostManager {
             None
         })
     }
+    pub fn link_targets(
+        &self,
+        post: &str,
+        catalog: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, crate::markdown::LibraryTarget>> {
+        let visit = self
+            .visits
+            .get(&(post.into(), catalog.into()))
+            .ok_or_else(|| err("Catalog not found"))?;
+        let paths: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+        let mut matches = BTreeMap::new();
+        for entry in visit.entries.values() {
+            let path = entry.source_name.as_str();
+            if paths.contains(path) {
+                matches
+                    .entry(path)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(Some(entry));
+            }
+        }
+        Ok(matches
+            .into_iter()
+            .filter_map(|(path, entry)| Some((path.to_owned(), entry?.library_target()?)))
+            .collect())
+    }
+
     pub fn page(&self, post: &str, catalog: &str, offset: usize) -> Result<Page> {
         let v = self
             .visits

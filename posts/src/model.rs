@@ -327,6 +327,17 @@ pub struct EntryView {
     pub post_magnet: Option<String>,
     pub files: Vec<FileDescription>,
 }
+impl EntryView {
+    pub fn library_target(&self) -> Option<crate::markdown::LibraryTarget> {
+        use crate::markdown::LibraryTarget;
+        match self.kind.as_str() {
+            "external_post" => LibraryTarget::from_magnet(self.post_magnet.as_deref()?),
+            "torrent" | "catalog" => self.infohash.clone().map(LibraryTarget::Torrent),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CatalogView {
     // Derived from parsed BEP49 metadata, independent of transfer readiness.

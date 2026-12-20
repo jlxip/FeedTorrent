@@ -227,6 +227,57 @@ test('Web moves v3 metainfo to OPFS atomically and reads only on use', async ({b
 });
 
 
+test('Web colors local catalog references from WASM and Library state', async ({browserName}) => {
+  const f = await fixture(browserName);
+  try {
+    const sha = (bytes: Uint8Array) => createHash('sha1').update(bytes).digest();
+    const childData = Buffer.from('Model payload');
+    const child = {name: 'model.bin', length: childData.length, 'piece length': 16384, pieces: sha(childData)};
+    const childId = sha(bencode.encode(child)).toString('hex');
+    const files = [
+      {path: ['metadata', 'body.md'], bytes: Buffer.from(
+        `[Model](model.torrent) · [Magnet](magnet:?xt=urn:btih:${childId})`
+      )},
+      {path: ['model.torrent'], bytes: Buffer.from(bencode.encode({info: child}))},
+    ];
+    const info = {
+      name: 'Local catalog', 'piece length': 16384, pieces: sha(Buffer.concat(files.map(f => f.bytes))),
+      files: files.map(f => ({path: f.path, length: f.bytes.length, sha1: sha(f.bytes)})),
+      bep49: {},
+    };
+    const catalog = sha(bencode.encode(info)).toString('hex');
+    const pack = {
+      metainfo: Array.from(bencode.encode({info})),
+      files: files.map(f => ({path: f.path, data: Array.from(f.bytes)})),
+    };
+    await f.page.goto(f.base + '/empty');
+    await f.page.evaluate(async ({pack, catalog}) => {
+      const {BrowserApp} = await import('./browser/runtime.js' as string);
+      const app = new BrowserApp();
+      try {
+        await app.start({deferBackground: true});
+        await app.transfers.seed(pack, null);
+        await app.core({kind: 'pin', id: catalog});
+      } finally {
+        await app.close();
+      }
+    }, {pack, catalog});
+    await f.page.goto(f.base + '/#/library/' + catalog);
+    const reader = f.page.locator('#library-reader');
+    const links = ['Model', 'Magnet', 'model.bin'].map(name => reader.getByRole('link', {name, exact: true}));
+    for (const link of links) await expect(link).toHaveAccessibleDescription('Not in Library');
+
+    await f.page.evaluate(async ({childId, bytes}) => {
+      const call = (command: object) => (window as any).feedtorrentServices.execute({kind: 'command', command});
+      await call({type: 'add_torrent', data: bytes});
+      await call({type: 'pause', id: childId});
+    }, {childId, bytes: Array.from(bencode.encode({info: child}))});
+    for (const link of links) await expect(link).toHaveAccessibleDescription('In Library');
+  } finally {
+    await f.close();
+  }
+});
+
 test('Web My profile publishes without a salt and recovers the signed pointer after local deletion',async({browserName})=>{
  const f=await fixture(browserName);
  const password='Web profile fixture password';

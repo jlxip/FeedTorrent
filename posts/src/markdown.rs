@@ -9,6 +9,8 @@ pub struct Node {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_target: Option<LibraryTarget>,
     pub children: Vec<Node>,
 }
 impl Node {
@@ -17,10 +19,32 @@ impl Node {
             kind: kind.into(),
             text: None,
             target: None,
+            library_target: None,
             children: vec![],
         }
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum LibraryTarget {
+    Post(String),
+    Torrent(String),
+}
+
+impl LibraryTarget {
+    pub fn from_magnet(uri: &str) -> Option<Self> {
+        if !uri.starts_with("magnet:") {
+            return None;
+        }
+        if let Ok(key) = feedtorrent_bep::bep46::parse_magnet(uri) {
+            return Some(Self::Post(crate::hex(&key.target())));
+        }
+        let uri = feedtorrent_bep::normalize_magnet_input(uri).ok()?;
+        let link = feedtorrent_bep::bep49::TorrentLink::parse(&uri).ok()?;
+        Some(Self::Torrent(crate::hex(&link.infohash())))
+    }
+}
+
 pub fn link_target(input: &str) -> Option<String> {
     if input
         .chars()
@@ -107,7 +131,9 @@ pub fn parse(input: &str) -> Result<Node> {
                 };
                 let mut node = Node::new(kind);
                 if let Tag::Link { dest_url, .. } = tag {
-                    node.target = link_target(&dest_url)
+                    node.target = link_target(&dest_url);
+                    node.library_target =
+                        node.target.as_deref().and_then(LibraryTarget::from_magnet);
                 } else if let Tag::Image { dest_url, .. } = tag {
                     node.target = image_target(&dest_url)
                 }
@@ -146,6 +172,34 @@ pub fn parse(input: &str) -> Result<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn links_carry_canonical_library_identity() {
+        let hex = "56f31e2d486209003454e245d11561cd252be30f";
+        let public_key = "8543d3e6115f0f98c944077a4493dcd543e49c739fd998550a1f614ab36ed63e";
+        let post = format!("magnet:?xs=urn:btpk:{public_key}");
+        let markdown = format!(
+            "[hex](magnet:?xt=urn:btih:{hex}) \
+             [base32](magnet:?xt=urn:btih:K3ZR4LKIMIEQANCU4JC5CFLBZUSSXYYP&dn=Different) \
+             [profile]({post}) [explicit]({post}&s=) [post]({post}&s=6e6f746573) \
+             [web](https://example.invalid) [relative](a.torrent)"
+        );
+        let tree = parse(&markdown).unwrap();
+        let links: Vec<_> = tree.children[0]
+            .children
+            .iter()
+            .filter(|node| node.kind == "link")
+            .map(|node| node.library_target.as_ref())
+            .collect();
+        assert_eq!(links.len(), 7);
+        assert_eq!(links[0], Some(&LibraryTarget::Torrent(hex.into())));
+        assert_eq!(links[0], links[1]);
+        assert!(matches!(links[2], Some(LibraryTarget::Post(_))));
+        assert_eq!(links[2], links[3]);
+        assert!(matches!(links[4], Some(LibraryTarget::Post(_))));
+        assert_ne!(links[2], links[4]);
+        assert_eq!(&links[5..], &[None, None]);
+    }
+
     #[test]
     fn hostile_content_is_data() {
         let n=parse("# Hi\n\n<script>alert(1)</script>\n\n![alt](https://evil.invalid/image.svg) [x](javascript:alert%281%29)").unwrap();

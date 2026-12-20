@@ -1,15 +1,29 @@
 import type {ImagePanel} from './images.js';
+export type LibraryTarget = {kind: 'torrent' | 'post'; id: string};
+
 export interface MarkdownNode {
   kind: string;
   text?: string;
   target?: string;
+  library_target?: LibraryTarget;
   children: MarkdownNode[];
 }
+export function relativePath(target: string | undefined): string | null {
+  if (!target || target.includes(':')) return null;
+  try {
+    const path = decodeURIComponent(target).replace(/^\.\//, '');
+    return path && !path.startsWith('/') && !path.split('/').includes('..') ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 // No HTML parser, templates or downloaded attributes. Every remote byte is text.
 export function markdown(
   tree: MarkdownNode,
   relative?: (target: string) => (() => void) | null,
   images?: ImagePanel,
+  onAnchor?: (anchor: HTMLAnchorElement, node: MarkdownNode) => void,
 ): HTMLElement {
   const allowed = new Set([
     "p",
@@ -36,7 +50,7 @@ export function markdown(
     if(node.kind==='image'&&images)return images.draw(node,imageLink);
     if(node.kind==='link'&&node.children.some(containsImage)){
       const wrapper=document.createElement('span');
-      const link=()=>{const copy=markdown({...node,children:[]},relative);return copy.querySelector('a');};
+      const link=()=>{const copy=markdown({...node,children:[]},relative,undefined,onAnchor);return copy.querySelector('a');};
       for(const child of node.children){if(containsImage(child))wrapper.append(draw(child,link));else{const a=link();if(a){a.append(draw(child));wrapper.append(a);}else wrapper.append(draw(child));}}
       return wrapper;
     }
@@ -73,6 +87,7 @@ export function markdown(
     }
     if (node.text) element.textContent = node.text;
     for (const child of node.children || []) element.append(draw(child,imageLink));
+    if (element instanceof HTMLAnchorElement) onAnchor?.(element, node);
     return element;
   };
   const root = document.createElement("div");

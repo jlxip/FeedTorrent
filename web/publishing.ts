@@ -649,19 +649,29 @@ export class PublishingUI {
     const published=this.publishedDates.get(this.id),hasPublished=!!published&&Object.hasOwn(published.dates,String(p.id));
     this.reader.dates(hasPublished?{...published!.dates[p.id],last_published:published!.differs||s.edits!==s.saved}:null,publisher(this.state,this.post()?.magnet));
     const tree=this.bodyCache.get(p.body)||null;
+    const draftEntry=(name:string)=>p.entries.find(e=>
+      (e.kind!=='page'?e.name:s.draft.pages.find(page=>page.id===e.page)?.title+'.torrent')===name);
     this.reader.content(`${this.id}/${p.id}`,tree,target=>{
       if(target.startsWith('magnet:'))return ()=>this.link(target);
       let name:string;try{name=decodeURIComponent(target).replace(/^\.\//,'');}catch{return null;}
-      const entry=p.entries.find(e=>(e.kind!=='page'?e.name:s.draft.pages.find(p=>p.id===e.page)?.title+'.torrent')===name);
+      const entry=draftEntry(name);
       if(entry?.kind==='page')return ()=>this.openPage(entry.page);
       if(entry?.kind==='torrent'||entry?.kind==='stored_torrent')return ()=>{const id=this.torrentIds.get(entry.data);if(id&&this.state?.transfers.some(t=>t.id===id))location.hash=this.readHref(p.id)+'/torrent/'+id;else void this.downloadOwn(entry);};
       return null;
-    },ownImages(this.id,p.id,s.revision,s.edits,s.saved));
+    },ownImages(this.id,p.id,s.revision,s.edits,s.saved), {
+      state: this.state,
+      relative: path => {
+        const entry = draftEntry(path);
+        if (entry?.kind !== 'torrent' && entry?.kind !== 'stored_torrent') return undefined;
+        const id = this.torrentIds.get(entry.data);
+        return id ? {kind: 'torrent', id} : undefined;
+      },
+    });
     const entries:ReaderEntry[]=p.entries.map((e,index)=>{
       if(e.kind==='page'){const page=s.draft.pages.find(p=>p.id===e.page);return {key:String(index),name:page?.title||'Page unavailable',kind:'page',href:page?this.readHref(e.page):undefined};}
       if(e.kind==='files')return {key:String(index),name:e.name,kind:'file',size:e.files.reduce((n,f)=>n+f.length,0)};
       const id=this.torrentIds.get(e.data),t=this.state?.transfers.find(t=>t.id===id);
-      return {key:String(index),name:e.name,kind:'torrent',size:t?.total,href:id?this.readHref(p.id)+'/torrent/'+id:undefined,label:t?undefined:'Download',disabled:!id,actionDisabled:!this.connected||!id||this.adding.has(e.data),action:()=>void this.downloadOwn(e)};
+      return {key:String(index),name:e.name,kind:'torrent',size:t?.total,libraryTarget:id?{kind:'torrent',id}:undefined,href:id?this.readHref(p.id)+'/torrent/'+id:undefined,label:t?undefined:'Download',disabled:!id,actionDisabled:!this.connected||!id||this.adding.has(e.data),action:()=>void this.downloadOwn(e)};
     });
     this.reader.entries(entries,!!tree||!p.body);
     this.position.patch({trail});

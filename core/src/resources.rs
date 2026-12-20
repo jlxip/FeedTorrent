@@ -193,6 +193,10 @@ pub enum Query {
         #[serde(default)]
         offset: usize,
     },
+    LinkTargets {
+        id: String,
+        paths: Vec<String>,
+    },
     Body {
         id: String,
     },
@@ -247,6 +251,7 @@ pub fn query(
                 &id,
                 reader.read_content(&id, parent.as_deref(), offset)?,
             )?,
+            Query::LinkTargets { id, paths } => json!(reader.link_targets(&id, &paths)?),
             Query::Body { id } => materialize_body(&native, &id, reader.read_body_source(&id)?)?,
             Query::Dates { id } => {
                 let dates = reader.catalog_dates(&id);

@@ -215,13 +215,21 @@ export class ContentPage {
     this.reader.header.update({is_private:d?.is_private,title,id:o.id,t,status,otherApproval:o.otherApproval,connected:o.connected,total:d?.total,error:this.error||d?.error||o.error,source:o.source,info:o.info,download,action:c=>this.host.call(c),remove:()=>this.host.remove(o.id),pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>o.state?.transfers.find(t=>t.id===id)?.name||'catalog'),warning:d?.body_error});
     this.reader.breadcrumbs([...o.crumbs,{name:title,href:o.link?.(location.hash)||location.hash}],href=>o.position?.back(href));
     this.reader.dates(d,o.publisher?.(d));
-    this.reader.content(`${o.id}/${d?.body_state}`,d?.body||null,target=>()=>void this.relative(target),torrentImages(o.id,o.post,o.state));
+    const imageContext = torrentImages(o.id,o.post,o.state);
+    this.reader.content(`${o.id}/${d?.body_state}`,d?.body||null,target=>()=>void this.relative(target),imageContext, {
+      state: o.state,
+      catalog: o.connected && t && d?.kind === 'catalog' ? {
+        id: o.id, revision: imageContext.availability, read: this.host.call,
+      } : undefined,
+    });
     const bodyStatus=o.connected&&d?.body_state==='pending'?'Markdown is not downloaded and verified.':'';
     if(this.bodyStatus.textContent!==bodyStatus)this.bodyStatus.textContent=bodyStatus;
     this.bodyStatus.hidden=!bodyStatus;
     const entries:ReaderEntry[]=d?.kind==='catalog'&&t?(d.entries||[]).map(e=>{
       const entry:ReaderEntry={key:String(e.index),name:e.name,kind:e.kind,size:e.total??(e.kind==='file'?e.length:null),error:e.error};
-      if(e.kind==='torrent'||e.kind==='catalog'){entry.href=o.link?.(torrentLink(e.infohash!))||torrentLink(e.infohash!);entry.disabled=!e.infohash;
+      if(e.kind==='torrent'||e.kind==='catalog'){
+        if(e.infohash)entry.libraryTarget={kind:'torrent',id:e.infohash};
+        entry.href=o.link?.(torrentLink(e.infohash!))||torrentLink(e.infohash!);entry.disabled=!e.infohash;
         if(e.infohash&&!o.state?.transfers.some(t=>t.id===e.infohash)&&!e.error){entry.label='Download';entry.actionDisabled=!o.connected||this.adding.has(e.infohash);entry.action=()=>void this.downloadEntry(e);}
       }
       else if(e.post_magnet){entry.label='Follow post';entry.disabled=!o.connected;entry.action=()=>this.host.follow?.(e.post_magnet!);}

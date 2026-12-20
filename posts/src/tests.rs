@@ -5,7 +5,10 @@ use feedtorrent_bep::{
     bep49::{BuildEntry, BuiltFeed, FeedBuilder, FeedFields, TorrentLink},
 };
 use sha1::Digest;
-use std::io::{Cursor, Read};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Read},
+};
 fn signer() -> Bep44Signer {
     Bep44Signer::from_seed(&[31; 32])
 }
@@ -343,7 +346,22 @@ fn foreign_nested_catalog_is_visible_but_not_downloaded() {
         .any(|a| matches!(a, Action::Stage { .. } | Action::Approve { .. })));
     let page = m.page(&id, &hex(&b.feed.infohash()), 0).unwrap();
     assert_eq!(page.entries[0].kind, "external_post");
-    assert!(page.entries[0].post_magnet.is_some());
+    let source = nested.feed.fields().source.as_ref().unwrap();
+    let path = page.entries[0].source_name.clone();
+    let targets = m
+        .link_targets(
+            &id,
+            &hex(&b.feed.infohash()),
+            &[path.clone(), "missing".into()],
+        )
+        .unwrap();
+    assert_eq!(
+        targets,
+        BTreeMap::from([(
+            path,
+            crate::markdown::LibraryTarget::Post(hex(&source.target()))
+        )])
+    );
 }
 #[test]
 fn current_catalog_does_not_fetch_history_mirror_does() {
