@@ -26,6 +26,17 @@ impl PostManager {
             self.state.version = 2;
             self.dirty = true;
         }
+        self.stamp_news = self
+            .state
+            .news
+            .entries
+            .iter()
+            .any(|entry| entry.detected_ms.is_none());
+        for (id, post) in &self.state.posts {
+            if post.followed && !post.records.is_empty() {
+                self.pending_news.insert(id.clone());
+            }
+        }
         let mut last = 0;
         let mut identities = std::collections::BTreeSet::new();
         for n in &self.state.news.entries {
@@ -102,55 +113,71 @@ impl PostManager {
     /// Reconcile authoritative signed history, never the bounded event queue.
     /// The host supplies civil time, separately from the network's monotonic time.
     pub fn observe_news(&mut self, wall_ms: u64) -> Result<()> {
-        for n in &mut self.state.news.entries {
-            if n.detected_ms.is_none() {
-                n.detected_ms = Some(wall_ms);
-                self.dirty = true;
+        if std::mem::take(&mut self.stamp_news) {
+            for n in &mut self.state.news.entries {
+                if n.detected_ms.is_none() {
+                    n.detected_ms = Some(wall_ms);
+                    self.dirty = true;
+                }
             }
         }
-        for (id, s) in self.state.posts.clone() {
-            if !s.followed {
-                continue;
-            }
-            let key = identity(&s.magnet)?;
-            let baseline = self.state.news.observed.get(&id).copied();
-            let mut previous = s
-                .records
-                .iter()
-                .rev()
-                .filter(|r| baseline.is_some_and(|b| r.sequence <= b))
-                .find_map(|r| bep46::decode_payload(r.verify(&key).ok()?.value()).ok())
-                .map(|h| hex(&h));
-            for r in s
-                .records
-                .iter()
-                .filter(|r| baseline.is_none_or(|b| r.sequence > b))
-            {
-                if let Ok(h) = bep46::decode_payload(r.verify(&key)?.value()) {
-                    let catalog = hex(&h);
-                    if previous.as_ref() != Some(&catalog) {
-                        self.push_news(&id, r.sequence, catalog.clone(), Some(wall_ms))?;
-                    }
-                    previous = Some(catalog);
-                }
-                self.state.news.observed.insert(id.clone(), r.sequence);
-                self.dirty = true;
-            }
-            // A formerly unfollowed legacy subscription has no initial entry.
-            if !self.state.news.entries.iter().any(|n| n.post == id) {
-                if let Some(r) = s.records.last() {
-                    if let Ok(h) = bep46::decode_payload(r.verify(&key)?.value()) {
-                        self.push_news(&id, r.sequence, hex(&h), Some(wall_ms))?;
-                    }
-                }
-            }
+        while let Some(id) = self.pending_news.first().cloned() {
+            self.observe_post(&id, wall_ms)?;
+            self.pending_news.remove(&id);
         }
         Ok(())
     }
+
+    fn observe_post(&mut self, id: &str, wall_ms: u64) -> Result<()> {
+        let s = &self.state.posts[id];
+        let Some(last) = s.records.last() else {
+            return Ok(());
+        };
+        let latest = last.sequence;
+        let baseline = self.state.news.observed.get(id).copied();
+        let initial = !self.state.news.entries.iter().any(|n| n.post == id);
+        if baseline == Some(latest) && !initial {
+            return Ok(());
+        }
+        let key = identity(&s.magnet)?;
+        let mut previous = s
+            .records
+            .iter()
+            .rev()
+            .filter(|r| baseline.is_some_and(|b| r.sequence <= b))
+            .find_map(|r| bep46::decode_payload(r.verify(&key).ok()?.value()).ok());
+        let mut updates = Vec::new();
+        for r in s
+            .records
+            .iter()
+            .filter(|r| baseline.is_none_or(|b| r.sequence > b))
+        {
+            if let Ok(hash) = bep46::decode_payload(r.verify(&key)?.value()) {
+                if previous != Some(hash) {
+                    updates.push((r.sequence, hash));
+                }
+                previous = Some(hash);
+            }
+        }
+        // A formerly unfollowed legacy subscription has no initial entry.
+        if initial && updates.is_empty() {
+            if let Ok(hash) = bep46::decode_payload(last.verify(&key)?.value()) {
+                updates.push((latest, hash));
+            }
+        }
+        for (sequence, hash) in updates {
+            self.push_news(id, sequence, hex(&hash), Some(wall_ms))?;
+        }
+        if baseline.is_none_or(|b| latest > b) {
+            self.state.news.observed.insert(id.to_owned(), latest);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
     pub fn news_revision(&self) -> String {
         self.state.news.revision.to_string()
     }
-
     fn latest_news(&self, anchor: u64) -> impl Iterator<Item = &NewsRecord> {
         let mut seen = std::collections::HashSet::new();
         self.state.news.entries.iter().rev().filter(move |entry| {

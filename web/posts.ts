@@ -1,11 +1,12 @@
 import {publisher} from './publisher.js';
 import {capabilities} from './services.js';
-import {SourcePreview} from './source-preview.js';
+import {isPostReading} from './post-read.js';
+import {SourcePreview, type PreviewTitle} from './source-preview.js';
 import {navigateFromMagnet} from './magnet-url.js';
 import {ReadingVersion,withQuery} from './post-version.js';
 import {torrentImages} from './images.js';
 import type {MarkdownNode} from "./markdown.js";
-import {plainClick, ReaderHistory, type Crumb, type ReaderEntry} from "./reader.js";
+import {plainClick, postTitle, resolvingPost, ReaderHistory, type Crumb, type ReaderEntry} from "./reader.js";
 import {ContentReader,ContentPage,PostHistory,torrentRoute,type ContentHost} from './content.js';
 import type {CatalogPage, Command, InspectedSource, PostConfig, PostEntry, PostMode, Snapshot} from './types.js';
 
@@ -125,7 +126,7 @@ export class PostsUI {
     });
     $<HTMLInputElement>('post-limit').value = draft.limit;
   }
-  follow(uri?: string, existing?: (source:InspectedSource)=>Promise<string|null>) {
+  follow(uri?: string, existing?: (source:InspectedSource)=>Promise<string|null>, title?:PreviewTitle) {
     ++this.followRequest;
     this.linkedExisting=existing||null;
     if (uri && uri !== this.draft.uri.trim()) this.draft = {...emptyPostDraft(), uri};
@@ -135,7 +136,7 @@ export class PostsUI {
     $<HTMLInputElement>('post-magnet').readOnly = false;
     $<HTMLDialogElement>('post-dialog').showModal();
     $<HTMLInputElement>('post-magnet').focus();
-    this.preview.update();
+    this.preview.update(0,title);
   }
   private fill(uri: string, c: PostConfig) {
     $<HTMLInputElement>('post-magnet').value = uri;
@@ -180,19 +181,20 @@ export class PostsUI {
         if(route){
           this.draft=emptyPostDraft();this.fillDraft(this.draft);
           $<HTMLDialogElement>('post-dialog').close();
-          navigateFromMagnet(route);
+          navigateFromMagnet(route,isPostReading());
           return;
         }
       }
       if (!this.state?.posts.some(f => f.id === id)) {
         await this.host.call({type: 'follow_post', uri, config});
       }
+      if(request!==this.followRequest||!$<HTMLDialogElement>('post-dialog').open)return;
       this.host.followed();
       this.draft = emptyPostDraft();
       this.fillDraft(this.draft);
       $<HTMLDialogElement>('post-dialog').close();
       this.signature = '';
-      navigateFromMagnet(`#/posts/${id}`);
+      navigateFromMagnet(`#/posts/${id}`,isPostReading());
     } catch (e) {
       $('follow-error').textContent = String(e);
       if (/BEP 46|InvalidMagnet|InvalidKey|magnet link|infohash/i.test(String(e))) $('post-magnet').setAttribute('aria-invalid', 'true');
@@ -272,7 +274,7 @@ export class PostsUI {
   render(state: Snapshot|null, connected: boolean) {
     this.state=state;this.connected=connected;this.flushRead();
     const route=location.hash.split('/'),active=route[1]==='posts';
-    const isLibrary=!active&&route[1]!=='own'&&route[1]!=='new';
+    const isLibrary=!active&&!isPostReading()&&route[1]!=='own'&&route[1]!=='new';
     $('transfer-view').hidden=!isLibrary;$('post-view').hidden=!active;
     $('transfers-nav').setAttribute('aria-current',isLibrary?'page':'false');
     this.postId=active?route[2]||'':'';
@@ -290,41 +292,40 @@ export class PostsUI {
       this.reader.content(location.hash,null);this.reader.entries([],false);this.reader.breadcrumbs([]);$<HTMLDetailsElement>('post-history').open=false;
     }
     const f=this.post();
-    if(!f){this.reader.dates(null);this.version.update(null,connected);this.content.leave();this.reader.content('unavailable',null);this.reader.breadcrumbs([]);this.reader.header.update({title:state?.ready?'Post unavailable':'Post',connected,noTorrent:!!state?.ready,status:'Loading…'});this.reader.entries([],!!state);$('post-new-version').hidden=true;return;}
-    $('post-title').textContent=f.name;
+    if(!f){this.reader.dates(null);this.version.update(null,connected);this.content.leave();this.reader.content('unavailable',null);this.reader.breadcrumbs([]);this.reader.header.update({title:state?.ready?'Post unavailable':resolvingPost,resolving:!state?.ready,connected,noTorrent:true});this.reader.entries([],!!state);$('post-new-version').hidden=true;return;}
+    const name=postTitle(f)||resolvingPost;
     const target=route[3]||this.catalogId||this.position.saved()?.catalog||f.available||f.head||'';
     if(target!==this.catalogId){this.catalogId=target;this.signature='';this.bodyLoaded=false;this.body=null;this.page=null;this.readKey='';}
     this.version.update({post:f.id,catalog:target,sequence:route[4]&&route[4]!=='torrent'?route[4]:undefined},connected,target===f.head?f.sequence:undefined);
     const c=f.catalogs.find(c=>c.id===target);
     if(target&&(c||/^\d+$/.test(route[4]||'')))this.markRead(f.id,target,/^\d+$/.test(route[4]||'')?route[4]:null);
-    if(!this.trail.length){this.trail=[{name:f.name,href:location.hash.split('/torrent/')[0]}];
-    }
+    if(!this.trail.length)this.trail=[{name,href:location.hash.split('/torrent/')[0]}];
+    else this.trail[0].name=name;
     if(this.trail.length>1&&c?.name)this.trail[this.trail.length-1].name=c.name;
     this.position.patch({catalog:target,offset:this.offset,trail:this.trail});
     const age=f.last_checked_ms===null?'Not checked yet':`${Math.floor(Math.max(0,(state?.post_time_ms||0)-f.last_checked_ms)/60000)} min since check`;
     $('post-help').textContent=[this.version.text,connected?f.state:'Server disconnected',{current_catalog:'Follow new',mirror_catalogs:'Mirror old',latest_recursive_mirror:'Latest recursive mirror',mirror_all:'Full recursive mirror'}[f.mode],f.mode==='current_catalog'?'':f.mirror_status,`${f.update_peers} update peers`,age].filter(Boolean).join(' · ');
-    $('post-info').setAttribute('aria-label',`About ${f.name}`);
     const nested=torrentRoute(),latest=this.newerCatalog(target);
     $('post-new-version').hidden=!latest;
     $('post-version-status').textContent=latest?.ready?'New version available':latest?'New version pending':'';
     $<HTMLButtonElement>('post-open-latest').disabled=!connected||!latest?.ready;
-    $('post-open-latest').onclick=()=>{if(latest?.ready)this.go(latest.id,f.name,true,f.sequence);};
+    $('post-open-latest').onclick=()=>{if(latest?.ready)this.go(latest.id,name,true,f.sequence);};
     if(nested){
       $('post-history').hidden=true;$('catalog-pages').hidden=true;
       const catalog=f.catalogs.find(c=>c.id===nested.id);
-      const crumbs=this.trail.length?[...this.trail]:[{name:f.name,href:`#/posts/${f.id}/${target}`}],parts=location.hash.split('/');
+      const crumbs=this.trail.length?[...this.trail]:[{name,href:`#/posts/${f.id}/${target}`}],parts=location.hash.split('/');
       for(let i=4;i<parts.length-1;i++)if(/^[0-9a-f]{40}$/.test(parts[i])&&!crumbs.some(c=>c.href===parts.slice(0,i+1).join('/')))crumbs.push({name:state?.transfers.find(t=>t.id===parts[i])?.name||'Catalog',href:parts.slice(0,i+1).join('/')});
       this.content.render({id:nested.id,parent:nested.parent,post:this.postId,state,publisher:data=>{
         if(catalog?.foreign_post)return null;
         if(data?.kind!=='catalog' || !c || c.foreign_post)return null;
         if(data.catalog_magnet && data.catalog_magnet!==f.magnet)return null;
         return publisher(this.state,f.magnet);
-      },connected,crumbs,position:this.position,source:f.name,info:this.version.text,catalogState:catalog?.state,otherApproval:latest?.id!==nested.id?this.otherApproval(latest?.id):undefined,error:catalog?.error||latest?.error||f.error||state?.post_error,link:href=>this.version.href(href),historyLink:id=>withQuery('#/library/'+id,new URLSearchParams({post:f.id})),entryDownload:f.catalogs.some(c=>c.id===nested.id)?e=>this.downloadContent(e.infohash!,{type:'download_entry',post:f.id,catalog:nested.id,index:e.index}):undefined,shown:async data=>{
+      },connected,crumbs,position:this.position,source:name,info:this.version.text,catalogState:catalog?.state,otherApproval:latest?.id!==nested.id?this.otherApproval(latest?.id):undefined,error:catalog?.error||latest?.error||f.error||state?.post_error,link:href=>this.version.href(href),historyLink:id=>withQuery('#/library/'+id,new URLSearchParams({post:f.id})),entryDownload:f.catalogs.some(c=>c.id===nested.id)?e=>this.downloadContent(e.infohash!,{type:'download_entry',post:f.id,catalog:nested.id,index:e.index}):undefined,shown:async data=>{
         const catalog=f.catalogs.find(c=>c.id===data.id),key=f.id+'/'+data.id;
         if(data.kind==='catalog'&&catalog&&this.readKey!==key)this.markRead(f.id,data.id,null);
       },download:async data=>{
         if(state?.posts.find(x=>x.id===f.id)?.catalogs.some(c=>c.id===nested.parent)&&data.source_index!==undefined)await this.downloadContent(nested.id,{type:'download_entry',post:f.id,catalog:nested.parent!,index:data.source_index});
-        else if(data.source)await this.downloadContent(nested.id,{type:'add_torrent',data:data.source,origin:{kind:'catalog',parent:nested.parent!}});
+        else if(data.source)await this.downloadContent(nested.id,{type:'add_torrent',data:data.source,origin:{kind:'catalog',parent:nested.parent!,index:data.source_index}});
         else if(data.source_uri)await this.downloadContent(nested.id,{type:'add_magnet',uri:data.source_uri,origin:{kind:'catalog',parent:nested.parent!}});
       }});return;
     }
@@ -367,10 +368,13 @@ export class PostsUI {
     if(torrentRoute())return;
     const page=this.page,f=this.post(),c=f?.catalogs.find(c=>c.id===this.catalogId),t=this.state?.transfers.find(t=>t.id===this.catalogId);
     const latest=this.newerCatalog(this.catalogId);
-    const status=this.catalogId?c?.state||page?.catalog.state||'Waiting for metadata':'Resolving post…';
+    const name=f?postTitle(f):'Post unavailable';
+    const title=this.trail.length>1?c?.name||name:name;
+    const status=this.catalogId?c?.state||page?.catalog.state||'Waiting for metadata':resolvingPost;
     const age=f?.last_checked_ms==null?'Not checked yet':`${Math.floor(Math.max(0,(this.state?.post_time_ms||0)-f.last_checked_ms)/60000)} min since check`;
-    this.reader.header.update({pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>this.state?.transfers.find(t=>t.id===id)?.name||'catalog'),title:this.trail.length>1?(c?.name||f?.name||'Page'):(f?.name||'Post unavailable'),id:this.catalogId,t,status,otherApproval:this.otherApproval(latest?.id),connected:this.connected,total:c?.total,
-      error:f?.error||this.state?.post_error||c?.error||latest?.error||this.readError,source:f?.name,info:f?`${{current_catalog:'Follow new',mirror_catalogs:'Mirror old',latest_recursive_mirror:'Latest recursive mirror',mirror_all:'Full recursive mirror'}[f.mode]} · ${age} · ${this.version.text}`:'',action:cmd=>this.host.call(cmd),remove:()=>this.host.remove(this.catalogId),
+    this.reader.header.update({pin:this.host.pin,protectedNames:t?.protected_by?.map(id=>this.state?.transfers.find(t=>t.id===id)?.name||'catalog'),title:title||resolvingPost,resolving:!title,id:this.catalogId,t,status,
+      noTorrent:!title&&!this.catalogId&&this.connected&&!f?.error&&!this.state?.post_error&&!this.readError,otherApproval:this.otherApproval(latest?.id),connected:this.connected,total:c?.total,
+      error:f?.error||this.state?.post_error||c?.error||latest?.error||this.readError,source:name,info:f?`${{current_catalog:'Follow new',mirror_catalogs:'Mirror old',latest_recursive_mirror:'Latest recursive mirror',mirror_all:'Full recursive mirror'}[f.mode]} · ${age} · ${this.version.text}`:'',action:cmd=>this.host.call(cmd),remove:()=>this.host.remove(this.catalogId),
       download:!t&&f&&this.catalogId?()=>this.host.call({type:'open_catalog',post:f.id,id:this.catalogId}):undefined});
     this.reader.breadcrumbs(this.trail,href=>{const index=this.trail.findIndex(c=>c.href===href);if(index>=0)this.pendingTrail=this.trail.slice(0,index+1);});
     this.reader.dates(page,publisher(this.state,(page?.catalog??c)?.foreign_post?undefined:f?.magnet));
@@ -401,7 +405,7 @@ export class PostsUI {
       item.href=this.version.href((location.hash.split('/')[3]?location.hash:`#/posts/${this.postId}/${this.catalogId}`)+`/torrent/${e.infohash}`);item.disabled=false;item.prepare=()=>{this.pendingTrail=[...this.trail];};
       item.label=registered?undefined:'Download';item.actionDisabled=!this.connected||!this.page?.catalog.ready||this.busy.has(e.index);item.action=()=>void this.download(e);
     }
-    else if(e.post_magnet){item.label='Follow post';item.action=()=>this.follow(e.post_magnet!);}
+    else if(e.post_magnet){item.href='#/open?magnet='+encodeURIComponent(e.post_magnet);}
     else if(e.kind==='file'){item.label=capabilities()?.file_action==='download'?'Download file':'Show in Folder';item.action=()=>void this.run({type:'reveal_entry',catalog:this.catalogId,index:e.index});}
     return item;
   }
@@ -428,7 +432,7 @@ export class PostsUI {
       }
       if(!entry)throw Error('Link unavailable');
       const item=this.entry(entry);if(item.disabled)return;
-      if(entry.kind==='torrent'&&!this.state?.transfers.some(t=>t.id===entry!.infohash))item.action?.();else if(item.href&&entry.infohash)location.hash=item.href;else item.action?.();
+      if(entry.kind==='torrent'&&!this.state?.transfers.some(t=>t.id===entry!.infohash))item.action?.();else if(item.href)location.hash=item.href;else item.action?.();
     }catch(e){if(location.hash===route)this.showError(String(e));}
   }
 }

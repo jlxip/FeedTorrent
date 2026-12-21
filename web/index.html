@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: http: https:; object-src 'none'; base-uri 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob: data: http: https:; object-src 'none'; base-uri 'none'"
     />
     <title>FeedTorrent</title>
     <link rel="stylesheet" href="./basecoat.css" />
@@ -90,6 +90,14 @@
         <p id="post-copy-status" class="sr-only" role="status" aria-live="polite"></p><div id="post-copy-error" class="alert" data-variant="destructive" role="alert" hidden><section></section></div>
         <div id="post-new-version" class="reader-version" hidden><span id="post-version-status"></span><button id="post-open-latest" class="btn" data-variant="outline">Open latest version</button></div>
         <div id="post-reader"></div><nav id="catalog-pages" class="catalog-pages" aria-label="Contents pages" hidden><button id="catalog-previous" class="btn" data-variant="ghost">Previous</button><span id="catalog-range" class="muted"></span><button id="catalog-next" class="btn" data-variant="ghost">Next</button></nav>
+      </section>
+      <section id="post-reading-view" hidden aria-labelledby="post-reading-heading">
+        <div id="post-reading"></div>
+        <nav id="post-reading-pages" class="catalog-pages" aria-label="Contents pages" hidden>
+          <button type="button" class="btn" data-variant="ghost" id="post-reading-previous">Previous</button>
+          <span class="muted" id="post-reading-range"></span>
+          <button type="button" class="btn" data-variant="ghost" id="post-reading-next">Next</button>
+        </nav>
       </section>
       <section id="creation-view" hidden aria-labelledby="creation-heading">
         <div class="list-heading"><h2 id="creation-heading">Untitled</h2><button class="btn" data-variant="ghost" id="creation-delete" type="button">Delete draft</button></div>

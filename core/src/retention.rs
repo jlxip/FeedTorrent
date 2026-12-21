@@ -927,6 +927,8 @@ pub enum SourceOrigin {
     },
     Catalog {
         parent: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
     },
     #[serde(skip)]
     Followed {
@@ -986,7 +988,7 @@ pub fn source_claim(
         Some(SourceOrigin::Followed { id: post }) => {
             Ok(SourceClaim::Root(format!("followed:{post}")))
         }
-        Some(SourceOrigin::Catalog { parent }) => {
+        Some(SourceOrigin::Catalog { parent, .. }) => {
             if !catalog_available {
                 bail!("Catalog unavailable");
             }
@@ -1019,40 +1021,17 @@ impl SourceClaim {
 }
 
 pub fn scan_catalogs(reader: &crate::content::Reader<'_>) -> BTreeMap<String, BTreeSet<String>> {
-    let mut edges = BTreeMap::new();
-    for transfer in &reader.view.transfers {
-        let mut offset = 0usize;
-        loop {
-            let Ok(value) = reader.read_content(&transfer.id, None, offset) else {
-                break;
-            };
-            if value["kind"] != "catalog" {
-                break;
-            }
-            let children = edges
-                .entry(transfer.id.clone())
-                .or_insert_with(BTreeSet::new);
-            if let Some(entries) = value["entries"].as_array() {
-                for entry in entries {
-                    if let Some(id) = entry["infohash"].as_str().filter(|id| valid_id(id)) {
-                        children.insert(id.to_owned());
-                    }
-                }
-            }
-            for field in ["previous", "archive"] {
-                if let Some(id) = value[field].as_str().filter(|id| valid_id(id)) {
-                    children.insert(id.to_owned());
-                }
-            }
-            let shown = value["entries"].as_array().map_or(0, Vec::len);
-            let count = value["count"].as_u64().unwrap_or(0) as usize;
-            if shown == 0 || offset.saturating_add(shown) >= count {
-                break;
-            }
-            offset += shown;
-        }
-    }
-    edges
+    // Recheck verified items for every removal plan, without building UI pages,
+    // rendering bodies or extracting descriptions and dates for each child.
+    reader
+        .view
+        .transfers
+        .iter()
+        .filter_map(|transfer| {
+            let edges = reader.catalog_edges(&transfer.id).ok()?;
+            Some((transfer.id.clone(), edges))
+        })
+        .collect()
 }
 
 #[cfg(test)]

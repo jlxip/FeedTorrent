@@ -674,6 +674,30 @@ fn nested_manual_open_in_current_mode_retains_source_and_identity() {
     assert!(m.can_approve(&id, &hex(&nested.feed.infohash())));
 }
 #[test]
+fn following_a_preview_stages_the_catalog_and_checks_freshness_once() {
+    let mut m = PostManager::new();
+    m.follow_with_record(
+        &format_magnet(&key()),
+        Config::default(),
+        0,
+        Some(record([4; 20], 1)),
+    )
+    .unwrap();
+    let actions = acts(&mut m);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::RenewalLookup { .. }))
+            .count(),
+        1
+    );
+    assert!(!actions.iter().any(|a| matches!(a, Action::Lookup { .. })));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a,Action::Stage{id,..} if id == &"04".repeat(20))));
+}
+
+#[test]
 fn missing_first_post_record_retries_as_dht_bootstraps() {
     let mut m = PostManager::new();
     let id = m
@@ -958,6 +982,28 @@ fn incompatible_backend_metadata_is_never_approved() {
     assert!(!acts(&mut m)
         .iter()
         .any(|a| matches!(a, Action::Approve { .. })));
+}
+
+#[test]
+fn news_observation_is_idle_until_a_record_changes_and_restores_unobserved_updates() {
+    let (mut m, id) = setup(Mode::CurrentCatalog, Some(DEFAULT_LIMIT));
+    m.receive_record(&id, record([1; 20], 1), 1).unwrap();
+    m.observe_news(10).unwrap();
+    let revision = m.news_revision();
+    m.acknowledge_checkpoint();
+    m.observe_news(20).unwrap();
+    assert!(!m.dirty());
+    assert_eq!(m.news_revision(), revision);
+    m.receive_record(&id, record([2; 20], 2), 2).unwrap();
+    m.receive_record(&id, record([2; 20], 3), 3).unwrap();
+    let mut restored = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
+    restored.observe_news(30).unwrap();
+    let news = restored.news_page(0, None, false).unwrap();
+    assert_eq!(news.entries[0].sequence, "2");
+    assert_eq!(news.entries[0].detected_ms, Some(30));
+    restored.acknowledge_checkpoint();
+    restored.observe_news(40).unwrap();
+    assert!(!restored.dirty());
 }
 
 #[test]

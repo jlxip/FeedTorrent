@@ -4,8 +4,8 @@ export function magnetFromURL():string {
  if(values.length!==1||!values[0].trim()||!values[0].startsWith('magnet:'))throw Error('Invalid magnet URL');
  return values[0];
 }
-export function navigateFromMagnet(route:string){
- if(!isMagnetURL()){location.hash=route;return;}
+export function navigateFromMagnet(route:string,replace=false){
+ if(!replace&&!isMagnetURL()){location.hash=route;return;}
  const oldURL=location.href;history.replaceState(history.state,'',route);
  window.dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:location.href}));
 }

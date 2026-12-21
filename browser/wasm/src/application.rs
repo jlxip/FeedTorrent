@@ -213,11 +213,19 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
         "app_preview_removal"=>APP.with(|app|feedtorrent_core::retention::preview_value(&app.borrow().retention,&app.borrow().retention.preview(serde_json::from_value(v["target"].clone())?)?,&transfers(v)?))?,
         "app_draft"=>APP.with(|app|{let app=app.borrow();if s(v,"owner_kind")?=="creation" {let d=feedtorrent_core::creation::get(&app.creation,app.draft_id(s(v,"id")?))?;Ok(json!({"draft":d.draft,"revision":d.revision}))}else{let p=app.library.posts.get(s(v,"id")?).context("Own post not found")?;Ok::<_,anyhow::Error>(json!({"draft":p.draft,"revision":p.revision}))}})?,
         "image_torrent_source"=>{let source=feedtorrent_core::images::torrent_source(&transfers(v)?,s(v,"id")?,s(v,"path")?)?;match source{Some((index,name,length))=>json!({"state":"ready","index":index,"name":name,"length":length}),None=>json!({"state":"pending"})}}
-        "image_verify"=>{let bytes=data(v,"data")?;let info=if v["info"].is_null(){None}else{Some(data(v,"info")?)};feedtorrent_core::images::verify_attachment(info.as_deref(),s(v,"path")?,io::Cursor::new(bytes))?;Value::Null}
+        "image_hash"=>{
+            let metainfo=data(v,"metainfo")?;
+            let catalog=Feed::from_metainfo(&metainfo)?;
+            if hex(&catalog.infohash())!=s(v,"id")?{bail!("Torrent identity mismatch")}
+            let path=s(v,"path")?;
+            let entry=catalog.entries().iter().find(|e|e.path().join("/")==path).context("Image attachment unavailable")?;
+            if entry.length()!=n(v,"length")?{bail!("Image attachment changed")}
+            json!(entry.sha1())
+        }
         "app_image_source"=>APP.with(|app|{let app=app.borrow();let p=app.library.posts.get(s(v,"id")?).context("Own post not found")?;if p.revision!=n(v,"revision")?{bail!("Draft changed; reload it before continuing");}Ok::<_,anyhow::Error>(json!(feedtorrent_core::images::draft_source(&p.draft,n(v,"page")?,s(v,"path")?)?))})?,
         "app_backup"=>{if v["full"].as_bool()==Some(true){bail!("Full backups are not supported by this backend");}APP.with(|app|Ok::<_,anyhow::Error>(json!(serde_json::to_string(&feedtorrent_core::backup::Manifest{version:2,full:false,library:feedtorrent_core::backup::export_library(&app.borrow().library,false)?,creation:None})?)))?},
         "image_mime"=>{feedtorrent_core::images::relative(s(v,"path")?)?;json!(feedtorrent_core::images::mime(&data(v,"data")?))},
-        "preview_content"=>{let bytes=data(v,"data")?;let meta=inspect(&bytes)?;let description=feedtorrent_core::content::Description{id:s(&meta,"id")?.into(),name:s(&meta,"name")?.into(),total:n(&meta,"total")?,error:String::new(),is_private:false,creation_date:meta["creation_date"].as_u64(),files:describe(&bytes).context("Invalid torrent")?.files};feedtorrent_core::content::preview(&bytes,description)?},
+        "preview_content"=>{let bytes=data(v,"data")?;let meta=inspect(&bytes)?;let description=feedtorrent_core::content::Description{id:s(&meta,"id")?.into(),name:s(&meta,"name")?.into(),total:n(&meta,"total")?,error:String::new(),is_private:false,creation_date:meta["creation_date"].as_u64(),files:super::describe_metadata(&meta).context("Invalid torrent")?.files};feedtorrent_core::content::preview(&bytes,description)?},
         _=>return Ok(None)
     }))
 }

@@ -21,13 +21,19 @@ pub struct Description {
     pub files: Vec<FileDescription>,
 }
 #[derive(Clone)]
-pub struct Snapshot {
-    pub transfers: Vec<Transfer>,
-    pub posts: Vec<PostView>,
-    pub publishing: publishing::View,
+pub struct Snapshot<'a> {
+    pub transfers: &'a [Transfer],
+    pub posts: &'a [PostView],
+    pub publishing: &'a publishing::View,
 }
 pub trait Backend {
     fn ensure(&self, id: &str) -> Result<()>;
+    fn reference_start(&self, _parent: &str) -> usize {
+        0
+    }
+    fn pending(&self) -> bool {
+        false
+    }
     fn info_bytes(&self, id: &str) -> Result<Option<Vec<u8>>>;
     fn file_at(&self, id: &str, index: usize) -> Result<TorrentFile>;
     fn file_by_name(&self, id: &str, name: &str) -> Result<TorrentFile>;
@@ -36,8 +42,13 @@ pub trait Backend {
     fn read_file(&self, id: &str, index: usize, limit: usize) -> Result<Vec<u8>>;
     fn resource(&self, id: &str, name: &str) -> Result<String>;
 }
+pub enum CatalogReference {
+    Link(String),
+    Torrent { index: usize, metainfo: Vec<u8> },
+}
+
 pub struct Reader<'a> {
-    pub view: &'a Snapshot,
+    pub view: &'a Snapshot<'a>,
     pub native: &'a dyn Backend,
 }
 impl Reader<'_> {
@@ -117,6 +128,9 @@ impl Reader<'_> {
     pub fn catalog_dates(&self, id: &str) -> Option<feedtorrent_posts::dates::Dates> {
         let info = self.native.info_bytes(id).ok()??;
         let catalog = Feed::from_info(&info).ok()?;
+        self.dates(id, &catalog)
+    }
+    fn dates(&self, id: &str, catalog: &Feed) -> Option<feedtorrent_posts::dates::Dates> {
         let mut entries = catalog
             .entries()
             .iter()
@@ -130,7 +144,26 @@ impl Reader<'_> {
             .ok()?;
         feedtorrent_posts::dates::Dates::parse(&data)
     }
-    pub fn content_reference(&self, parent: &str, id: &str) -> Result<Value> {
+    fn content_reference(&self, parent: &str, id: &str, index: Option<usize>) -> Result<Value> {
+        match self.reference_source(parent, id, index)? {
+            CatalogReference::Link(uri) => Ok(
+                json!({"id":id,"name":"Catalog","total":null,"kind":"catalog","files":[],"entries":[],"count":0,"offset":0,"body":null,"body_state":"metadata","body_error":"","error":"","source_uri":uri}),
+            ),
+            CatalogReference::Torrent { index, metainfo } => {
+                let mut value = preview(&metainfo, self.native.inspect(&metainfo)?)?;
+                value["source_index"] = json!(index);
+                value["source"] = json!(metainfo);
+                Ok(value)
+            }
+        }
+    }
+
+    pub fn reference_source(
+        &self,
+        parent: &str,
+        id: &str,
+        index: Option<usize>,
+    ) -> Result<CatalogReference> {
         self.record(parent)?;
         let info = self
             .native
@@ -144,22 +177,31 @@ impl Reader<'_> {
         .into_iter()
         .flatten()
         {
-            if feedtorrent_posts::hex(&link.infohash()) == id {
-                return Ok(
-                    json!({"id":id,"name":"Catalog","total":null,"kind":"catalog","files":[],"entries":[],"count":0,"offset":0,"body":null,"body_state":"metadata","body_error":"","error":"","source_uri":link.uri()}),
-                );
+            if index.is_none() && feedtorrent_posts::hex(&link.infohash()) == id {
+                return Ok(CatalogReference::Link(link.uri().to_owned()));
             }
         }
-        for entry in catalog.items() {
-            let Ok(data) = self.content_entry_data(parent, entry) else {
+        let start = index.unwrap_or_else(|| self.native.reference_start(parent));
+        for entry in catalog
+            .entries()
+            .iter()
+            .skip(start)
+            .take(if index.is_some() { 1 } else { usize::MAX })
+        {
+            if entry.kind() != bep49::EntryKind::Item {
                 continue;
+            }
+            let data = match self.content_entry_data(parent, entry) {
+                Ok(data) => data,
+                Err(error) if self.native.pending() => return Err(error),
+                Err(_) => continue,
             };
             if let ItemContent::Torrent(t) = bep49::inspect_item(&data) {
                 if feedtorrent_posts::hex(&t.infohash()) == id {
-                    let mut value = preview(&data, self.native.inspect(&data)?)?;
-                    value["source_index"] = json!(entry.index());
-                    value["source"] = json!(data);
-                    return Ok(value);
+                    return Ok(CatalogReference::Torrent {
+                        index: entry.index(),
+                        metainfo: data,
+                    });
                 }
             }
         }
@@ -232,6 +274,51 @@ impl Reader<'_> {
         row
     }
 
+    pub(crate) fn catalog_edges(&self, id: &str) -> Result<BTreeSet<String>> {
+        self.record(id)?;
+        let info = self
+            .native
+            .info_bytes(id)?
+            .context("Waiting for catalog metadata")?;
+        let catalog = Feed::from_info(&info)?;
+        let fields = catalog.fields();
+        let mut children: BTreeSet<_> = [fields.previous.as_ref(), fields.archive_next.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|link| feedtorrent_posts::hex(&link.infohash()))
+            .collect();
+        for entry in catalog.items() {
+            if let Ok(bytes) = self.content_entry_data(id, entry) {
+                if let ItemContent::Torrent(item) = bep49::inspect_item(&bytes) {
+                    children.insert(feedtorrent_posts::hex(&item.infohash()));
+                }
+            }
+        }
+        Ok(children)
+    }
+
+    pub fn entry_by_path(&self, id: &str, path: &str) -> Result<Option<EntryView>> {
+        if !valid_id(id) {
+            bail!("Invalid torrent identifier")
+        }
+        self.record(id)?;
+        let info = self
+            .native
+            .info_bytes(id)?
+            .context("Waiting for catalog metadata")?;
+        let catalog = Feed::from_info(&info)?;
+        let mut matches = catalog
+            .items()
+            .filter(|entry| entry.path().join("/") == path);
+        let Some(entry) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            bail!("Ambiguous catalog link")
+        }
+        Ok(Some(self.content_entry(id, &catalog, entry)))
+    }
+
     pub fn link_targets(
         &self,
         id: &str,
@@ -268,11 +355,21 @@ impl Reader<'_> {
     }
 
     pub fn read_content(&self, id: &str, parent: Option<&str>, offset: usize) -> Result<Value> {
+        self.read_indexed_content(id, parent, None, offset)
+    }
+
+    pub fn read_indexed_content(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        index: Option<usize>,
+        offset: usize,
+    ) -> Result<Value> {
         if !valid_id(id) || parent.is_some_and(|p| !valid_id(p)) {
             bail!("Invalid torrent identifier")
         }
         let reference = parent
-            .map(|parent| self.content_reference(parent, id))
+            .map(|parent| self.content_reference(parent, id, index))
             .transpose()?;
         let mut value = if let Some(value) = reference {
             value
@@ -295,7 +392,7 @@ impl Reader<'_> {
         };
         let info = self.native.info_bytes(id)?;
         let catalog = info.as_deref().and_then(|info| Feed::from_info(info).ok());
-        let dates = catalog.as_ref().and_then(|_| self.catalog_dates(id));
+        let dates = catalog.as_ref().and_then(|feed| self.dates(id, feed));
         value["created_at"] = if catalog.is_some() {
             json!(dates.and_then(|d| d.created_at))
         } else {

@@ -9,6 +9,7 @@ mod lifecycle;
 mod local_http;
 mod organization;
 mod peers;
+mod post_read;
 mod post_state;
 mod posts;
 mod publishing;
@@ -192,6 +193,10 @@ enum Command {
         catalog: String,
         sequence: Option<String>,
     },
+    ReadCatalogEntry {
+        id: String,
+        path: String,
+    },
     ReadLinkTargets {
         id: String,
         post: Option<String>,
@@ -217,6 +222,7 @@ enum Command {
     ReadContent {
         id: String,
         parent: Option<String>,
+        index: Option<usize>,
         #[serde(default)]
         offset: usize,
     },
@@ -307,6 +313,7 @@ struct Job {
 #[derive(Clone)]
 struct App {
     source_preview: source_preview::Service,
+    post_read: Arc<post_read::Service>,
     updates: Arc<updates::Service>,
     creation: Arc<creation::Service>,
     imports: Arc<file_imports::Service>,
@@ -407,6 +414,7 @@ struct Engine {
     publication_view: Option<watch::Receiver<publishing::View>>,
     publication_client: Option<publishing::Client>,
     posts: Option<posts::PostHost>,
+    post_read: Option<Arc<post_read::Service>>,
     store: Store,
     dir: PathBuf,
     failures: BTreeMap<String, String>,
@@ -481,6 +489,7 @@ impl Engine {
             publication_view: None,
             publication_client: None,
             posts: Some(posts::PostHost::new(&dir, args.isolated)),
+            post_read: None,
             store,
             dir,
             failures: BTreeMap::new(),
@@ -720,6 +729,7 @@ impl Engine {
             | Command::ReadPostVersion { .. }
             | Command::ReadPeers { .. }
             | Command::ReadContent { .. }
+            | Command::ReadCatalogEntry { .. }
             | Command::ReadLinkTargets { .. }
             | Command::ReadCatalogBody { .. } => {
                 bail!("Read-only command dispatched incorrectly")
@@ -986,8 +996,13 @@ impl Engine {
         self.refresh_serial = self.refresh_serial.wrapping_add(1);
         let mut transfers = Vec::new();
         let mut changed = false;
+        let by_id: std::collections::BTreeMap<_, _> = native
+            .transfers
+            .iter()
+            .map(|t| (t.id.as_str(), t))
+            .collect();
         for record in &mut self.store.records {
-            if let Some(t) = native.transfers.iter().find(|t| t.id == record.id) {
+            if let Some(t) = by_id.get(record.id.as_str()) {
                 if record.active && !t.error.is_empty() {
                     record.active = false;
                     changed = true;
@@ -1008,7 +1023,7 @@ impl Engine {
             self.persist()?;
         }
         for r in &self.store.records {
-            if let Some(n) = native.transfers.iter().find(|t| t.id == r.id) {
+            if let Some(n) = by_id.get(r.id.as_str()) {
                 let files = n
                     .files
                     .iter()
@@ -1273,7 +1288,7 @@ async fn index(State(app): State<Arc<App>>) -> Response {
         .parse()
         .unwrap(),
     );
-    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob: data: http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
     response
 }
 async fn snapshot(State(app): State<Arc<App>>) -> Json<Snapshot> {
@@ -1549,6 +1564,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
             include_bytes!("../../web/dist/organization.js"),
         ),
         "posts.js" => ("text/javascript", include_bytes!("../../web/dist/posts.js")),
+        "post-read.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/post-read.js"),
+        ),
         "post-version.js" => (
             "text/javascript",
             include_bytes!("../../web/dist/post-version.js"),
@@ -1685,6 +1704,8 @@ async fn main() -> Result<()> {
     let (init_tx, init_rx) = oneshot::channel();
     let (stop, stopping) = mpsc::channel();
     let gateway = dht_gateway::Gateway::new(tokio::runtime::Handle::current());
+    let post_read = Arc::new(post_read::Service::new(&dir)?);
+    let engine_post_read = post_read.clone();
     let thread = std::thread::spawn(move || -> Result<()> {
         let mut engine = match Engine::new(&args, dir, store, gateway) {
             Ok(e) => e,
@@ -1693,6 +1714,7 @@ async fn main() -> Result<()> {
                 return Err(e);
             }
         };
+        engine.post_read = Some(engine_post_read);
         engine.publication_native = Some(publishing::Bridge::new(publication_rx));
         engine.publication_view = Some(publication_view);
         engine.publication_client = Some(publication_client);
@@ -1713,6 +1735,14 @@ async fn main() -> Result<()> {
                             | Command::ReadPostHistory { .. }
                             | Command::ReadPostVersion { .. }
                             | Command::ReadCatalogBody { .. }
+                            | Command::ReadContent { .. }
+                            | Command::ReadCatalogEntry { .. }
+                            | Command::ReadLinkTargets { .. }
+                            | Command::CatalogPage { .. }
+                            | Command::NewsPage { .. }
+                            | Command::ReadImage { .. }
+                            | Command::InspectSource { .. }
+                            | Command::PreparePostEdit { .. }
                     );
                     let result = match job.command {
                         Command::PreparePostEdit{id} => (|| -> Result<serde_json::Value> {
@@ -1738,10 +1768,14 @@ async fn main() -> Result<()> {
                         Command::SetPin{id,pinned,revision}=>engine.set_pin(&id,pinned,revision.as_deref()),
                         Command::FailCleanup{job,error}=>engine.change_retention(|g|{g.jobs.get_mut(&job).context("Cleanup unavailable")?.error=error;Ok(())}).map(|()|serde_json::json!({"ok":true})),
                         Command::NewsPage{offset,anchor,hide_read}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.news_page(offset,anchor.as_deref(),hide_read).map_err(Into::into)).and_then(|p|serde_json::to_value(p).map_err(Into::into)),
-                        Command::ReadContent{id,parent,offset}=>engine.read_content(&id,parent.as_deref(),offset),
+                        Command::ReadContent{id,parent,index,offset}=>engine.read_content(&id,parent.as_deref(),index,offset),
+                        Command::ReadCatalogEntry{id,path} => engine.with_reader(|reader| Ok(serde_json::json!(reader.entry_by_path(&id,&path)?))),
                         Command::ReadLinkTargets { id, post, paths } => engine.read_link_targets(&id, post.as_deref(), &paths),
                         Command::ReadCatalogBody{post,catalog}=>engine.catalog_body(&post,&catalog).map(|p|serde_json::json!({"path":p})),
-                        Command::CatalogPage{post,catalog,offset}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.page(&post,&catalog,offset).map_err(Into::into)).map(|p|serde_json::json!({"catalog":p.catalog,"entries":p.entries,"offset":p.offset,"total":p.total,"created_at":engine.catalog_dates(&p.catalog.id).and_then(|d|d.created_at),"updated_at":engine.catalog_dates(&p.catalog.id).map(|d|d.updated_at)})),
+                        Command::CatalogPage{post,catalog,offset}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.page(&post,&catalog,offset).map_err(Into::into)).map(|p|{
+                            let dates = engine.catalog_dates(&p.catalog.id);
+                            serde_json::json!({"catalog":p.catalog,"entries":p.entries,"offset":p.offset,"total":p.total,"created_at":dates.and_then(|d|d.created_at),"updated_at":dates.map(|d|d.updated_at)})
+                        }),
                         c=>engine.apply(c).map(|()|serde_json::json!({"ok":true})),
                     }.map_err(|e|format!("{e:#}"));
                     if !read_only {
@@ -1795,6 +1829,7 @@ async fn main() -> Result<()> {
     let mut restarting = updates.restart();
     let app = Arc::new(App {
         source_preview: source_preview::Service::new(update_isolated, preview_bootstrap),
+        post_read,
         updates: updates.clone(),
         imports: file_imports::Service::new(creation.directory())?,
         creation: creation.clone(),
@@ -1860,6 +1895,9 @@ async fn main() -> Result<()> {
         .route("/api/image", get(images::resource))
         .route("/api/events", get(events))
         .route("/api/source-preview", post(source_preview::resolve))
+        .route("/api/post-read", post(post_read::execute))
+        .route("/api/post-read/{id}", get(post_read::asset))
+        .route("/api/post-read/progress/{token}", get(post_read::progress))
         .route(
             "/api/source-preview/{token}",
             axum::routing::delete(source_preview::cancel),

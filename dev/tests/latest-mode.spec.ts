@@ -11,12 +11,14 @@ test('latest mode labels, help, draft, autosave, mobile and reload',async({page}
   await page.goto(app.url);
   await page.locator('#open-button').click();await page.locator('#magnet').fill(uri);
   await page.locator('#magnet-form button[type=submit]').click();
+  await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
   await expect(page.locator('#post-mode option')).toHaveText(labels);
   await expect(page.locator('#post-mode')).toHaveValue('current_catalog');
   await page.locator('#post-mode').selectOption('latest_recursive_mirror');
   await page.locator('#post-dialog [data-close]').click();
   await page.locator('#open-button').click();await page.locator('#magnet').fill(uri);
   await page.locator('#magnet-form button[type=submit]').click();
+  await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
   await expect(page.locator('#post-mode')).toHaveValue('latest_recursive_mirror');
   await page.locator('#post-submit').click();
   await expect(page.locator('#post-help')).toContainText('Latest recursive mirror');

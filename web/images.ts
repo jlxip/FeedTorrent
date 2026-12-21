@@ -1,4 +1,4 @@
-import {execute, assetURL,type ImageRef} from './services.js';
+import {execute,type ImageRef} from './services.js';
 import {action} from './actions.js';
 import type {ImagePreferences,Snapshot} from './types.js';
 import type {MarkdownNode} from './markdown.js';
@@ -93,9 +93,14 @@ export class ImagePanel {
     const availability=this.context.availability;
     row.abort?.abort();const abort=new AbortController();row.abort=abort;const request=++row.request;row.phase='loading';this.paint(row);
     try{
-      const result=await execute({kind:'image_inspect',resource:url},abort.signal);
+      const blob=await execute<Blob|null>({kind:'image_load',resource:url},abort.signal);
       if(!this.current()||request!==row.request)return;
-      row.phase='pending';if(result.state==='ready'){const resolved=await assetURL(url);if(!this.current()||request!==row.request){if(resolved.startsWith('blob:'))URL.revokeObjectURL(resolved);return;}if(row.asset?.startsWith('blob:'))URL.revokeObjectURL(row.asset);row.asset=resolved;this.loadImage(row,resolved);}
+      row.phase='pending';
+      if(blob){
+        if(row.asset)URL.revokeObjectURL(row.asset);
+        row.asset=URL.createObjectURL(blob);
+        this.loadImage(row,row.asset);
+      }
     }catch(e){if(!abort.signal.aborted&&this.current()&&request===row.request)row.phase='error';}
     finally{if(this.current()&&request===row.request){this.paint(row);if(row.phase==='pending'&&availability!==this.context.availability)void this.loadAttachment(row);}}
   }

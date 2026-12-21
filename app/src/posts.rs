@@ -276,6 +276,7 @@ impl PostHost {
             .take(32)
             .copied()
             .collect();
+        let mut snapshots = BTreeMap::new();
         for work in batch {
             self.scan_after = work;
             if !self.manager.work_is_current(work) {
@@ -336,7 +337,13 @@ impl PostHost {
                         }
                     } else {
                         Some((|| {
-                            let file = e.native.file_at(catalog, *index)?;
+                            if !snapshots.contains_key(catalog) {
+                                snapshots.insert(catalog.clone(), e.native.file_snapshot(catalog)?);
+                            }
+                            let file = snapshots[catalog]
+                                .get(*index)
+                                .and_then(Option::as_ref)
+                                .context("Unknown catalog file")?;
                             if file.length != *length || file.verified != file.length {
                                 bail!("Catalog item not verified")
                             }
@@ -469,7 +476,15 @@ impl PostHost {
                         self.manager.cancel(work);
                         continue;
                     }
-                    match e.stage_post(&post, &id, source, role) {
+                    let cached = (role == Role::Catalog)
+                        .then(|| e.post_read.as_ref()?.get(&id))
+                        .flatten()
+                        .filter(|catalog| {
+                            self.manager
+                                .config(&post)
+                                .is_some_and(|config| catalog.reusable(config.automatic_limit))
+                        });
+                    match e.stage_post_with_cache(&post, &id, source, role, cached.as_deref()) {
                         Ok(()) => {
                             self.pending.insert(work, Pending::Metadata { target: id });
                         }
@@ -593,7 +608,14 @@ impl Engine {
         };
         Ok(canonical)
     }
-    fn stage_post(&mut self, post: &str, id: &str, source: Source, role: Role) -> Result<()> {
+    fn stage_post_with_cache(
+        &mut self,
+        post: &str,
+        id: &str,
+        source: Source,
+        role: Role,
+        cached: Option<&crate::post_read::Catalog>,
+    ) -> Result<()> {
         let (bytes, magnet) = match source {
             Source::Magnet(uri) => (uri.into_bytes(), true),
             Source::Torrent(data) => (data, false),
@@ -604,7 +626,7 @@ impl Engine {
         if actual != id {
             bail!("Post item infohash mismatch")
         }
-        self.reserve_source(
+        self.reserve_source_with_catalog(
             bytes,
             magnet,
             Some(lifecycle::SourceOrigin::Followed { id: post.into() }),
@@ -613,8 +635,8 @@ impl Engine {
             } else {
                 "content"
             },
-            true,
-            false,
+            (true, false),
+            cached,
         )?;
         Ok(())
     }
@@ -677,7 +699,14 @@ impl Engine {
         let now = host.now();
         match command {
             Command::FollowPost { uri, config } => {
-                host.manager.follow(&uri, config, now)?;
+                let key = feedtorrent_bep::bep46::parse_magnet(&uri)?;
+                if !host
+                    .manager
+                    .followed(&feedtorrent_posts::hex(&key.target()))
+                {
+                    let cached = self.post_read.as_ref().and_then(|cache| cache.record(&uri));
+                    host.manager.follow_with_record(&uri, config, now, cached)?;
+                }
             }
             Command::ConfigurePost { id, config } => host.manager.configure(&id, config)?,
             Command::RefreshPost { id } => host.manager.refresh(&id, now)?,
@@ -903,11 +932,12 @@ mod tests {
         let built = b.build(|_| Ok(std::io::Cursor::new(b"abc"))).unwrap();
         let id = feedtorrent_posts::hex(&built.feed.infohash());
         engine
-            .stage_post(
+            .stage_post_with_cache(
                 "1111111111111111111111111111111111111111",
                 &id,
                 Source::Torrent(built.metainfo),
                 Role::Catalog,
+                None,
             )
             .unwrap();
         let registry = dir.join("transfers.json");

@@ -13,7 +13,17 @@ export class Following {
    case 'lookup':{const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet});}catch(e){error=String(e.message||e);}
     await this.call({op:'lookup',work:a.work,renewal:a.renewal||false,record,error});break;}
    case 'renew':{try{const magnet='magnet:?xs=urn:btpk:'+hex(a.record.key)+(a.record.salt.length?'&s='+hex(a.record.salt):'');const result=await network.put(a.record,magnet);await this.call({op:'renewed',work:a.work,target:result.target,acks:result.acknowledged_nodes});}catch(error){await this.call({op:'renewed',work:a.work,error:String(error.message||error)});}break;}
-   case 'stage':{const record=await transfers.add(a.source.data?new Uint8Array(a.source.data):a.source.uri,{permission:'policy',pinned:false,owner:'followed:'+a.post});if(!record.active)throw Error('Torrent is paused');const torrent=await transfers.open(record);await this.call({op:'metadata',work:a.work,data:Array.from(torrent.torrentFile),payload_enabled:record.payload_enabled});break;}
+   case 'stage':{
+    const post=a.catalog && (await this.call({op:'state'})).posts.find(post=>post.id===a.post);
+    const cached=post && this.app.reading?.reusable(a.id,post.automatic_limit);
+    const metainfo=a.source.data;
+    const record=await transfers.add(metainfo?new Uint8Array(metainfo):a.source.uri,
+      {permission:'policy',pinned:false,owner:'followed:'+a.post,readingPieces:cached?.store.pieces});
+    if(!record.active)throw Error('Torrent is paused');
+    const torrent=await transfers.open(record);
+    await this.call({op:'metadata',work:a.work,data:Array.from(torrent.torrentFile),payload_enabled:record.payload_enabled});
+    break;
+   }
    case 'approve':{const record=transfers.record(a.id),torrent=await transfers.open(record);if(!await this.call({op:'can_release',post:a.post,id:a.id})){await this.call({op:'cancel',work:a.work});break;}await transfers.enablePayload(record,torrent);await this.call({op:'approved',work:a.work});break;}
    case 'read':{const torrent=transfers.live.get(a.catalog),file=torrent?.files[a.index];if(!file)throw Error('Catalog file unavailable');
     if(file.downloaded!==file.length){await new Promise((resolve,reject)=>{const done=()=>{if(file.downloaded===file.length){cleanup();resolve();}},fail=error=>{cleanup();reject(error);},closed=()=>fail(Error('Catalog transfer stopped'));const cleanup=()=>{torrent.off('download',done);torrent.off('done',done);torrent.off('error',fail);torrent.off('close',closed);};torrent.on('download',done);torrent.on('done',done);torrent.once('error',fail);torrent.once('close',closed);done();});}

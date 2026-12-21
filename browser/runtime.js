@@ -4,6 +4,7 @@ import {Transfers} from './transfers.js';
 import {Restorations} from './restoration.js';
 import {Following} from './following.js';
 import {Network} from './network.js';
+import {PostReading} from './post-read.js';
 import {SourcePreviews} from './source-preview.js';
 import {backup,readBackup} from './backup.js';
 const uuid=()=>crypto.randomUUID().replaceAll('-','');
@@ -21,6 +22,7 @@ export class BrowserApp {
  async startOnce(deferBackground){if(this.closed)throw Error('FeedTorrent is closed');if(!isSecureContext)throw Error('FeedTorrent Web requires HTTPS or localhost');if(!navigator.locks||!navigator.storage?.getDirectory||!globalThis.RTCPeerConnection)throw Error('This browser does not support the storage and WebRTC features FeedTorrent needs');
   await this.acquireOwner();if(this.closed)throw Error('FeedTorrent is closed');
   await this.storage.call({op:'init'});const saved=await this.storage.call({op:'load'});
+   const compact=saved?.version===4&&[saved.transfers,saved.retained].some(records=>Object.values(records||{}).some(record=>record.meta||record.cachedFiles));
    this.data=migrateStorage(saved,uuid());
    if(!saved){const initial=await this.storage.wasm({op:'initial_post'});this.data.checkpoint=initial.checkpoint;this.data.initial_post=initial.id;}this.data.storage_namespace||=uuid();this.data.retained||={};await this.storage.call({op:'namespace',value:this.data.storage_namespace});
    await this.storage.wasm({op:'restore',checkpoint:this.data.checkpoint,now:Math.floor(performance.now())});
@@ -29,11 +31,13 @@ export class BrowserApp {
    const dirty=!this.data.checkpoint||await this.storage.wasm({op:'dirty'});
    const checkpoint=dirty?await this.storage.wasm({op:'checkpoint'}):this.data.checkpoint;
    const next={version:4,application:loaded.checkpoint??this.data.application,checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,initial_post:this.data.initial_post||null};
-   if(saved?.version!==4||!saved.storage_namespace||!saved.retained||loaded.checkpoint!==null||checkpoint!==saved.checkpoint)
+   if(compact||saved?.version!==4||!saved.storage_namespace||!saved.retained||loaded.checkpoint!==null||checkpoint!==saved.checkpoint)
     await this.storage.call({op:'save',state:next});
    this.data=next;
-   await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);this.previews=new SourcePreviews(this.storage,this.network,()=>this.domain.settings);
-   this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options));this.following=new Following(this);this.restorations=new Restorations(this);
+   await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);
+   this.reading=new PostReading(this.storage,this.network,()=>this.domain.settings);
+   this.previews=new SourcePreviews(this.storage,()=>this.domain.settings,this.reading);
+   this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options),id=>this.reading.metainfo(id));this.following=new Following(this);this.restorations=new Restorations(this);
    await this.pruneSources();
    this.transfers.restore();
    if(!deferBackground)this.startBackground();
@@ -64,7 +68,7 @@ export class BrowserApp {
  }
  core(request,extra){return this.serializeCore(()=>this.transition(request,extra));}
  reconcile(){return this.serializeCore(async()=>{await this.storage.wasm({op:'app_sync_posts',now:Math.floor(performance.now()),wall:Date.now()});await this.following.flush();const candidate=await this.storage.wasm({op:'app_reconcile',transfers:this.transferViews(),now:Date.now(),skip_unchanged:true});if(!candidate)return;await this.persistCandidate(candidate);});}
- async reserveSource(options){let catalog_reference=false,catalog_available=false;if(options.origin?.kind==='catalog'){await this.resources({type:'reference',parent:options.origin.parent,id:options.id});catalog_reference=true;catalog_available=!!this.data.transfers[options.origin.parent];}
+ async reserveSource(options){let catalog_reference=false,catalog_available=false;if(options.origin?.kind==='catalog'){await this.resources({type:'reference',parent:options.origin.parent,id:options.id,index:options.origin.index});catalog_reference=true;catalog_available=!!this.data.transfers[options.origin.parent];}
   return this.serializeCore(async()=>{const candidate=await this.storage.wasm({op:'app_source_prepare',...options,catalog_reference,catalog_available});await this.persistCandidate(candidate);});
  }
  async scanCatalogs(){
@@ -82,10 +86,23 @@ export class BrowserApp {
  events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);return target;}
  async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
  async snapshot(){await this.following.refreshAuthorizations();const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
- async resources(query){const data={};for(;;){const result=await this.storage.wasm({op:'app_query',query,data,transfers:this.transferViews()});if(!result.needs.length)return result.value;
-   for(const need of result.needs){const key=need.kind==='metainfo'?`meta/${need.id}`:`file/${need.id}/${need.index}`;if(data[key])throw Error('Resource query did not converge');try{let bytes;if(need.kind==='metainfo'){const record=this.transfers.record(need.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');bytes=record.metainfo;}else bytes=await this.transfers.bytes(need.id,need.index,need.limit);data[key]={bytes:Array.from(bytes),error:null};}catch(error){data[key]={bytes:null,error:String(error.message||error)};}}
+ async resources(query){
+  const data={},transfers=this.transferViews();
+  let candidate;
+  for(;;){const result=await this.storage.wasm({op:'app_query',query,data,transfers});if(!result.needs.length)return result.value;
+   for(const need of result.needs){const key=need.kind==='metainfo'?`meta/${need.id}`:`file/${need.id}/${need.index}`;if(data[key])throw Error('Resource query did not converge');
+    if(need.kind==='file'&&need.id===query.parent){
+     if(candidate)delete data[candidate];
+     candidate=key;
+    }
+    try{let bytes;if(need.kind==='metainfo'){const record=this.transfers.record(need.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');bytes=record.metainfo;}else bytes=await this.transfers.bytes(need.id,need.index,need.limit);data[key]={bytes:Array.from(bytes),error:null};}catch(error){data[key]={bytes:null,error:String(error.message||error)};}}
   }}
  async execute(operation,signal){if(signal?.aborted)throw signal.reason;
+  if(operation.kind==='post_read'){
+   if(this.closed)throw Error('FeedTorrent is closed');
+   const request=operation.request;
+   return request.type==='load'?this.reading.load(request,signal,operation.progress):this.reading.get(request.id).query(request.query,signal);
+  }
   if(operation.kind==='source_preview'){if(this.closed)throw Error('FeedTorrent is closed');return this.previews.resolve(operation.uri,signal);}
   if(operation.kind==='command' && operation.command.type==='recover_profile'){
     return this.recoverProfile(signal);
@@ -100,7 +117,7 @@ export class BrowserApp {
    case 'import_cancel':return this.fileImport([operation.id],{method:'DELETE'});
    case 'backup_prepare':{const manifest=await this.storage.wasm({op:'app_backup',full:operation.full});this.exports||=new Map();const token=uuid();this.exports.set(token,backup(manifest));return {token};}
    case 'backup_import':return this.importBackup(operation.file,operation.password);
-   case 'image_inspect':return this.image(operation.resource,true);
+   case 'image_load':return this.image(operation.resource,true);
    default:throw Error('Unsupported application operation');
   }};const result=this.commands.catch(()=>{}).then(work);this.commands=result.then(()=>{},()=>{});return result;
  }
@@ -109,6 +126,7 @@ export class BrowserApp {
   case 'torrent':{const record=this.transfers.record(resource.id);if(!record.metainfo)throw Error('Waiting for torrent metadata');blob=new Blob([record.metainfo],{type:'application/x-bittorrent'});break;}
   case 'backup':blob=this.exports?.get(resource.token);if(!blob)throw Error('Backup expired; prepare it again');this.exports.delete(resource.token);break;
   case 'image':blob=await this.image(resource,false);break;
+  case 'post_read_file':blob=this.reading.get(resource.id).file(resource.index);break;
   default:throw Error('Unsupported resource');
  }return blob;}
  async asset(resource){return URL.createObjectURL(await this.resource(resource));}
@@ -120,13 +138,19 @@ export class BrowserApp {
   case 'add_torrent':return {id:(await this.transfers.add(new Uint8Array(c.data),{origin:c.origin})).id};
   case 'pause':await f.call({op:'suppress',id:c.id});await this.transfers.pause(c.id);break;
   case 'resume':case 'approve_transfer':await f.call({op:'approve',id:c.id});await this.transfers.resume(c.id);break;
-  case 'follow_post':{const id=await f.call({op:'follow',uri:c.uri,config:c.config});await f.flush();await this.reconcile();await f.pump();return {id};}
+  case 'follow_post':{
+   const source=await this.storage.wasm({op:'inspect',uri:c.uri});
+   if(source.kind!=='post')throw Error('Invalid post magnet');
+   const id=await f.call({op:'follow',uri:source.magnet,config:c.config,record:this.reading.record(source.magnet)});
+   await f.flush();await this.reconcile();await f.pump();return {id};
+  }
   case 'configure_post':await f.call({op:'configure',id:c.id,config:c.config});break;
   case 'unfollow_post':await f.call({op:'unfollow',id:c.id});break;
   case 'refresh_post':await f.call({op:'refresh',id:c.id});break;
   case 'open_catalog':await f.call({op:'open_catalog',post:c.post,id:c.id});break;
   case 'download_entry':{const id=await f.call({op:'download',post:c.post,catalog:c.catalog,index:c.index});await f.pump();return {id};}
   case 'catalog_page':return {...await f.call({op:'page',post:c.post,catalog:c.catalog,offset:c.offset}),...await this.resources({type:'dates',id:c.catalog})};
+  case 'read_catalog_entry':return this.resources({type:'entry',id:c.id,path:c.path});
   case 'read_link_targets':{
     if(c.post)return f.call({op:'link_targets',post:c.post,catalog:c.id,paths:c.paths});
     const targets=Object.create(null);
@@ -137,11 +161,14 @@ export class BrowserApp {
     return targets;
   }
   case 'read_catalog_body':return {body:(await this.resources({type:'body',id:c.catalog})).body};
-  case 'read_content':return this.resources({type:'content',id:c.id,offset:c.offset||0,parent:c.parent||null});
+  case 'read_content':return this.resources({type:'content',id:c.id,index:c.index,offset:c.offset||0,parent:c.parent||null});
   case 'read_post_version':return f.call({op:'version',post:c.post,catalog:c.catalog,sequence:c.sequence});
   case 'read_post_history':return this.resources({type:'history',post_kind:c.post_kind,id:c.id});
   case 'news_page':return f.call({op:'news',offset:c.offset,anchor:c.anchor,hide_read:c.hide_read});
-  case 'mark_catalog_read':if(c.sequence!==null)await f.call({op:'mark_read',post:c.post,sequence:c.sequence});break;
+  case 'mark_catalog_read':
+   await f.call({op:'mark_read',post:c.post,catalog:c.catalog,sequence:c.sequence});
+   await f.flush();
+   return {ok:true};
   case 'read_peers':{const torrent=this.transfers.live.get(c.id);return {id:c.id,peers:(torrent?.wires||[]).map(w=>({address:w.remoteAddress||'WebRTC',port:w.remotePort||0,connected:true,down:w.downloadSpeed?.()||0,up:w.uploadSpeed?.()||0,country:null}))};}
   case 'reveal':if(c.file===null)throw Error('Choose a file in Contents to download it');await this.download(await this.transfers.file(c.id,c.file),this.transfers.view(this.transfers.record(c.id)).files[c.file].name.split('/').at(-1));return {ok:true};
   case 'reveal_entry':await this.download(await this.transfers.file(c.catalog,c.index),this.transfers.view(this.transfers.record(c.catalog)).files[c.index].name.split('/').at(-1));return {ok:true};
@@ -233,21 +260,50 @@ export class BrowserApp {
   }const index=Number(parts[1]);if(!Number.isInteger(index)||!task.files[index]||!(init.body instanceof Blob)||init.body.size!==task.files[index].size)throw Error('Import size mismatch');if(task.cancelled)throw Error('Import cancelled');const source='sources/'+uuid();await this.storage.call({op:'source',name:source,file:init.body,signal:init.signal});task.sources[index]=source;return {ok:true};
  }
  async importBackup(file,password){if(this.jobs.size||this.imports.size||this.creating.size)throw Error('Wait for active operations before importing keys');try{const manifest=await readBackup(file);const result=await this.core(null,{manifest,password});await this.reconcile();this.restorations.pump();return result;}finally{password='';}}
- async image(resource,inspect){const {context,id,path}=resource;await this.storage.wasm({op:'image_mime',path,data:[]});let blob;
-  if(context==='torrent'){const source=await this.storage.wasm({op:'image_torrent_source',id,path,transfers:this.transferViews()});if(source.state==='pending'){if(inspect)return {state:'pending'};throw Error('Image is not downloaded and verified');}blob=await this.transfers.file(id,source.index);const record=this.transfers.record(id),meta=record.meta||await this.storage.wasm({op:'inspect_torrent',data:Array.from(record.metainfo)});if(meta.catalog)await this.storage.wasm({op:'image_verify',path,info:meta.info,data:Array.from(new Uint8Array(await blob.arrayBuffer()))});}
-  else if(context==='own'){const file=await this.storage.wasm({op:'app_image_source',id,path,page:resource.page,revision:resource.revision});blob=await this.storage.call({op:'source_blob',name:file.source});if(blob.size!==file.length)throw Error('Image attachment changed');}else throw Error('Invalid image context');
-  const mime=await this.storage.wasm({op:'image_mime',path,data:Array.from(new Uint8Array(await blob.slice(0,512).arrayBuffer()))});if(!mime)throw Error('Unsupported image format');if(inspect)return {state:'ready'};return new Blob([blob],{type:mime});
+ async image(resource,allowPending){
+  const {context,id,path}=resource;
+  let blob,metainfo;
+  if(context==='post_read'){
+   const catalog=this.reading.get(id);
+   const source=await catalog.query({type:'image',path});
+   if(!source)throw Error('Image attachment unavailable');
+   blob=catalog.file(source[0]);
+   metainfo=catalog.metainfo;
+  }else if(context==='torrent'){
+   const source=await this.storage.wasm({op:'image_torrent_source',id,path,transfers:this.transferViews()});
+   if(source.state==='pending'){
+    if(allowPending)return null;
+    throw Error('Image is not downloaded and verified');
+   }
+   blob=await this.transfers.file(id,source.index);
+   const record=this.transfers.record(id);
+   if(record.meta?.catalog||record.kind==='catalog')metainfo=record.metainfo;
+  }else if(context==='own'){
+   const file=await this.storage.wasm({op:'app_image_source',id,path,page:resource.page,revision:resource.revision});
+   blob=await this.storage.call({op:'source_blob',name:file.source});
+   if(blob.size!==file.length)throw Error('Image attachment changed');
+  }else throw Error('Invalid image context');
+  const mime=await this.storage.wasm({op:'image_mime',path,data:Array.from(new Uint8Array(await blob.slice(0,512).arrayBuffer()))});
+  if(!mime)throw Error('Unsupported image format');
+  if(metainfo){
+   const expected=await this.storage.wasm({op:'image_hash',id,path,length:blob.size,metainfo:Array.from(metainfo)});
+   if(expected){
+    const hash=new Uint8Array(await crypto.subtle.digest('SHA-1',await blob.arrayBuffer()));
+    if(!hash.every((byte,i)=>expected[i]===byte))throw Error('Image attachment SHA-1 mismatch');
+   }
+  }
+  return blob.slice(0,blob.size,mime);
  }
  async download(blob,name){const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
  async storageStatus(){return navigator.storage.estimate();}
  close({retainOwner=false}={}){this.retainOwner||=retainOwner;if(this.closing)return this.closing;this.closed=true;
   // Fence the Worker before awaiting any producer. Its close message drains prior I/O.
-  const storage=this.storage.close();storage.catch(()=>{});this.network?.close();this.previews?.close();if(this.following)this.following.stopped=true;
+  const storage=this.storage.close();storage.catch(()=>{});this.network?.close();this.previews?.close();this.reading?.close();if(this.following)this.following.stopped=true;
   this.closing=(async()=>{try{
    await this.starting?.catch(()=>{});
    clearInterval(this.timer);clearTimeout(this.emitTimer);removeEventListener('online',this.recover);removeEventListener('pageshow',this.recover);document.removeEventListener('visibilitychange',this.recover);this.streams.clear();
    if(this.following)this.following.stopped=true;this.network?.close();for(const task of this.imports.values())task.cancelled=true;this.imports.clear();for(const task of this.creating.values())task.canceled=true;
-   await Promise.all([this.previews?.close(),this.transfers?.close()]);
+   await Promise.all([this.previews?.close(),this.transfers?.close(),this.reading?.close()]);
    await Promise.allSettled([...this.creating.values()].map(task=>task.promise));await Promise.allSettled([...this.jobs.values(),...this.restorations?.running.values()||[]]);
    await this.commands.catch(()=>{});await this.coreCommands.catch(()=>{});await this.saving.catch(()=>{});await storage;
   }finally{if(!this.retainOwner){this.release?.();await this.lock;}}})();return this.closing;

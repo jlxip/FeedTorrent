@@ -84,6 +84,72 @@ test('catalog child checksums use authenticated item descriptors and preserve ne
 });
 
 
+test('concurrent catalog readers share metadata, cancel independently and charge each hash once',async()=>{
+ const child=torrent('a.bin',Buffer.from('x'));
+ const hashOf=bytes=>createHash('sha1').update(bytes).digest();
+ const root=Buffer.from(bencode.encode({info:{name:'root','piece length':16384,pieces:hashOf(child),bep49:{},
+  files:[{path:['a.torrent'],length:child.length,sha1:hashOf(child)}]}}));
+ const hash=await metadataInfoHash(root);
+ let reads=0,metadata=0,release,started;
+ const gate=new Promise(resolve=>{release=resolve;}),reading=new Promise(resolve=>{started=resolve;});
+ const io={async call(op,args,signal){
+  if(op==='metadata'){if(args.infoHash===hash)return root;metadata++;return child;}
+  if(op==='read'){reads++;started();await gate;signal.throwIfAborted();return child;}
+ }};
+ const client=await createClient({io,sources:{gateways:[],trackers:[]},protocol:{verify:verifier}});
+ try {
+  const snapshot=await client.openPublication({infoHash:hash});
+  const controller=new AbortController();
+  const first=snapshot.entries({signal:controller.signal});
+  await reading;
+  const second=snapshot.entries(),third=snapshot.entries();
+  controller.abort();
+  await assert.rejects(first,{name:'AbortError'});
+  release();
+  const [a,b]=await Promise.all([second,third]);
+  assert.equal(a,b);
+  assert.equal(a[0].id,'a.torrent/a.bin');
+  assert.equal(reads,1);
+  assert.equal(metadata,1);
+  assert.equal(snapshot.metadataBytes,root.length+child.length);
+  assert.equal(snapshot.pending.size,0);
+ } finally {release();await client.close();}
+});
+
+test('the last canceled catalog reader stops transport and an immediate retry starts fresh',async()=>{
+ const child=torrent('a.bin',Buffer.from('x'));
+ const digest=createHash('sha1').update(child).digest();
+ const root=Buffer.from(bencode.encode({info:{name:'root','piece length':16384,pieces:digest,bep49:{},
+  files:[{path:['a.torrent'],length:child.length,sha1:digest}]}}));
+ const hash=await metadataInfoHash(root);
+ let started,reads=0,stops=0;
+ const active=new Promise(resolve=>{started=resolve;});
+ const io={async call(op,args,signal){
+  if(op==='metadata')return args.infoHash===hash?root:child;
+  if(op==='read'&&++reads===1){
+   started();
+   return new Promise((_,reject)=>signal.addEventListener('abort',()=>{stops++;reject(signal.reason);},{once:true}));
+  }
+  if(op==='read')return child;
+ }};
+ const client=await createClient({io,sources:{gateways:[],trackers:[]},protocol:{verify:verifier}});
+ try{
+  const snapshot=await client.openPublication({infoHash:hash});
+  const a=new AbortController(),b=new AbortController();
+  const first=assert.rejects(snapshot.entries({signal:a.signal}),{name:'AbortError'});
+  const second=assert.rejects(snapshot.entries({signal:b.signal}),{name:'AbortError'});
+  await active;
+  a.abort();assert.equal(stops,0);
+  b.abort();assert.equal(stops,1);
+  const retry=snapshot.entries();
+  await Promise.all([first,second]);
+  assert.equal((await retry)[0].id,'a.torrent/a.bin');
+  assert.equal(reads,2);
+  assert.equal(snapshot.metadataBytes,root.length+child.length);
+  assert.equal(snapshot.pending.size,0);
+ }finally{await client.close();}
+});
+
 test('BEP46 catalog sources accept canonical omitted empty salt and reject duplicate identities',()=>{
  verifyCatalogSource('magnet:?xs=urn:btpk:'+key,{key,salt:''});
  verifyCatalogSource('magnet:?xs=urn:btpk:'+key+'&s=',{key,salt:''});

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <libtorrent/alert_types.hpp>
+#include <optional>
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/aux_/generate_peer_id.hpp>
 #include <libtorrent/aux_/session_settings.hpp>
@@ -646,7 +647,8 @@ std::unique_ptr<Session> new_session(rust::Str d, std::uint16_t p, rust::Str b,
   return std::make_unique<Session>(d, p, b, i, v6);
 }
 void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
-                  bool magnet, rust::Str path, bool active, bool restore, bool held) {
+                  bool magnet, rust::Str path, bool active, bool restore, bool held,
+                  rust::Slice<const std::uint8_t> metainfo) {
   std::string uri(reinterpret_cast<char const *>(bytes.data()), bytes.size());
   auto p = magnet ? magnet_params(uri) : torrent_params(bytes);
   auto key = str(id);
@@ -654,6 +656,12 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     throw std::runtime_error("Infohash mismatch");
   if (impl->handles.count(key))
     throw std::runtime_error("Transfer already exists");
+  if (magnet && !metainfo.empty()) {
+    auto cached = torrent_params(metainfo);
+    if (hash(cached.info_hashes) != key)
+      throw std::runtime_error("Cached metadata infohash mismatch");
+    p.ti = std::move(cached.ti);
+  }
   if (restore) {
     try {
       auto data = read(fs::path(str(path)).parent_path() / (key + ".resume"));
@@ -1202,23 +1210,39 @@ NativeDescription Session::description(rust::Str id) const {
   out.has_creation_date = date.first; out.creation_date = date.second;
   return out;
 }
-NativeFile Session::file_at(rust::Str id,std::uint32_t index) const {
-  if (impl->stopped) throw std::runtime_error("Backend closed");
-  auto it=impl->handles.find(str(id));
-  if(it==impl->handles.end()) throw std::runtime_error("Unknown transfer");
-  auto ti=it->second.torrent_file();
-  if(!ti || index>=std::uint32_t(ti->layout().num_files())) throw std::runtime_error("Unknown file index");
+static rust::Vec<NativeFile> read_files(lt::torrent_handle const& handle, std::optional<std::uint32_t> index) {
+  auto ti = handle.torrent_file();
+  if (!ti || (index && *index >= std::uint32_t(ti->layout().num_files())))
+    throw std::runtime_error("Unknown file index");
   std::vector<std::int64_t> progress;
-  it->second.file_progress(progress,lt::torrent_handle::piece_granularity);
-  auto i=lt::file_index_t(static_cast<int>(index));
-  NativeFile out;
-  out.padding=ti->layout().pad_file_at(i);
-  out.name=ti->layout().file_path(i);
-  out.length=std::uint64_t(ti->layout().file_size(i));
-  auto status=it->second.status();
-  const bool checking=status.state==lt::torrent_status::checking_files || status.state==lt::torrent_status::checking_resume_data;
-  out.verified=checking?0:std::uint64_t(std::max<std::int64_t>(progress.at(index),0));
-  return out;
+  handle.file_progress(progress, lt::torrent_handle::piece_granularity);
+  auto status = handle.status();
+  const bool checking = status.state == lt::torrent_status::checking_files ||
+                        status.state == lt::torrent_status::checking_resume_data;
+  rust::Vec<NativeFile> files;
+  auto const& layout = ti->layout();
+  int start = index ? int(*index) : 0;
+  int end = index ? start + 1 : layout.num_files();
+  files.reserve(end - start);
+  for (int n = start; n < end; ++n) {
+    auto i = lt::file_index_t(n);
+    NativeFile out;
+    out.padding = layout.pad_file_at(i);
+    out.name = layout.file_path(i);
+    out.length = std::uint64_t(layout.file_size(i));
+    out.verified = checking ? 0 : std::uint64_t(std::max<std::int64_t>(progress.at(n), 0));
+    files.push_back(std::move(out));
+  }
+  return files;
+}
+rust::Vec<NativeFile> Session::file_snapshot(rust::Str id) const {
+  if (impl->stopped) throw std::runtime_error("Backend closed");
+  return read_files(impl->handle(id), std::nullopt);
+}
+NativeFile Session::file_at(rust::Str id, std::uint32_t index) const {
+  if (impl->stopped) throw std::runtime_error("Backend closed");
+  auto files = read_files(impl->handle(id), index);
+  return std::move(files[0]);
 }
 void Session::allow_download(rust::Str id) {
   if (impl->external_guard.count(str(id))) throw std::runtime_error("External originals are read-only; recreate this torrent to change its content");

@@ -42,6 +42,22 @@ impl LibtorrentBackend {
     pub fn description(&self, id: &str) -> Result<TorrentDescription> {
         self.session.description(id).map(convert).map_err(error)
     }
+    pub fn file_snapshot(&self, id: &str) -> Result<Vec<Option<BackendFile>>> {
+        Ok(self
+            .session
+            .file_snapshot(id)
+            .map_err(error)?
+            .into_iter()
+            .map(|f| {
+                (!f.padding).then_some(BackendFile {
+                    name: f.name,
+                    length: f.length,
+                    verified: f.verified,
+                })
+            })
+            .collect())
+    }
+
     pub fn file_at(&self, id: &str, index: usize) -> Result<BackendFile> {
         let index = u32::try_from(index).map_err(error)?;
         let f = self.session.file_at(id, index).map_err(error)?;
@@ -65,13 +81,30 @@ impl LibtorrentBackend {
     /// Metadata may be fetched, but no payload pieces are requested until the host
     /// explicitly allows them. This hold survives native metadata/error callbacks.
     pub fn stage(&mut self, t: AddTransfer<'_>) -> Result<()> {
+        self.add_with_metadata(t, true, &[])
+    }
+    pub fn add_with_metadata(
+        &mut self,
+        t: AddTransfer<'_>,
+        held: bool,
+        metainfo: &[u8],
+    ) -> Result<()> {
         let (bytes, magnet) = match t.source {
             TorrentSource::Magnet(uri) => (uri.as_bytes(), true),
             TorrentSource::Torrent(b) => (b, false),
         };
         self.session
             .pin_mut()
-            .add(t.id, bytes, magnet, t.save_path, t.active, t.restore, true)
+            .add(
+                t.id,
+                bytes,
+                magnet,
+                t.save_path,
+                t.active,
+                t.restore,
+                held,
+                metainfo,
+            )
             .map_err(error)
     }
     pub fn allow_download(&mut self, id: &str) -> Result<()> {

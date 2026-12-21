@@ -8,25 +8,30 @@ pub const MAX_METADATA: usize = 8 * 1024 * 1024;
 pub struct Target {
     pub uri: String,
     pub id: String,
+    pub sequence: Option<String>,
 }
 pub fn target(uri: &str, record: Option<MutableRecord>) -> Result<Target> {
     if uri.len() > 16384 {
         bail!("Magnet exceeds limit");
     }
-    let (uri, id) = if let Ok(key) = bep46::parse_magnet(uri) {
+    let (uri, id, sequence) = if let Ok(key) = bep46::parse_magnet(uri) {
         let pointer =
             bep46::TorrentPointer::from_record(&key, record.context("Post unavailable")?)?;
         let id = hex(&pointer.infohash());
-        (format!("magnet:?xt=urn:btih:{id}"), id)
+        (
+            format!("magnet:?xt=urn:btih:{id}"),
+            id,
+            Some(pointer.record().sequence().to_string()),
+        )
     } else {
         let uri = feedtorrent_bep::normalize_magnet_input(uri)?;
         let link = bep49::TorrentLink::parse(&uri)?;
         let id = hex(&link.infohash());
-        (uri, id)
+        (uri, id, None)
     };
-    Ok(Target { uri, id })
+    Ok(Target { uri, id, sequence })
 }
-pub fn title(uri: &str, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+pub fn metadata(uri: &str, id: &str, bytes: &[u8]) -> Result<serde_json::Value> {
     if bytes.len() > MAX_METADATA {
         bail!("Torrent metadata exceeds 8 MiB");
     }
@@ -47,6 +52,11 @@ pub fn title(uri: &str, id: &str, bytes: &[u8]) -> Result<Option<String>> {
             }
         }
     }
+    Ok(meta)
+}
+
+pub fn title(uri: &str, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+    let meta = metadata(uri, id, bytes)?;
     Ok(meta["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())

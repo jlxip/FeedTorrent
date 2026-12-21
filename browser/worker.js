@@ -68,44 +68,74 @@ async function prepareTorrent(v){const meta=call({op:'inspect_torrent',data:Arra
  if(used){const h=await handle(`pieces/${meta.id}/${index}`,true);h.truncate(used);if(h.write(piece.subarray(0,used),{at:0})!==used)throw Error('Browser storage write was incomplete');h.flush();}
  return meta;
 }
-async function verifiedPiece(meta,index){
+const layouts=new Map();
+function layout({id,metainfo}){
+ if(!metainfo)return layouts.get(id);
+ const bytes=metainfo instanceof Uint8Array?metainfo:Uint8Array.from(metainfo);
+ const meta=call({op:'inspect_torrent',data:Array.from(bytes)});
+ if(id&&meta.id!==id)throw Error('Torrent identity mismatch');
+ const {pieces_offset,piece_count}=meta;
+ const hashes=bytes.subarray(pieces_offset,pieces_offset+20*piece_count);
+ if(hashes.length!==20*piece_count)throw Error('Invalid piece hashes');
+ let offset=0;
+ const offsets=meta.entries.map(entry=>{const start=offset;offset+=entry.length;return start;});
+ const value={meta,hashes,offsets};
+ layouts.delete(meta.id);
+ layouts.set(meta.id,value);
+ if(layouts.size>4)layouts.delete(layouts.keys().next().value);
+ return value;
+}
+function checkedFiles(meta,pieces){
+ return {meta:{id:meta.id,total:meta.total,catalog:meta.catalog},files:call({op:'verified_files',meta,pieces})};
+}
+async function verifiedPiece({meta,hashes},index){
  const size=Math.min(meta.piece_length,meta.total-index*meta.piece_length);if(size<0)throw Error('Invalid piece range');
  const h=await handle(`pieces/${meta.id}/${index}`),bytes=new Uint8Array(size);if(h.getSize()!==size||h.read(bytes,{at:0})!==size)throw Error('Piece is incomplete');
- const hash=new Uint8Array(await crypto.subtle.digest('SHA-1',bytes));if(!hash.every((byte,j)=>byte===meta.pieces[index*20+j]))throw Error('Piece verification failed');return bytes;
+ const hash=new Uint8Array(await crypto.subtle.digest('SHA-1',bytes));if(!hash.every((byte,j)=>byte===hashes[index*20+j]))throw Error('Piece verification failed');return bytes;
 }
 async function pieceAvailable(meta,index){
  try{await verifiedPiece(meta,index);return true;}catch{return false;}
 }
-async function cached(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),pieces=[];for(let i=0;i<meta.pieces.length/20;i++)pieces.push(await pieceAvailable(meta,i));
- return call({op:'verified_files',meta,pieces});
+async function cached(v){
+ const data=layout(v),pieces=[];
+ for(let i=0;i<data.meta.piece_count;i++)pieces.push(await pieceAvailable(data,i));
+ return checkedFiles(data.meta,pieces);
 }
 async function cachedStep({id,metainfo}){
- if(metainfo){
-  const meta=call({op:'inspect_torrent',data:Array.from(metainfo)});
-  if(meta.id!==id)throw Error('Torrent identity mismatch');
-  cacheCheck={meta,pieces:[]};
- }
+ if(metainfo)cacheCheck={...layout({id,metainfo}),pieces:[]};
  if(cacheCheck?.meta.id!==id)throw Error('Missing cache verification');
  const {meta,pieces}=cacheCheck;
- const count=meta.pieces.length/20;
+ const count=meta.piece_count;
  const end=Math.min(pieces.length+16,count);
  // Return to the RPC queue regularly so the Feed can query the same worker.
  const deadline=performance.now()+12;
  while(pieces.length<end){
-  pieces.push(await pieceAvailable(meta,pieces.length));
+  pieces.push(await pieceAvailable(cacheCheck,pieces.length));
   if(performance.now()>=deadline)break;
  }
  if(pieces.length<count)return null;
  cacheCheck=undefined;
- return {meta,files:call({op:'verified_files',meta,pieces})};
+ return checkedFiles(meta,pieces);
 }
-async function readCached(v){const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),file=meta.entries[v.index];if(!file)throw Error('File unavailable');if(v.limit!==undefined&&file.length>v.limit)throw Error('Content metadata exceeds limit');
- const offset=meta.entries.slice(0,v.index).reduce((sum,f)=>sum+f.length,0),end=offset+file.length,parts=[];
- for(let piece=Math.floor(offset/meta.piece_length);piece*meta.piece_length<end;piece++){const bytes=await verifiedPiece(meta,piece),start=piece*meta.piece_length;parts.push(bytes.slice(Math.max(0,offset-start),Math.min(bytes.length,end-start)));}return new Blob(parts);
+async function readCached(v){
+ const data=layout(v);
+ if(!data)return null;
+ const {meta}=data,file=meta.entries[v.index];
+ if(!file)throw Error('File unavailable');
+ if((v.asBytes&&!Number.isSafeInteger(v.limit))||(v.limit!==undefined&&file.length>v.limit))throw Error('Content metadata exceeds limit');
+ const offset=data.offsets[v.index],end=offset+file.length,parts=[];
+ const output=v.asBytes?new Uint8Array(file.length):null;
+ for(let piece=Math.floor(offset/meta.piece_length);piece*meta.piece_length<end;piece++){
+  const bytes=await verifiedPiece(data,piece),start=piece*meta.piece_length;
+  const part=bytes.subarray(Math.max(0,offset-start),Math.min(bytes.length,end-start));
+  if(output)output.set(part,Math.max(0,start-offset));
+  else parts.push(part);
+ }
+ return output??new Blob(parts);
 }
 async function command(v){if(v.op==='init')return init();
  switch(v.op){
- case 'namespace':if(!/^[a-f0-9]{32}$/.test(v.value))throw Error('Invalid storage identity');cacheCheck=undefined;closeAll();root=await originRoot.getDirectoryHandle('feedtorrent-'+v.value,{create:true});return true;
+ case 'namespace':if(!/^[a-f0-9]{32}$/.test(v.value))throw Error('Invalid storage identity');cacheCheck=undefined;layouts.clear();closeAll();root=await originRoot.getDirectoryHandle('feedtorrent-'+v.value,{create:true});return true;
  case 'load':return transaction('readonly',(store,done)=>{const req=store.openCursor('app');req.onsuccess=()=>{const row=req.result;if(!row)done(null);else if(!row.value||typeof row.value!=='object'||Array.isArray(row.value))store.transaction.abort();else done(row.value);};});
  case 'save':return transaction('readwrite',store=>store.put(v.state,'app'));
  case 'wasm':{
@@ -122,11 +152,11 @@ async function command(v){if(v.op==='init')return init();
  case 'source_read':{const h=await handle(safe(v.name)),bytes=new Uint8Array(v.length);if(h.read(bytes,{at:v.offset})!==bytes.length)throw Error('Source file is incomplete');return bytes;}
  case 'restore_sources':{
   if(!/^[a-f0-9]{40}$/.test(v.owner))throw Error('Invalid restoration owner');
-  const meta=call({op:'inspect_torrent',data:Array.from(v.metainfo)}),files=[];let offset=0;
+  const data=layout(v),{meta}=data,files=[];let offset=0;
   for(const entry of meta.entries){
    if(!entry.padding){const name=`sources/restored-${v.owner}-${meta.id}-${entry.index}`;(await handle(name,true)).truncate(0);let written=0;
     for(let piece=Math.floor(offset/meta.piece_length);piece*meta.piece_length<offset+entry.length;piece++){
-     const bytes=await verifiedPiece(meta,piece),start=piece*meta.piece_length,part=bytes.subarray(Math.max(0,offset-start),Math.min(bytes.length,offset+entry.length-start));
+     const bytes=await verifiedPiece(data,piece),start=piece*meta.piece_length,part=bytes.subarray(Math.max(0,offset-start),Math.min(bytes.length,offset+entry.length-start));
      if((await handle(name)).write(part,{at:written})!==part.length)throw Error('Browser storage write was incomplete');written+=part.length;
     }
     (await handle(name)).flush();files.push({path:entry.path,source:name,length:entry.length,modified:'browser'});
@@ -140,10 +170,19 @@ async function command(v){if(v.op==='init')return init();
  case 'cached_step':return cachedStep(v);
  case 'cancel_cached':if(cacheCheck?.meta.id===v.id)cacheCheck=undefined;return true;
  case 'read_cached':return readCached(v);
- case 'delete':{const prefix=`pieces/${v.hash}/`;for(const [path,h]of handles)if(path.startsWith(prefix)){h.close();handles.delete(path);}const dir=await directory('pieces');try{await dir.removeEntry(v.hash,{recursive:true});}catch(error){if(error.name!=='NotFoundError')throw error;}return true;}
+ case 'delete':{layouts.delete(v.hash);const prefix=`pieces/${v.hash}/`;for(const [path,h]of handles)if(path.startsWith(prefix)){h.close();handles.delete(path);}const dir=await directory('pieces');try{await dir.removeEntry(v.hash,{recursive:true});}catch(error){if(error.name!=='NotFoundError')throw error;}return true;}
  case 'prune_sources':{closeAll();const dir=await directory('sources');for await(const [name] of dir.entries())if(!v.keep.includes('sources/'+name))await dir.removeEntry(name);return true;}
- case 'close':cacheCheck=undefined;closeAll();db?.close();return true;
+ case 'close':cacheCheck=undefined;layouts.clear();closeAll();db?.close();return true;
  default:throw Error('Unknown storage operation');
  }
 }
-self.onmessage=({data:{id,value}})=>{queue=queue.catch(()=>{}).then(async()=>{try{self.postMessage({id,value:await command(value)});}catch(error){self.postMessage({id,error:error.name==='QuotaExceededError'?'Not enough browser storage. Free space and retry.':String(error.message||error)});}});};
+self.onmessage=({data:{id,value}})=>{
+ queue=queue.catch(()=>{}).then(async()=>{
+  try{
+   const result=await command(value);
+   // These reads allocate an independent buffer. Never detach cached metadata.
+   const transfer=(value.op==='get'||value.op==='source_read'||value.op==='read_cached')&&result instanceof Uint8Array;
+   self.postMessage({id,value:result},transfer?[result.buffer]:[]);
+  }catch(error){self.postMessage({id,error:error.name==='QuotaExceededError'?'Not enough browser storage. Free space and retry.':String(error.message||error)});}
+ });
+};

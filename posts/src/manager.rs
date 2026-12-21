@@ -74,6 +74,8 @@ struct Runtime {
 #[derive(Clone)]
 pub struct PostManager {
     state: Checkpoint,
+    pending_news: BTreeSet<String>,
+    stamp_news: bool,
     renewals: BTreeMap<String, Renewal>,
     visits: BTreeMap<(String, String), Visit>,
     runtime: BTreeMap<String, Runtime>,
@@ -97,6 +99,8 @@ impl PostManager {
     pub fn new() -> Self {
         Self {
             state: Checkpoint::default(),
+            pending_news: BTreeSet::new(),
+            stamp_news: false,
             renewals: BTreeMap::new(),
             visits: BTreeMap::new(),
             runtime: BTreeMap::new(),
@@ -354,6 +358,15 @@ impl PostManager {
         self.tick(now);
     }
     pub fn follow(&mut self, uri: &str, config: Config, now: u64) -> Result<String> {
+        self.follow_with_record(uri, config, now, None)
+    }
+    pub fn follow_with_record(
+        &mut self,
+        uri: &str,
+        config: Config,
+        now: u64,
+        cached: Option<MutableRecord>,
+    ) -> Result<String> {
         config.validate()?;
         let key = identity(uri)?;
         let id = hex(&key.target());
@@ -374,6 +387,7 @@ impl PostManager {
         s.followed = true;
         s.config = config;
         if refollow {
+            self.pending_news.insert(id.clone());
             // A new subscription retries its current catalog, while unrelated
             // manually stopped torrents keep their durable suppression.
             if let Some(record) = self.known(&id)? {
@@ -384,7 +398,8 @@ impl PostManager {
             }
         }
         self.runtime.entry(id.clone()).or_default().next_check = now;
-        if self.known(&id)?.is_some() {
+        let known = self.known(&id)?;
+        if known.is_some() {
             self.renewals
                 .entry(id.clone())
                 .or_insert_with(|| Renewal::due(now));
@@ -393,11 +408,27 @@ impl PostManager {
         self.out.push_back(Action::Watch {
             post: id.clone(),
             key,
-            known: self.known(&id)?,
+            known,
         });
+        // A verified preview can stage immediately. Its renewal lookup also
+        // checks for updates, so avoid scheduling a separate initial lookup.
+        if let Some(record) = cached {
+            match self.receive_record(&id, record, now) {
+                Ok(()) => return Ok(id),
+                Err(error) => self.notice(&id, error.to_string()),
+            }
+        }
         self.tick(now);
         Ok(id)
     }
+    pub fn config(&self, id: &str) -> Option<&Config> {
+        self.state
+            .posts
+            .get(id)
+            .filter(|post| post.followed)
+            .map(|post| &post.config)
+    }
+
     pub fn configure(&mut self, id: &str, config: Config) -> Result<()> {
         config.validate()?;
         self.state
@@ -412,6 +443,7 @@ impl PostManager {
     pub fn unfollow(&mut self, id: &str) -> Result<()> {
         let key = self.key(id)?;
         self.state.posts.get_mut(id).unwrap().followed = false;
+        self.pending_news.remove(id);
         self.renewals.remove(id);
         if let Some(r) = self.runtime.get_mut(id) {
             r.checking = false;
@@ -475,6 +507,7 @@ impl PostManager {
                 .unwrap()
                 .records
                 .push(SignedRecord::from_record(&r));
+            self.pending_news.insert(id.to_owned());
             self.dirty = true;
             self.event(Event::RecordAccepted {
                 post: id.into(),

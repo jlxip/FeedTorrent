@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use bendy::{
-    decoding::{Decoder, FromBencode},
+    decoding::{Decoder, FromBencode, Object},
     encoding::Encoder,
     value::Value as BValue,
 };
@@ -24,11 +24,28 @@ pub fn encode(value: &BValue<'_>) -> Result<Vec<u8>> {
     encoder.emit(value)?;
     Ok(encoder.get_output()?)
 }
+fn piece_range(bytes: &[u8], info: &[u8]) -> Result<(usize, usize)> {
+    let mut decoder = Decoder::new(info).with_max_depth(64);
+    let Some(Object::Dict(mut dict)) = decoder.next_object()? else {
+        bail!("Invalid info dictionary")
+    };
+    while let Some((key, value)) = dict.next_pair()? {
+        if let (b"pieces", Object::Bytes(pieces)) = (key, value) {
+            let offset = pieces.as_ptr() as usize - bytes.as_ptr() as usize;
+            return Ok((offset, pieces.len() / 20));
+        }
+    }
+    bail!("Missing piece hashes")
+}
+
 pub fn inspect(bytes: &[u8]) -> Result<Value> {
     let bep49::ItemContent::Torrent(item) = bep49::inspect_item(bytes) else {
         bail!("Invalid torrent metainfo")
     };
-    let BValue::Dict(info) = decode(item.info())? else {
+    let BValue::Dict(outer) = decode(bytes)? else {
+        bail!("Invalid torrent metainfo")
+    };
+    let Some(BValue::Dict(info)) = outer.get(b"info".as_slice()) else {
         bail!("Invalid info dictionary")
     };
     let text = |value: &BValue| -> Result<String> {
@@ -67,16 +84,10 @@ pub fn inspect(bytes: &[u8]) -> Result<Value> {
     } else {
         entries.push(json!({"index":0,"metadata":false,"path":[name],"length":number(info.get(b"length".as_slice()).context("Missing length")?)?,"padding":false}));
     }
-    let creation_date = match decode(bytes)? {
-        BValue::Dict(outer) => outer
-            .get(b"creation date".as_slice())
-            .and_then(|v| number(v).ok()),
-        _ => None,
-    };
-    let pieces = match info.get(b"pieces".as_slice()) {
-        Some(BValue::Bytes(bytes)) => bytes.to_vec(),
-        _ => bail!("Missing piece hashes"),
-    };
+    let creation_date = outer
+        .get(b"creation date".as_slice())
+        .and_then(|v| number(v).ok());
+    let (pieces_offset, piece_count) = piece_range(bytes, item.info())?;
     let multi_file = info.contains_key(b"files".as_slice());
     let total = entries.iter().try_fold(0u64, |sum, e| {
         sum.checked_add(e["length"].as_u64().unwrap())
@@ -88,7 +99,7 @@ pub fn inspect(bytes: &[u8]) -> Result<Value> {
         None
     };
     Ok(
-        json!({"creation_date":creation_date,"pieces":pieces,"multi_file":multi_file,"id":hex(&item.infohash()),"name":name,"total":total,"info":item.info(),"piece_length":number(info.get(b"piece length".as_slice()).context("Missing piece length")?)?,"catalog":item.is_feed(),"is_private":item.is_private(),"previous":feed.as_ref().and_then(|f|f.fields().previous.as_ref().map(|l|hex(&l.infohash()))),"archive":feed.as_ref().and_then(|f|f.fields().archive_next.as_ref().map(|l|hex(&l.infohash()))),"source_uri":feed.as_ref().and_then(|f|f.fields().source.as_ref().map(bep46::format_magnet)),"entries":entries}),
+        json!({"creation_date":creation_date,"pieces_offset":pieces_offset,"piece_count":piece_count,"multi_file":multi_file,"id":hex(&item.infohash()),"name":name,"total":total,"piece_length":number(info.get(b"piece length".as_slice()).context("Missing piece length")?)?,"catalog":item.is_feed(),"is_private":item.is_private(),"previous":feed.as_ref().and_then(|f|f.fields().previous.as_ref().map(|l|hex(&l.infohash()))),"archive":feed.as_ref().and_then(|f|f.fields().archive_next.as_ref().map(|l|hex(&l.infohash()))),"source_uri":feed.as_ref().and_then(|f|f.fields().source.as_ref().map(bep46::format_magnet)),"entries":entries}),
     )
 }
 

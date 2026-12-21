@@ -64,7 +64,7 @@ pub fn project(view: &Snapshot) -> Vec<LibraryPost> {
             });
         }
     }
-    for p in &view.posts {
+    for p in view.posts {
         if view.publishing.posts.iter().any(|own| own.id == p.id) {
             continue;
         }

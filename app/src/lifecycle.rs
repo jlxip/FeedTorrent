@@ -398,15 +398,27 @@ impl Engine {
         held: bool,
         publishing: bool,
     ) -> Result<String> {
+        self.reserve_source_with_catalog(bytes, magnet, origin, kind, (held, publishing), None)
+    }
+
+    pub(super) fn reserve_source_with_catalog(
+        &mut self,
+        bytes: Vec<u8>,
+        magnet: bool,
+        origin: Option<SourceOrigin>,
+        kind: &str,
+        disposition: (bool, bool),
+        cached: Option<&crate::post_read::Catalog>,
+    ) -> Result<String> {
+        let (held, publishing) = disposition;
         if bytes.len() > 8 * 1024 * 1024 {
             bail!("Torrent metadata exceeds 8 MiB")
         }
         let id = self
             .native
             .inspect(TorrentSource::from_bytes(&bytes, magnet)?)?;
-        let catalog_reference = if let Some(SourceOrigin::Catalog { parent }) = &origin {
-            self.record(parent)?;
-            self.content_reference(parent, &id)?;
+        let catalog_reference = if let Some(SourceOrigin::Catalog { parent, index }) = &origin {
+            self.with_reader(|reader| reader.reference_source(parent, &id, *index))?;
             true
         } else {
             false
@@ -494,6 +506,9 @@ impl Engine {
                 self.persist()?;
             }
             let record = self.record(&id)?.clone();
+            if let Some(catalog) = cached.filter(|_| !existing) {
+                catalog.copy_payload(&record.path);
+            }
             let transfer = AddTransfer {
                 id: &id,
                 source: TorrentSource::from_bytes(&bytes, record.magnet)?,
@@ -501,11 +516,15 @@ impl Engine {
                 active: record.active,
                 restore: existing,
             };
-            if record.held {
-                self.native.stage(transfer)?;
-            } else {
-                self.native.add(transfer)?;
-            }
+            let metainfo = record
+                .magnet
+                .then(|| self.post_read.as_ref()?.metainfo(&id))
+                .flatten();
+            self.native.add_with_metadata(
+                transfer,
+                record.held,
+                metainfo.as_deref().unwrap_or_default(),
+            )?;
             Ok(())
         })();
         if let Err(error) = result {

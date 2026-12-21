@@ -493,13 +493,17 @@ impl Bridge {
                 let mut metainfo = b"d4:info".to_vec();
                 metainfo.extend_from_slice(&description.info);
                 metainfo.push(b'e');
+                let progress = e.native.file_snapshot(&task.hash)?;
                 let mut files = Vec::new();
                 for entry in feed
                     .entries()
                     .iter()
                     .filter(|entry| entry.kind() != EntryKind::Padding)
                 {
-                    let native = e.native.file_at(&task.hash, entry.index())?;
+                    let native = progress
+                        .get(entry.index())
+                        .and_then(Option::as_ref)
+                        .context("Unknown catalog file")?;
                     if native.verified != entry.length() {
                         return Ok(None);
                     }

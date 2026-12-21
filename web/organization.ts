@@ -1,4 +1,4 @@
-import {size} from './reader.js';
+import {postTitle,resolvingPost,size} from './reader.js';
 import type {Command, OrganizationNode, Snapshot, RemovalPreview} from './types.js';
 const $=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id)! as T;
 const el=(tag:string,text='',cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e;};
@@ -10,7 +10,8 @@ function icon(own:boolean){
   e.innerHTML=own?'<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M16 3a2.12 2.12 0 0 1 3 3L9 16l-4 1 1-4Z"/>':'<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>';
   return e;
 }
-type Item=OrganizationNode & {name:string;href:string};
+type PostLink={name:string;href:string;resolving?:boolean};
+type Item=OrganizationNode & PostLink;
 type Menu=HTMLElement & {close:(focus?:boolean)=>void};
 type Drag={key:string;pointer:number;x:number;y:number;active:boolean;revision:string;parent:string|null;before:string|null;valid:boolean;target:HTMLElement|null;capture:HTMLElement;frame:number;touch:boolean;timer:ReturnType<typeof setTimeout>|null};
 
@@ -148,9 +149,12 @@ export class OrganizationUI {
     this.state=state;this.connected=connected;
     $<HTMLButtonElement>('post-remove-submit').disabled=this.removeBusy||!this.removePreview||!connected||!state?.ready;
     if(this.drag)return;
-    const names=new Map<string,{name:string;href:string}>();
+    const names=new Map<string,PostLink>();
     const profile=state?.publishing.profile_magnet;
-    for(const f of state?.posts||[])if(f.magnet!==profile&&!state?.publishing.posts.some(p=>p.id===f.id))names.set('followed:'+f.id,{name:f.name,href:`#/posts/${f.id}`});
+    for(const f of state?.posts||[])if(f.magnet!==profile&&!state?.publishing.posts.some(p=>p.id===f.id)){
+      const title=postTitle(f);
+      names.set('followed:'+f.id,{name:title||resolvingPost,resolving:!title,href:`#/posts/${f.id}`});
+    }
     for(const f of state?.publishing.posts||[])if(f.magnet!==profile)names.set('own:'+f.id,{name:f.title,href:`#/own/${f.id}/read`});
     const nodes=(state?.organization?.nodes||[]).filter(n=>names.has(n.key));
     for(const key of names.keys())if(!nodes.some(n=>n.key===key))nodes.push({key,parent:null,archived:false});
@@ -173,7 +177,7 @@ export class OrganizationUI {
             fold.dataset.keepMobileSidebarOpen='';fold.dataset.focus='fold:'+item.key;fold.classList.add('post-fold');fold.hidden=!children;fold.setAttribute('aria-expanded',String(!this.folded.has(item.key)));
             fold.onclick=e=>{e.stopPropagation();if(this.folded.has(item.key))this.folded.delete(item.key);else this.folded.add(item.key);try{localStorage.setItem('postTreeFolded',JSON.stringify([...this.folded]));}catch{}this.render(this.state,this.connected);};
             const link=document.createElement('a');link.href=item.href;link.className='btn post-link';link.dataset.variant='ghost';link.dataset.kind=item.key.startsWith('own:')?'own':'followed';link.dataset.post=item.key.split(':')[1];link.dataset.focus='link:'+item.key;
-            link.draggable=false;link.append(icon(item.key.startsWith('own:')||!!state?.editable_posts?.includes(item.key.split(':')[1])),el('span',item.name));
+            link.draggable=false;link.append(icon(item.key.startsWith('own:')||!!state?.editable_posts?.includes(item.key.split(':')[1])),el('span',item.name,item.resolving?'resolving-post':''));
             row.onpointerdown=e=>this.startDrag(e,item.key,row);
             row.ontouchstart=e=>this.startTouch(e,item.key,row);
             row.ondragstart=e=>e.preventDefault();

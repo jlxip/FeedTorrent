@@ -26,6 +26,83 @@ async function fixture(browserName:string){
  return {base,context,page:context.pages()[0],setPointer(value:any){currentPointer=value;},async close(){await context.close();for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});}};
 }
 
+test('Web Open, pending approval, Download once and Follow reuse verified metadata',async({browserName})=>{
+ const f=await fixture(browserName);
+ try{
+  const info={name:'Large catalog',files:[{path:['model.bin'],length:9*1048576,sha1:Buffer.alloc(20,1)}],
+    'piece length':1048576,pieces:Buffer.alloc(9*20,2),bep49:{}};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  f.setPointer(signedRecord(id,1));
+  await f.page.goto(f.base+'/empty');
+  const result=await f.page.evaluate(async({base,identity,bytes,id,newer,conflict})=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   const {default:WebTorrent,Buffer}=await import('./browser/webtorrent.js' as string);
+   const {publicRecord}=await import('./browser/network.js' as string);
+   const app=new BrowserApp(),add=WebTorrent.prototype.add;
+   const sources:string[]=[],phases:string[]=[];
+   try{
+    await app.start({deferBackground:true});
+    app.domain.settings={...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''};
+    let lookups=0;
+    const lookup=app.network.lookup.bind(app.network);
+    app.network.lookup=(...args:any[])=>{if(args[0].key!==identity.key)return null;lookups++;return lookup(...args);};
+    WebTorrent.prototype.add=function(input:any,...args:any[]){
+     sources.push(typeof input==='string'?'magnet':'metainfo');
+     return add.call(this,typeof input==='string'?Buffer.from(bytes):input,...args);
+    };
+    const source={kind:'post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt};
+    const request={source,refresh:false,approved:null};
+    const title=await app.previews.resolve(source.uri);
+    const approval=await app.reading.load(request);
+    const reopened=await app.reading.load(request);
+    const beforeRefresh={lookups,sources:[...sources]};
+    const original=app.reading.record(source.uri);
+    let next=publicRecord(newer);
+    app.network.lookup=async({key}:any)=>key===identity.key?next:null;
+    const updated=await app.reading.load({...request,refresh:true});
+    next=publicRecord(conflict);
+    const conflictError=await app.reading.load({...request,refresh:true}).catch(String);
+    next=original;
+    const unchanged=await app.reading.load({...request,refresh:true});
+    const sequence=app.reading.record(source.uri).sequence;
+    const wrong=await app.reading.load({...request,approved:'0'.repeat(40)}).catch(String);
+    const controller=new AbortController();
+    const stopped=await app.reading.load({...request,approved:id},controller.signal,(p:any)=>{
+     phases.push(p.phase);
+     if(p.phase==='downloading')controller.abort(Error('Download started'));
+    }).catch(String);
+    next=publicRecord(newer);
+    const command={type:'follow_post',uri:source.uri,config:{name:'Large',mode:'current_catalog',automatic_limit:8*1048576}};
+    await app.command(command);
+    const deadline=performance.now()+8000;
+    let transfer;
+    while(performance.now()<deadline){
+     transfer=(await app.snapshot()).transfers.find((t:any)=>t.id===id);
+     if(transfer?.state==='Awaiting approval'||transfer?.error)break;
+     await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    const enabled=app.data.transfers[id]?.payload_enabled;
+    return {approval,title,reopened,beforeRefresh,updated,conflictError,unchanged,sequence,wrong,stopped,phases,lookups,sources,transfer,enabled};
+   }finally{WebTorrent.prototype.add=add;await app.close();}
+  },{base:f.base,identity,bytes:Array.from(bencode.encode({info})),id,newer:signedRecord(id,2),conflict:signedRecord('f'.repeat(40),2)});
+  expect(result.title).toEqual({title:'Large catalog'});
+  expect(result.reopened).toEqual(result.approval);
+  expect(result.beforeRefresh).toEqual({lookups:1,sources:['magnet']});
+  expect(result.updated).toEqual(result.approval);
+  expect(result.conflictError).toContain('Conflicting');
+  expect(result.unchanged).toEqual(result.approval);
+  expect(result.sequence).toBe('2');
+  expect(result.approval).toMatchObject({phase:'approval',id,total:9*1048576});
+  expect(result.wrong).toContain('Approval expired');
+  expect(result.stopped).toContain('Download started');
+  expect(result.phases).toEqual(['downloading']);
+  expect(result.lookups).toBe(1);
+  expect(result.transfer).toMatchObject({name:'Large catalog',held:true,verified:0,state:'Awaiting approval',error:''});
+  expect(result.enabled).toBe(false);
+  expect(result.sources).toEqual(['magnet','metainfo','metainfo']);
+ }finally{await f.close();}
+});
+
 test('Web recovery lets other posts progress while peers or metadata are missing',async({browserName})=>{
  const f=await fixture(browserName);
  try{
@@ -86,11 +163,138 @@ test('Web transfer permission and payload release are independent of metadata',a
  }finally{await f.close();}
 });
 
+test('Web approval commits and selects once, deletion never checks the discarded pieces',async({browserName})=>{
+ const f=await fixture(browserName);
+ try{
+  await f.page.goto(f.base+'/empty');
+  const result=await f.page.evaluate(async()=>{
+   const {Transfers}=await import('./browser/transfers.js' as string);
+   const id='a'.repeat(40),calls:string[]=[];
+   const record={id,active:true,permission:'policy',payload_enabled:false,meta:{total:8388608},metainfo:new Uint8Array([1])};
+   const torrent={ready:true,pieces:Array(512),select(){calls.push('select');},destroy(_:any,done:()=>void){calls.push('stop');done();}};
+   const engine=Object.assign(Object.create(Transfers.prototype),{
+    records:{[id]:record},retained:{},pendingPaused:new Map(),opening:new Map(),live:new Map([[id,torrent]]),
+    changed(){},async save(){calls.push('save');},storage:{async call({op}:any){calls.push(op);}},
+   });
+   await engine.resume(id);
+   await engine.resume(id);
+   await engine.enablePayload(record,torrent);
+   const resume=calls.splice(0);
+   await engine.remove(id,true);
+   return {resume,remove:calls};
+  });
+  expect(result.resume).toEqual(['save','select']);
+  expect(result.remove).toEqual(['stop','save','delete']);
+ }finally{await f.close();}
+});
+
+test('Web cached reads reuse the file layout, verify pieces again and omit derived records on disk',async({browserName})=>{
+ const f=await fixture(browserName);
+ try{
+  const payload=Buffer.from('cached file');
+  const info={name:'tiny.bin',length:payload.length,'piece length':16384,pieces:createHash('sha1').update(payload).digest()};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  await f.page.goto(f.base+'/empty');
+  const result=await f.page.evaluate(async({id,bytes,payload})=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   let app=new BrowserApp();
+   try{
+    await app.start({deferBackground:true});
+    const legacy={id,kind:'torrent',active:false,owners:[],name:'tiny.bin',pinned:true,permission:'policy',payload_enabled:false,
+      metainfo:new Uint8Array(bytes),meta:{pieces:[42],info:[42]},cachedFiles:[{ready:true}]};
+    const old=await app.storage.call({op:'load'});
+    old.transfers[id]=legacy;
+    const retainedId='b'.repeat(40);
+    old.retained[retainedId]={...legacy,id:retainedId};
+    await app.storage.call({op:'put',hash:id,index:0,data:new Uint8Array(payload)});
+    await app.storage.call({op:'save',state:old});
+    await app.close();
+    app=new BrowserApp();
+    await app.start({deferBackground:true});
+    await app.transfers.verifyPaused();
+    const check=await app.storage.call({op:'read_cached',id,index:0});
+    const record=app.data.transfers[id];
+    const ready=record.cachedFiles[0].ready;
+    await app.save();
+    const compact=await app.storage.call({op:'load'});
+    await app.storage.call({op:'put',hash:id,index:0,data:new Uint8Array(payload.length)});
+    const error=await app.transfers.file(id,0).catch(String);
+    return {text:await check.text(),ready,error,metainfo:Array.from(compact.transfers[id].metainfo),
+      derived:[compact.transfers[id],compact.retained[retainedId]].some(r=>'meta' in r||'cachedFiles' in r)};
+   }finally{await app.close();}
+  },{id,bytes:Array.from(bencode.encode({info})),payload:Array.from(payload)});
+  expect(result.text).toBe('cached file');
+  expect(result.ready).toBe(true);
+  expect(result.metainfo).toEqual(Array.from(bencode.encode({info})));
+  expect(result.derived).toBe(false);
+  expect(result.error).toContain('Piece verification failed');
+ }finally{await f.close();}
+});
+
+test('Web metadata reads use bytes directly and verify every intersecting piece of a paused file',async({browserName})=>{
+ const f=await fixture(browserName);
+ try{
+  const piece=16384,start=13,length=2*piece+37;
+  const payload=Buffer.from(Array.from({length:start+length+11},(_,i)=>(i*31+17)&255));
+  const parts=[0,piece,2*piece].map(offset=>payload.subarray(offset,offset+piece));
+  const files=[start,length,11].map((length,i)=>({path:['file'+i],length}));
+  const info={name:'multi','piece length':piece,files,pieces:Buffer.concat(parts.map(p=>createHash('sha1').update(p).digest()))};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  await f.page.goto(f.base+'/empty');
+  const result=await f.page.evaluate(async({id,piece,start,length,metainfo})=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   const app=new BrowserApp();
+   try{
+    await app.start({deferBackground:true});
+    const transfers=app.transfers;
+    const payload=Uint8Array.from({length:start+length+11},(_,i)=>(i*31+17)&255);
+    const matches=(bytes:Uint8Array)=>bytes instanceof Uint8Array&&bytes.length===length&&bytes.every((b,i)=>b===payload[start+i]);
+    let reads=0;
+    const file={length,downloaded:length,async arrayBuffer(){reads++;return payload.slice(start,start+length).buffer;},
+      blob(){throw Error('An internal read must not create a Blob');}};
+    transfers.live.set(id,{ready:true,files:[null,file]});
+    const active=matches(await transfers.bytes(id,1,length));
+    const over=await transfers.bytes(id,1,length-1).catch(String);
+    file.downloaded--;
+    const incomplete=await transfers.bytes(id,1,length).catch(String);
+    transfers.live.delete(id);
+    transfers.records[id]={id,metainfo:Uint8Array.from(metainfo),active:false};
+    for(let i=0;i<3;i++)await app.storage.call({op:'put',hash:id,index:i,data:payload.slice(i*piece,(i+1)*piece)});
+    const paused=matches(await transfers.bytes(id,1,length));
+    const tooBig=await transfers.bytes(id,1,length-1).catch(String);
+    const download=await transfers.file(id,1);
+    const delivered=download instanceof Blob&&matches(new Uint8Array(await download.arrayBuffer()));
+    const last=payload.slice(2*piece);last[0]^=1;
+    await app.storage.call({op:'put',hash:id,index:2,data:last});
+    const changed=await transfers.bytes(id,1,length).catch(String);
+    return {active,reads,over,incomplete,paused,tooBig,delivered,changed};
+   }finally{await app.close();}
+  },{id,piece,start,length,metainfo:Array.from(bencode.encode({info}))});
+  expect(result).toMatchObject({active:true,reads:1,paused:true,delivered:true});
+  expect(result.over).toContain('exceeds limit');
+  expect(result.incomplete).toContain('not downloaded and verified');
+  expect(result.tooBig).toContain('exceeds limit');
+  expect(result.changed).toContain('Piece verification failed');
+ }finally{await f.close();}
+});
+
 test('Web signed post waits for metadata without requesting approval, including after reload',async({browserName})=>{
  const f=await fixture(browserName),{page,base}=f;try{
   await page.goto(base);await expect(page.locator('#open-button')).toBeEnabled();
   const id=await page.evaluate(async({base,identity})=>{const service=(window as any).feedtorrentServices,s=await service.execute({kind:'snapshot'});await service.execute({kind:'command',command:{type:'configure',settings:{...s.settings,browser_gateways:[base],webtorrent_trackers:[base.replace('http:','ws:')+'/unavailable'],webtorrent_stun_server:''}}});return (await service.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Genesis fixture',mode:'current_catalog',automatic_limit:8*1048576}}})).id;},{base,identity});
-  await page.goto(base+'/#/posts/'+id);
+  const count=page.locator('#new-count'),row=page.locator(`#news-list [data-post="${id}"]`);
+  await expect(count).toHaveText('1');
+  await page.locator('#new-nav').click();
+  await expect(row.locator('.news-dot')).toBeVisible();
+  await page.locator(`#post-tree .post-link[data-post="${id}"]`).click();
+  await expect(page).toHaveURL(base+'/#/posts/'+id);
+  await expect(count).toBeHidden();
+  await page.locator('#new-nav').click();
+  await page.reload();
+  await expect(row.locator('.news-read')).toBeVisible();
+  await page.locator('#news-unread').click();
+  await expect(row).toHaveCount(0);
+  await page.locator(`#post-tree .post-link[data-post="${id}"]`).click();
   await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Waiting for metadata');await expect(page.getByText('Waiting for metadata',{exact:true})).toHaveCount(1);await expect(page.locator('#post-approve')).toBeHidden();
   await page.reload();await expect(page.locator('#open-button')).toBeEnabled();await expect(page.locator('#post-reader .state')).toHaveText('Waiting for metadata');await expect(page.locator('#post-approve')).toBeHidden();
   const actual=await page.evaluate(async(hash:string)=>{const s=await (window as any).feedtorrentServices.execute({kind:'snapshot'});return s.transfers.find((t:any)=>t.id===hash);},hash);

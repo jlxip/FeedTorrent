@@ -116,7 +116,7 @@ test('new magnets request confirmation, retain the origin on cancellation and fi
  const x=await fixture(page);
  try{
   const origin=await x.open();
-  for(const [label,dialog] of [['New torrent','#open-dialog'],['New post','#post-dialog']]){
+  for(const [label,dialog] of [['New torrent','#open-dialog']]){
    await page.getByRole('link',{name:label,exact:true}).click();await expect(page.locator(dialog)).toBeVisible();
    expect(x.mutations()).toEqual([]);await expect(page).toHaveURL(new RegExp(origin+'$'));
    for(const width of [320,1280])for(const theme of ['light','dark'] as const){
@@ -130,7 +130,7 @@ test('new magnets request confirmation, retain the origin on cancellation and fi
   await page.getByRole('link',{name:'New torrent',exact:true}).click();await expect(page.locator('#magnet')).toHaveValue(x.links['New torrent']);
   await page.locator('#magnet-form button[type=submit]').click();await expect(page).toHaveURL(/#\/library$/);expect(x.mutations()).toEqual([{type:'add_magnet',uri:x.links['New torrent']}]);
   await page.goBack();await expect(page).toHaveURL(new RegExp(origin+'$'));
-  await page.getByRole('link',{name:'New post',exact:true}).click();await expect(page.locator('#post-magnet')).toHaveValue(x.links['New post']);
+  await page.getByRole('link',{name:'New post',exact:true}).click();await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();await expect(page.locator('#post-magnet')).toHaveValue(x.links['New post']);
   await page.locator('#post-submit').click();await expect(page).toHaveURL(new RegExp(`#/posts/${x.fresh.id}$`));
   expect(x.mutations().filter(c=>c.type==='follow_post')).toHaveLength(1);
  }finally{await cleanup(x.root,x.app);}
@@ -144,12 +144,12 @@ test('confirmation rechecks targets added in another tab, while manual Open keep
   const t={...transfer(freshTorrent),state:'Paused',active:false,pinned:false};x.snapshot.transfers.push(t);
   await page.locator('#magnet-form button[type=submit]').click();await expect(page).toHaveURL(new RegExp(`#/library/${freshTorrent}$`));expect(t.pinned).toBe(false);expect(x.mutations()).toEqual([]);
   await page.goBack();await expect(page).toHaveURL(new RegExp(origin+'$'));
-  await page.getByRole('link',{name:'New post',exact:true}).click();await expect(page.locator('#post-dialog')).toHaveJSProperty('open',true);await expect(page.locator('#post-dialog')).toBeVisible();
+  await page.getByRole('link',{name:'New post',exact:true}).click();await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();await expect(page.locator('#post-dialog')).toHaveJSProperty('open',true);await expect(page.locator('#post-dialog')).toBeVisible();
   x.snapshot.publishing.posts.push(x.fresh);
   await page.locator('#post-submit').click();await expect(page).toHaveURL(new RegExp(`#/own/${x.fresh.id}/read/1$`));await expect(page.locator('#post-dialog')).toBeHidden();expect(x.mutations()).toEqual([]);
   await page.goBack();await expect(page).toHaveURL(new RegExp(origin+'$'));
   x.snapshot.publishing.posts=x.snapshot.publishing.posts.filter((p:any)=>p.id!==x.fresh.id);
-  await page.getByRole('link',{name:'New post',exact:true}).click();await expect(page.locator('#post-dialog')).toHaveJSProperty('open',true);await expect(page.locator('#post-dialog')).toBeVisible();
+  await page.getByRole('link',{name:'New post',exact:true}).click();await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();await expect(page.locator('#post-dialog')).toHaveJSProperty('open',true);await expect(page.locator('#post-dialog')).toBeVisible();
   const post=followed(x.fresh);post.state='Paused';x.snapshot.posts.push(post);const before=JSON.stringify(post);
   await page.locator('#post-submit').click();await expect(page).toHaveURL(new RegExp(`#/posts/${x.fresh.id}$`));expect(JSON.stringify(post)).toBe(before);expect(x.mutations()).toEqual([]);
   await page.locator('#open-button').click();await page.locator('#magnet').fill(torrentMagnet);await page.locator('#magnet-form button[type=submit]').click();await expect(page).toHaveURL(/#\/library$/);
@@ -186,9 +186,11 @@ test('Publisher opens an unsalted profile and retains the unsaved local alias', 
   await alias.fill('An unsaved alias');
   await page.getByRole('button',{name:'Open profile',exact:true}).click();
   const magnet=x.origin.magnet.replace(/&s=.*$/,'');
+  await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
   await expect(page.locator('#post-magnet')).toHaveValue(magnet);
   expect(x.mutations()).toEqual([]);
   await page.locator('#post-dialog [data-close]').click();
+  await page.goBack();
   await publisher.click();
   await expect(alias).toHaveValue('An unsaved alias');
   const source=await x.app.command({type:'inspect_source',uri:magnet});

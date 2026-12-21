@@ -91,6 +91,7 @@ test('post field errors, native nested key forms, secret cleanup and breadcrumb 
     await page.locator('#open-button').click();
     await page.locator('#magnet').fill('magnet:?xs=urn:btpk:'+generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex'));
     await page.locator('#magnet-form button[type=submit]').click();
+    await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
     await expect(page.locator('#post-dialog')).toBeVisible();
     await page.locator('#post-limit').fill('0');
     await page.locator('#post-submit').click();

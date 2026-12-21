@@ -236,7 +236,16 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
   await expect.poll(async()=>{const post=await page.evaluate(async()=>{const app=(window as any).testApp;return (await app.snapshot()).publishing.posts.find((p:any)=>p.id===(window as any).resetPost);});if(post?.state==='Error')throw Error(post.error);return putWaiting;}).toBe(true);await expect.poll(()=>page.evaluate(()=>(window as any).testApp.previews.active.size)).toBe(1);
   await page.evaluate(base=>{(window as any).pendingBody=(window as any).testApp.network.request(base+'/pending-json').then(()=>false,()=>true);},base);await expect.poll(()=>page.evaluate(()=>(window as any).testApp.network.controllers.size)).toBe(2);expect(await page.evaluate(()=>(window as any).testApp.transfers.live.size)).toBeGreaterThan(0);
   // Delay deletion after shutdown to inspect the fence and let the old upload resume.
-  await page.evaluate(()=>{const original=navigator.storage.getDirectory.bind(navigator.storage);let release:()=>void=()=>{};const gate=new Promise<void>(r=>release=r);(window as any).releaseReset=release;navigator.storage.getDirectory=async()=>{(window as any).deleting=true;await gate;return original();};(window as any).reset=(window as any)._full_reset();});
+  await page.evaluate(()=>{
+   const storage=navigator.storage,original=storage.getDirectory;
+   let release:()=>void=()=>{};
+   const gate=new Promise<void>(r=>release=r);
+   // WebKit can collect the StorageManager wrapper and its override during shutdown.
+   // Keep the wrapper alive from the page until the test releases the gate.
+   (window as any).releaseReset=()=>{storage.getDirectory=original;release();};
+   storage.getDirectory=async()=>{(window as any).deleting=true;await gate;return original.call(storage);};
+   (window as any).reset=(window as any)._full_reset();
+  });
   await expect.poll(()=>page.evaluate(()=>(window as any).deleting)).toBe(true);
   expect(await page.evaluate(async()=>{const app=(window as any).testApp;(window as any).releaseImport();return {uploadRejected:await (window as any).upload,bodyRejected:await (window as any).pendingBody,closed:app.storage.closed,pending:app.storage.pending.size,transfers:app.transfers.live.size,network:app.network.controllers.size,previews:app.previews.active.size,same:app.close()===app.close()};})).toEqual({uploadRejected:true,bodyRejected:true,closed:true,pending:0,transfers:0,network:0,previews:0,same:true});
   const navigation=resetNavigation(page);await page.evaluate(()=>(window as any).releaseReset());await navigation;await ready(page);const state=await snapshot(page);expect(state.publishing.has_key).toBe(false);expect(state.publishing.posts).toHaveLength(0);expect(state.transfers).toHaveLength(0);expect(state.posts).toHaveLength(1);

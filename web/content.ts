@@ -10,9 +10,9 @@ import type {Command, ContentData, Snapshot, Transfer, PostEntry, PostHistoryDat
 
 const node=(tag:string,text='',cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;return e;};
 const button=(label:string)=>{const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=label;return b;};
-export interface ContentHost {openMagnet:(uri:string)=>Promise<void>;call:(command:Command,refresh?:boolean)=>Promise<any>;remove:(id:string)=>void;download?:(id:string,command:Command)=>Promise<unknown>;follow?:(magnet:string)=>void;pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;}
+export interface ContentHost {openMagnet:(uri:string)=>Promise<void>;call:(command:Command,refresh?:boolean)=>Promise<any>;remove:(id:string)=>void;download?:(id:string,command:Command)=>Promise<unknown>;pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;}
 export interface Summary {
-  is_private?:boolean;title:string;id?:string;t?:Transfer;connected:boolean;total?:number|null;error?:string;warning?:string;info?:string;source?:string;
+  is_private?:boolean;title:string;resolving?:boolean;id?:string;t?:Transfer;connected:boolean;total?:number|null;error?:string;warning?:string;info?:string;source?:string;
   download?:()=>Promise<unknown>;action?:(c:Command)=>Promise<unknown>;remove?:()=>void;noTorrent?:boolean;busy?:boolean;
   pin?:(id:string,pinned:boolean)=>Promise<unknown>|void;protectedNames?:string[];
   status?:string;otherApproval?:string;
@@ -79,7 +79,10 @@ export class ContentHeader {
   }
   private draw(){
     const m=this.value,t=m.t,enabled=m.connected&&!m.busy&&!this.pending;
-    this.root.hidden=false;const heading=this.identity.querySelector('h2');if(heading)heading.textContent=m.title;
+    this.root.hidden=false;const heading=this.identity.querySelector('h2');if(heading){
+      if(heading.textContent!==m.title)heading.textContent=m.title;
+      heading.classList.toggle('resolving-post',!!m.resolving);
+    }
     const info=this.identity.querySelector<HTMLButtonElement>('.help-control')||this.info,help=this.identity.querySelector<HTMLElement>('.field-tooltip:not(.publication-tooltip)')||this.help;
     info.setAttribute('aria-label',`About ${m.title}`);help.textContent=[m.id,t?.save_path,m.source,m.info,(t?.is_private||m.is_private)?'Private torrent':''].filter(Boolean).join('\n');info.hidden=!help.textContent;
     this.sharing.hidden=!!m.noTorrent;
@@ -180,6 +183,7 @@ export interface PageOptions {
   load?:(offset:number)=>Promise<ContentData>;download?:(data:ContentData)=>Promise<unknown>;signature?:string;source?:string;shown?:(data:ContentData)=>Promise<unknown>;entryDownload?:(entry:PostEntry)=>Promise<unknown>;
 }
 export class ContentPage {
+  private indices=new Map<string,number>();
   private options:PageOptions|null=null;private data:ContentData|null=null;private key='';private signature='';private loading=false;private request=0;private error='';private offset=0;private adding=new Set<string>();
   private bodyStatus=node('p','','content-status muted');private pager=node('nav','','catalog-pages');private previous=button('Previous');private next=button('Next');private range=node('span','','muted');
   private history=node('details','','reader-history') as HTMLDetailsElement;private historyLinks=node('div');
@@ -201,8 +205,12 @@ export class ContentPage {
   }
   private async load(){
     const o=this.options;if(!o)return;const request=++this.request,key=this.key;this.loading=true;this.draw();
-    try{const data=o.load?await o.load(this.offset):await this.host.call({type:'read_content',id:o.id,parent:o.parent,offset:this.offset},false) as ContentData;
-      if(request!==this.request||location.hash!==key)return;if(data.id!==o.id)throw Error('Content identity mismatch');this.data=data;this.error='';this.draw();if(o.shown)await o.shown(data);
+    try{const data=o.load?await o.load(this.offset):await this.host.call({type:'read_content',id:o.id,parent:o.parent,index:this.indices.get(o.parent+'/'+o.id),offset:this.offset},false) as ContentData;
+      if(request!==this.request||location.hash!==key)return;if(data.id!==o.id)throw Error('Content identity mismatch');
+      if(o.parent&&data.source_index!==undefined)this.indices.set(o.parent+'/'+o.id,data.source_index);
+      for(const entry of data.entries||[])if(entry.infohash)this.indices.set(o.id+'/'+entry.infohash,entry.index);
+      while(this.indices.size>1024)this.indices.delete(this.indices.keys().next().value!);
+      this.data=data;this.error='';this.draw();if(o.shown)await o.shown(data);
     }catch(e){if(request===this.request&&location.hash===key)this.error=String(e);}
     finally{if(request===this.request&&location.hash===key){this.loading=false;this.draw();}}
   }
@@ -232,7 +240,7 @@ export class ContentPage {
         entry.href=o.link?.(torrentLink(e.infohash!))||torrentLink(e.infohash!);entry.disabled=!e.infohash;
         if(e.infohash&&!o.state?.transfers.some(t=>t.id===e.infohash)&&!e.error){entry.label='Download';entry.actionDisabled=!o.connected||this.adding.has(e.infohash);entry.action=()=>void this.downloadEntry(e);}
       }
-      else if(e.post_magnet){entry.label='Follow post';entry.disabled=!o.connected;entry.action=()=>this.host.follow?.(e.post_magnet!);}
+      else if(e.post_magnet){entry.href='#/open?magnet='+encodeURIComponent(e.post_magnet);entry.disabled=!o.connected;}
       else if(e.kind==='file'){entry.label=capabilities()?.file_action==='download'?'Download file':'Show in Folder';entry.disabled=!o.connected;entry.action=()=>void this.run({type:'reveal_entry',catalog:o.id,index:e.index});}
       return entry;
     }):(d?.files||[]).map(f=>({key:String(f.index),name:f.name,kind:'file',size:f.length,label:t?(capabilities()?.file_action==='download'?'Download file':'Show in Folder'):undefined,disabled:!o.connected||!t||!f.ready,action:()=>void this.run({type:'reveal',id:o.id,file:f.index})}));
@@ -249,12 +257,12 @@ export class ContentPage {
   private async downloadEntry(entry:PostEntry){
     const o=this.options,route=this.key,id=entry.infohash;if(!o||!id||!o.connected||this.adding.has(id)||o.state?.transfers.some(t=>t.id===id))return;
     this.adding.add(id);this.draw();
-    try{if(o.entryDownload){await o.entryDownload(entry);return;}const data=await this.host.call({type:'read_content',id,parent:o.id,offset:0},false) as ContentData;
+    try{if(o.entryDownload){await o.entryDownload(entry);return;}const data=await this.host.call({type:'read_content',id,parent:o.id,index:entry.index,offset:0},false) as ContentData;
       if(location.hash!==route)return;if(data.id!==id)throw Error('Content identity mismatch');
-      if(data.source)await this.download(id,{type:'add_torrent',data:data.source});else throw Error('Torrent metadata unavailable');
+      if(data.source)await this.download(id,{type:'add_torrent',data:data.source,origin:{kind:'catalog',parent:o.id,index:entry.index}});else throw Error('Torrent metadata unavailable');
     }catch(e){if(location.hash===route)this.error=String(e);}finally{this.adding.delete(id);if(location.hash===route)this.draw();}
   }
-  private download(id:string,c:Command,parent=this.options?.id){if((c.type==='add_torrent'||c.type==='add_magnet')&&!c.origin&&parent)c={...c,origin:{kind:'catalog',parent}};return this.host.download?this.host.download(id,c):this.host.call(c);}
+  private download(id:string,c:Command,parent=this.options?.id){if((c.type==='add_torrent'||c.type==='add_magnet')&&!c.origin&&parent)c={...c,origin:{kind:'catalog',parent,index:this.indices.get(parent+'/'+id)}};return this.host.download?this.host.download(id,c):this.host.call(c);}
   private async run(c:Command){try{await this.host.call(c);}catch(e){this.error=String(e);this.draw();}}
   private move(delta:number){const o=this.options;if(!o||this.loading)return;o.position?.save();this.offset=Math.max(0,this.offset+delta);o.position?.patch({offset:this.offset,scroll:0,focus:null});this.signature='';this.render(o);scrollTo({top:0,behavior:'instant'});}
   private async relative(target:string){
@@ -263,11 +271,15 @@ export class ContentPage {
       if(target.startsWith('magnet:')){await this.host.openMagnet(target);return;}
       const name=decodeURIComponent(target).replace(/^\.\//,'');if(!name||name.startsWith('/')||name.split('/').includes('..'))throw Error('Link unavailable');
       let entry=d.entries.find(e=>e.source_name===name);
-      for(let offset=0;!entry&&offset<d.count;offset+=100){const page=await this.host.call({type:'read_content',id:o.id,parent:o.parent,offset},false) as ContentData;if(location.hash!==route)return;entry=page.entries.find(e=>e.source_name===name);}
+      if(!entry&&d.kind==='catalog'&&d.count>d.entries.length){
+        entry=await this.host.call({type:'read_catalog_entry',id:o.id,path:name},false) as PostEntry|undefined;
+        if(location.hash!==route)return;
+        if(entry?.infohash)this.indices.set(o.id+'/'+entry.infohash,entry.index);
+      }
       if(entry?.infohash&&(entry.kind==='catalog'||entry.kind==='torrent')){
         if(entry.kind==='torrent'&&!this.options?.state?.transfers.some(t=>t.id===entry!.infohash))await this.downloadEntry(entry);else location.hash=o.link?.(torrentLink(entry.infohash,route))||torrentLink(entry.infohash,route);return;
       }
-      if(entry?.post_magnet){this.host.follow?.(entry.post_magnet);return;}
+      if(entry?.post_magnet){await this.host.openMagnet(entry.post_magnet);return;}
       if(entry?.kind==='file'){await this.run({type:'reveal_entry',catalog:o.id,index:entry.index});return;}
       const file=d.files.find(f=>f.name===name||f.name===d.name+'/'+name);if(file?.ready){await this.run({type:'reveal',id:o.id,file:file.index});return;}
       throw Error('Link unavailable');

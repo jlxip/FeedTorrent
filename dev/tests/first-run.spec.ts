@@ -10,6 +10,10 @@ test('native first entry opens once; explicit routes and deletion persist',async
  try {
   const dir=join(root,'new');app=await startApp(dir,[],{freshStart:true});const post=(await app.api()).posts[0];
   await page.goto(app.url);await expect(page).toHaveURL(new RegExp('#/posts/'+post.id+'$'));await ready(page);await expect(page.locator('#post-dialog')).toBeHidden();
+  for(const label of ['#post-title','#post-tree .post-link span']){
+   await expect(page.locator(label)).toHaveText('Resolving post…');
+   await expect(page.locator(label)).toHaveCSS('font-style','italic');
+  }
   await page.goto(app.url);await ready(page);await expect(page).toHaveURL(/#\/new$/);
   await app.deletePost('followed',post.id);await app.stop();app=await startApp(dir,[],{freshStart:true});
   expect((await app.api()).posts).toHaveLength(0);await page.goto(app.url);await ready(page);await expect(page).toHaveURL(/#\/new$/);

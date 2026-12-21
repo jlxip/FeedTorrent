@@ -116,6 +116,36 @@ try{for(const name of engines){let browser,receiverBrowser,a,b,c,native,tls;cons
   const ordinary=await receiver.evaluate(uri=>window.feedtorrentServices.execute({kind:'source_preview',uri}),'magnet:?xt=urn:btih:'+published.transfers.find(t=>t.post===post.id||t.name==='Browser publication').id);
   assert.equal(ordinary.title,'Browser publication');
   console.log(name,'real verified post/torrent previews without persistent transfers PASS');
+  const readingURL=base+'/#/open?magnet='+encodeURIComponent(post.magnet);
+  const readingHash=published.transfers.find(t=>t.post===post.id||t.name==='Browser publication').id;
+  const beforeReading=signalTrace.length;
+  await receiver.goto(readingURL);
+  const reading=receiver.locator('#post-reading');
+  await until(async()=>({
+    route:await receiver.evaluate(()=>location.hash),
+    text:await reading.innerText(),
+  }),value=>{
+    if(value.text.includes('Error:'))throw Error(value.route+' '+value.text);
+    return value.route.startsWith('#/read?')&&value.text.includes('Verified content.');
+  },'verified temporary Web reader',60000);
+  const sessions=()=>signalTrace.slice(beforeReading).filter(item=>item.hash===readingHash&&item.event==='started');
+  const readingPeer=await until(()=>sessions()[0]?.peer,Boolean,'temporary reader announces');
+  await until(()=>signalTrace.slice(beforeReading).some(item=>item.peer===readingPeer&&item.event==='stopped'),Boolean,'temporary reader disconnects');
+  assert(!signalTrace.slice(beforeReading).some(item=>item.peer===readingPeer&&item.event==='completed'));
+  assert.equal(await receiver.locator('dialog[open]').count(),0);
+  const readSnapshot=await snapshot(receiver);
+  assert.deepEqual(readSnapshot.posts,previewBefore.posts);
+  assert.deepEqual(readSnapshot.transfers,previewBefore.transfers);
+  const included=reading.locator('.reader-row',{hasText:'payload.bin'}).getByRole('button',{name:'Download file'});
+  const cachedDownload=receiver.waitForEvent('download');
+  await included.click();
+  assert.deepEqual(new Uint8Array(await readFile(await (await cachedDownload).path())),new Uint8Array(payload));
+  await receiver.locator('#new-nav').click();
+  await receiver.goBack();
+  await reading.locator('.reader-body').filter({hasText:'Verified content.'}).waitFor();
+  assert.equal(sessions().length,1,'returning to the cached post does not announce again');
+  await receiver.locator('#new-nav').click();
+  console.log(name,'real verified read-only Web post PASS');
   await call(receiver,'commands' ,{type:'follow_post',uri:post.magnet,config:{name:'Followed',mode:'current_catalog',automatic_limit:8*1024*1024}});
   const received=await until(()=>snapshot(receiver),v=>v.posts[0]?.available&&v.transfers.some(t=>t.progress===1),'followed publication',60000);
   const catalog=received.posts[0].head;const content=await call(receiver,'commands',{type:'read_content',id:catalog,offset:0});assert.equal(content.body_state,'ready');assert(content.body);assert.equal(content.entries.find(e=>e.name==='payload.bin')?.kind,'file');assert.equal(content.entries.find(e=>e.name==='Linked payload')?.kind,'torrent','linked files use ordinary torrent semantics shared with native');

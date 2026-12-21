@@ -128,22 +128,7 @@ impl TorrentBackend for LibtorrentBackend {
         inspect(source)
     }
     fn add(&mut self, transfer: AddTransfer<'_>) -> Result<()> {
-        let (bytes, magnet) = match transfer.source {
-            TorrentSource::Magnet(uri) => (uri.as_bytes(), true),
-            TorrentSource::Torrent(bytes) => (bytes, false),
-        };
-        self.session
-            .pin_mut()
-            .add(
-                transfer.id,
-                bytes,
-                magnet,
-                transfer.save_path,
-                transfer.active,
-                transfer.restore,
-                false,
-            )
-            .map_err(error)
+        self.add_with_metadata(transfer, false, &[])
     }
     fn pause(&mut self, id: &str) -> Result<()> {
         self.session.pin_mut().pause(id).map_err(error)

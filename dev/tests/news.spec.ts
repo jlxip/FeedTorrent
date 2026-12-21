@@ -23,8 +23,9 @@ test('New posts follows signed roots, reads openings before content and restores
     await expect(news.locator('.news-author')).toHaveText('');
     await expect(news.locator('.news-read')).toBeHidden();
     const initial=(await app.command({type:'news_page',offset:0,anchor:null})).entries[0];
-    await news.locator('.news-title').click();
+    await page.locator(`#post-tree .post-link[data-post="${fx.postId}"]`).click();
     await expect(page.locator('#post-view')).toBeVisible();
+    await expect(page.locator('#new-count')).toBeHidden();
     await expect(page.locator('#post-reader .content-totals [role=status]')).toHaveText('Awaiting approval');
     await expect(page.locator('#post-approve')).toBeEnabled();
     await expect(page.getByText('Download approval required.',{exact:true})).toHaveCount(0);

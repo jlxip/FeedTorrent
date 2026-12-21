@@ -36,7 +36,10 @@ async function policy(page:any,value:string){await settings(page);await page.loc
 test('Markdown images show attachments and require HTTP consent, with session-scoped page grants and stable retries',async({page},info)=>{
  const x=await fixture(page);const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
  try{
-  await x.open();expect(x.requests).toEqual([]);await expect(page.locator('.reader-body select,.reader-body #reader-load-images')).toHaveCount(0);
+  let loads=0;
+  page.on('request',r=>{if(new URL(r.url()).pathname==='/api/image')loads++;});
+  await x.open();
+  expect(loads).toBe(1);expect(x.requests).toEqual([]);await expect(page.locator('.reader-body select,.reader-body #reader-load-images')).toHaveCount(0);
   await settings(page);await expect(page.locator('#reader-image-policy')).toHaveValue('inherit');await expect(page.locator('#reader-load-images')).toBeEnabled();await expect(page.locator('#reader-load-images')).toHaveText('Load external images now');await closeSettings(page);
   await x.row('External one').getByRole('button',{name:'Load image',exact:true}).click();await expect(x.row('External one').locator('img')).toBeVisible();
   expect(x.requests.filter(r=>r.path==='/linked')).toEqual([]);await expect(x.row('External two').locator('img')).toHaveCount(0);
@@ -94,7 +97,7 @@ test('followed and nested readers use verified attachments, post overrides and p
     'mark_catalog_read', 'read_post_version', 'read_link_targets',
   ]);
   let pending=true;
-  await page.route('**/api/image?**',async r=>{const u=new URL(r.request().url());if(pending&&u.searchParams.get('inspect')==='true'&&u.searchParams.get('context')==='torrent')await r.fulfill({json:{state:'pending'}});else await r.continue();});
+  await page.route('**/api/image?**',async r=>{const u=new URL(r.request().url());if(pending&&u.searchParams.get('context')==='torrent')await r.fulfill({status:409,json:{error:'Image is not downloaded and verified'}});else await r.continue();});
   for(const route of [`#/posts/${id}`,`#/posts/${id}/${parent.id}/torrent/${t.id}`]){
    pending=true;await page.goto(x.app.url+'/'+route);await expect(x.row('Attached photo')).toContainText('Image is not downloaded and verified');await expect(x.row('External one').getByRole('button',{name:'Load image',exact:true})).toBeVisible();await settings(page);await expect(page.locator('#reader-settings-title')).toHaveText('Post settings');await expect(page.locator('#reader-image-policy')).toHaveValue('ask');await closeSettings(page);
    pending=false;const current=snapshot.transfers.find((v:any)=>v.id===(route.includes('/torrent/')?t.id:parent.id))!;current.state='Seeding';await page.evaluate(s=>(window as any).__imagesEvents.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(s)})),snapshot);await expect(x.row('Attached photo').locator('img')).toBeVisible();current.state='Paused';
@@ -117,10 +120,10 @@ test('late image responses cannot replace another page and a new draft version a
   await x.row('External one').getByRole('button',{name:'Load image',exact:true}).click();await expect.poll(()=>x.requests.filter(r=>r.path==='/one').length).toBe(1);
   await page.locator('.reader-body').getByRole('link',{name:'Child',exact:true}).click();await expect(x.row('Child photo').getByRole('button',{name:'Load image',exact:true})).toBeVisible();release();
   let seen=false;const gate=new Promise<void>(r=>releaseAttachment=r);
-  await page.route('**/api/image?**',async r=>{const u=new URL(r.request().url());if(u.searchParams.get('context')==='own'&&u.searchParams.get('page')==='1'&&u.searchParams.get('inspect')==='true'){seen=true;await gate;await r.fulfill({json:{state:'ready'}}).catch(()=>{});}else await r.continue();});
-  let downloads=0;page.on('request',r=>{const u=new URL(r.url());if(u.pathname==='/api/image'&&u.searchParams.get('page')==='1'&&!u.searchParams.has('inspect'))++downloads;});
+  await page.route('**/api/image?**',async r=>{const u=new URL(r.request().url());if(u.searchParams.get('context')==='own'&&u.searchParams.get('page')==='1'){seen=true;await gate;await r.fulfill({contentType:'image/png',body:png(40,40)}).catch(()=>{});}else await r.continue();});
+  let downloads=0;page.on('request',r=>{const u=new URL(r.url());if(u.pathname==='/api/image'&&u.searchParams.get('page')==='1')++downloads;});
   await page.goBack();await expect.poll(()=>seen).toBe(true);await page.locator('.reader-body').getByRole('link',{name:'Child',exact:true}).click();releaseAttachment();
-  await expect(x.row('Child photo').getByRole('button',{name:'Load image',exact:true})).toBeVisible();await page.evaluate(()=>new Promise<void>(r=>requestAnimationFrame(()=>r())));expect(downloads).toBe(0);
+  await expect(x.row('Child photo').getByRole('button',{name:'Load image',exact:true})).toBeVisible();await page.evaluate(()=>new Promise<void>(r=>requestAnimationFrame(()=>r())));expect(downloads).toBe(1);await expect(x.row('Attached photo')).toHaveCount(0);
   await page.unroute('**/api/image?**');await page.goBack();await expect(x.row('External one').locator('img')).toBeVisible();
   const count=x.requests.filter(r=>r.path==='/one').length,post=await x.app.api('/api/publishing',{action:'get_post',id:x.id});post.draft.pages[0].body+='\n\nRevised page.';
   await x.app.api('/api/publishing',{action:'save_draft',id:x.id,revision:post.revision,draft:post.draft});

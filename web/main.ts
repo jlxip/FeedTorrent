@@ -1,3 +1,4 @@
+import {PostReading, postReadingRoute} from './post-read.js';
 import {initPublisherDialog,profileMagnet,setPublisherView} from './publisher.js';
 import {execute, events, capabilities,services} from './services.js';
 import {renderCapabilities} from './capabilities.js';
@@ -206,11 +207,21 @@ $('#delete-files').addEventListener('change',()=>{if(removalTarget?.kind==='torr
 async function downloadContent(id:string,c:Command){
   try{return await command(c);}catch(e){await sync();if(!state?.transfers.some(t=>t.id===id))throw e;}
 }
-const contentHost={openMagnet:openMagnetLink,download:downloadContent,call:(c:Command,refresh=true)=>refresh?command(c):send(c),remove:removeTorrent,pin:(id:string,pinned:boolean)=>pinTorrent(id,pinned),follow:(magnet:string)=>postUI.follow(magnet)};
+const contentHost={openMagnet:openMagnetLink,download:downloadContent,call:(c:Command,refresh=true)=>refresh?command(c):send(c),remove:removeTorrent,pin:(id:string,pinned:boolean)=>pinTorrent(id,pinned)};
 const libraryUI = new LibraryUI({...contentHost,action:c=>void action(c)});
 function showLibrary(id?: string) { libraryUI.open(id); }
 const newsUI = new NewsUI((c,refresh=true)=>refresh?command(c):send(c));
 const postUI=new PostsUI({...contentHost,transfer:(id)=>showLibrary(id),followed:()=>opened()});
+const readingUI = new PostReading({
+  openMagnet: openMagnetLink,
+  existing: async (uri,remote) => {
+    const source = await send({type:'inspect_source',uri}) as InspectedSource;
+    if (source.kind !== 'post') throw Error('Invalid post magnet');
+    return existingMagnetRoute(source,remote);
+  },
+  follow: (uri,remote,title) => postUI.follow(uri,source=>refreshMagnetRoute(source,remote),title),
+  download: (id,data) => downloadContent(id,{type:'add_torrent',data}),
+});
 const publishingUI=new PublishingUI(uri=>void openMagnetLink(uri),async (data,id,post)=>{
   try{await command({type:'add_torrent',data,origin:{kind:'own',id:post}});}
   catch(e){await sync();if(!state?.transfers.some(t=>t.id===id))throw e;}
@@ -304,7 +315,7 @@ $('#own-profile-remote').onclick=()=>{
   const profile=currentOwnProfile();
   if(!profile || !profile.profile_conflict)return;
   if(state?.posts.some(post=>post.id===profile.id))location.hash='#/posts/'+profile.id;
-  else postUI.follow(profile.magnet);
+  else location.hash=postReadingRoute(profile.magnet,[],true);
 };
 
 async function action(c: Command) {
@@ -358,6 +369,7 @@ function render() {
   $("#network-warning").hidden = !state?.warning;
   updateOpenButtons();
   postUI.render(state,connected);
+  readingUI.render(state,connected);
   publishingUI.render(state,connected);
   const ownProfile=currentOwnProfile();
   const route=location.hash.split('/');
@@ -383,11 +395,11 @@ async function sync(signal?: AbortSignal) {
 }
 let magnetRequest=0;
 let linkedOpen:number|null=null;
-function existingMagnetRoute(source:InspectedSource):string|null {
+function existingMagnetRoute(source:InspectedSource, remote=false):string|null {
   const same=(id:string)=>id.toLowerCase()===source.id.toLowerCase();
   if(source.kind==='post'){
     const own=state?.publishing.posts.find(p=>same(p.id));
-    if(own)return `#/own/${own.id}/read`;
+    if(own&&!remote)return `#/own/${own.id}/read`;
     const followed=state?.posts.find(p=>same(p.id));
     if(followed)return `#/posts/${followed.id}`;
   }else{
@@ -396,9 +408,9 @@ function existingMagnetRoute(source:InspectedSource):string|null {
   }
   return null;
 }
-async function refreshMagnetRoute(source:InspectedSource){
+async function refreshMagnetRoute(source:InspectedSource,remote=false){
   await sync();
-  return existingMagnetRoute(source);
+  return existingMagnetRoute(source,remote);
 }
 async function openMagnetLink(uri:string){
   const request=++magnetRequest,origin=location.hash;
@@ -410,7 +422,7 @@ async function openMagnetLink(uri:string){
     if(!current()||document.querySelector('dialog[open]'))return;
     notice('');
     if(route){navigateFromMagnet(route);return;}
-    if(source.kind==='post')postUI.follow(source.magnet,refreshMagnetRoute);
+    if(source.kind==='post')navigateFromMagnet(postReadingRoute(source.magnet));
     else{
       $<HTMLInputElement>('#magnet').value=source.uri;
       $('#magnet-error').textContent='';
@@ -468,7 +480,8 @@ $("#magnet-form").onsubmit = async (event) => {
     }
     if(source.kind==="post"){
       $<HTMLDialogElement>("#open-dialog").close();
-      if(state?.posts.some(f=>f.id===source.id)){navigateFromMagnet(`#/posts/${source.id}`);opened();}else{postUI.follow(source.magnet);}
+      navigateFromMagnet(existingMagnetRoute(source) || postReadingRoute(source.magnet));
+      opened();
     }else{await command({type:"add_magnet",uri});if(isMagnetURL()){navigateFromMagnet(`#/library/${source.id}`);opened();}else{opened();showLibrary();}}
   } catch (error) {
     $("#magnet-error").textContent = String(error);

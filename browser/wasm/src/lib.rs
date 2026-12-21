@@ -58,7 +58,9 @@ fn inspect(bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 fn describe(bytes: &[u8]) -> Option<Description> {
-    let meta = inspect(bytes).ok()?;
+    describe_metadata(&inspect(bytes).ok()?)
+}
+fn describe_metadata(meta: &Value) -> Option<Description> {
     Some(Description {
         id: meta["id"].as_str()?.into(),
         name: meta["name"].as_str()?.into(),
@@ -315,7 +317,43 @@ pub fn dispatch(v: Value) -> Result<Value> {
                 json!({"title":feedtorrent_core::source_preview::title(s(&v,"uri")?,s(&v,"id")?,&data(&v,"data")?)?}),
             )
         }
-        "inspect_torrent" => return inspect(&data(&v, "data")?),
+        "post_read_inspect" => {
+            let meta = feedtorrent_core::post_read::inspect(
+                s(&v, "uri")?,
+                s(&v, "id")?,
+                &data(&v, "metainfo")?,
+                v["approved"].as_str(),
+            )?;
+            let files = feedtorrent_core::post_read::files(&meta)?;
+            return Ok(
+                json!({"name":meta["name"],"total":meta["total"],"allowed":meta["allowed"],
+                "limit":feedtorrent_core::post_read::AUTOMATIC_BYTES,
+                "files":files,"piece_length":meta["piece_length"],"entries":meta["entries"]}),
+            );
+        }
+        "post_read_query" => {
+            return feedtorrent_core::post_read::query(
+                data(&v, "metainfo")?,
+                s(&v, "id")?,
+                s(&v, "name")?,
+                v["total"].as_u64().context("Missing catalog size")?,
+                serde_json::from_value(v["files"].clone())?,
+                feedtorrent_core::post_read::Source::Supplied(serde_json::from_value(
+                    v["data"].clone(),
+                )?),
+                serde_json::from_value(v["query"].clone())?,
+            )
+            .map(feedtorrent_core::post_read::Answer::into_json)
+        }
+        "inspect_torrent" => {
+            let meta = inspect(&data(&v, "data")?)?;
+            if v["summary"] == true {
+                return Ok(
+                    json!({"id":meta["id"],"name":meta["name"],"total":meta["total"],"catalog":meta["catalog"],"piece_length":meta["piece_length"]}),
+                );
+            }
+            return Ok(meta);
+        }
         "verified_files" => {
             return Ok(json!(feedtorrent_core::metadata::verified_files(
                 &v["meta"],
@@ -452,7 +490,17 @@ pub fn dispatch(v: Value) -> Result<Value> {
             "dirty"=>return Ok(json!(p.dirty())),
             "checkpoint"=>return Ok(json!(String::from_utf8(p.checkpoint()?)?)),
             "actions"=>{let checkpoint=s(&v,"checkpoint")?;if p.checkpoint()?!=checkpoint.as_bytes(){return Ok(json!([]));}p.acknowledge_checkpoint();return Ok(Value::Array(p.drain_actions().into_iter().map(action).filter(|a|!a.is_null()).collect()));},
-            "follow"=>{let config:Config=serde_json::from_value(v["config"].clone())?;feedtorrent_core::capabilities::Capabilities::web().check_follow(&config)?;return Ok(json!(p.follow(s(&v,"uri")?,config,now)?));},
+            "follow"=>{
+                let uri=s(&v,"uri")?;
+                let id=hex(&bep46::parse_magnet(uri)?.target());
+                if !p.followed(&id) {
+                    let config:Config=serde_json::from_value(v["config"].clone())?;
+                    feedtorrent_core::capabilities::Capabilities::web().check_follow(&config)?;
+                    let cached=(!v["record"].is_null()).then(|| record(&v["record"])).transpose()?;
+                    p.follow_with_record(uri,config,now,cached)?;
+                }
+                return Ok(json!(id));
+            },
             "configure"=>{let config:Config=serde_json::from_value(v["config"].clone())?;feedtorrent_core::capabilities::Capabilities::web().check_follow(&config)?;p.configure(s(&v,"id")?,config)?;},
             "unfollow"=>p.unfollow(s(&v,"id")?)?,
             "refresh"=>p.refresh(s(&v,"id")?,now)?,
@@ -479,7 +527,12 @@ pub fn dispatch(v: Value) -> Result<Value> {
             "page"=>{let page=p.page(s(&v,"post")?,s(&v,"catalog")?,v["offset"].as_u64().unwrap_or(0) as usize)?;return Ok(json!({"catalog":page.catalog,"entries":page.entries,"offset":page.offset,"total":page.total}));},
             "version"=>return Ok(json!({"sequence":p.read_post_version(s(&v,"post")?,s(&v,"catalog")?,v["sequence"].as_str())?})),
             "news"=>return Ok(serde_json::to_value(p.news_page(v["offset"].as_u64().unwrap_or(0) as usize,v["anchor"].as_str(),v["hide_read"].as_bool().unwrap_or(false))?)?),
-            "mark_read"=>{p.mark_news_read(s(&v,"post")?,s(&v,"sequence")?)?;},
+            "mark_read"=>{
+                let post=s(&v,"post")?;
+                if let Some(sequence)=p.news_for_catalog(post,s(&v,"catalog")?,v["sequence"].as_str()) {
+                    p.mark_news_read(post,&sequence)?;
+                }
+            },
             _=>bail!("Unknown browser operation: {op}"),
         }Ok(Value::Null)
     })
@@ -525,6 +578,24 @@ mod tests {
             .build(|_| Ok(std::io::Cursor::new(b"abc")))
             .unwrap()
             .metainfo
+    }
+    #[test]
+    fn piece_offsets_refer_to_the_original_metainfo() {
+        let bytes = catalog();
+        let meta = inspect(&bytes).unwrap();
+        assert!(meta.get("info").is_none() && meta.get("pieces").is_none());
+        let start = meta["pieces_offset"].as_u64().unwrap() as usize;
+        let count = meta["piece_count"].as_u64().unwrap() as usize;
+        let BValue::Dict(outer) = decode(&bytes).unwrap() else {
+            panic!()
+        };
+        let Some(BValue::Dict(info)) = outer.get(b"info".as_slice()) else {
+            panic!()
+        };
+        let Some(BValue::Bytes(hashes)) = info.get(b"pieces".as_slice()) else {
+            panic!()
+        };
+        assert_eq!(&bytes[start..start + 20 * count], hashes.as_ref());
     }
     #[test]
     fn public_catalog_padding_and_conventional_single_file() {

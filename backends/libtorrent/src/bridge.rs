@@ -108,6 +108,7 @@ pub mod ffi {
         fn inspect_torrent(data: &[u8]) -> Result<String>;
         fn describe_torrent(data: &[u8]) -> Result<NativeDescription>;
         fn description(self: &Session, id: &str) -> Result<NativeDescription>;
+        fn file_snapshot(self: &Session, id: &str) -> Result<Vec<NativeFile>>;
         fn file_at(self: &Session, id: &str, index: u32) -> Result<NativeFile>;
         fn allow_download(self: Pin<&mut Session>, id: &str) -> Result<()>;
         fn add(
@@ -119,6 +120,7 @@ pub mod ffi {
             active: bool,
             restore: bool,
             held: bool,
+            metainfo: &[u8],
         ) -> Result<()>;
         fn pause(self: Pin<&mut Session>, id: &str) -> Result<()>;
         fn resume(self: Pin<&mut Session>, id: &str) -> Result<()>;

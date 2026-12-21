@@ -30,8 +30,10 @@ public:
           bool isolated, bool ipv6_only);
   ~Session();
   void add(rust::Str id, rust::Slice<const std::uint8_t> source, bool magnet,
-           rust::Str path, bool active, bool restore, bool held);
+           rust::Str path, bool active, bool restore, bool held,
+           rust::Slice<const std::uint8_t> metainfo);
   NativeDescription description(rust::Str id) const;
+  rust::Vec<NativeFile> file_snapshot(rust::Str id) const;
   NativeFile file_at(rust::Str id, std::uint32_t index) const;
   void allow_download(rust::Str id);
   void configure_webtorrent(rust::Slice<const rust::String> trackers, rust::Str stun);

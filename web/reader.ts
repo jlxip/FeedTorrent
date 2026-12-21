@@ -1,9 +1,14 @@
 import {openPublisher,publisherPresentation,setPublisherView,type Publisher} from './publisher.js';
 import {sameReadingLocation} from './post-version.js';
 import {action as setAction,icon} from './actions.js';
-import type {Command,PostConfig,PostMode,Snapshot} from './types.js';
+import type {Command,Post,PostConfig,PostMode,Snapshot} from './types.js';
 import {markdown, relativePath, type MarkdownNode, type LibraryTarget} from './markdown.js';
 import {activeImages,ImagePanel,type ImageContext} from './images.js';
+export const resolvingPost = 'Resolving post…';
+export function postTitle(post:Post) {
+  if (post.local_name || post.name !== post.id.slice(0,12)+'…') return post.name;
+  return post.catalogs.find(c=>c.id===post.head && c.name===post.name)?.name;
+}
 export interface ReaderDates {created_at?:number|null;updated_at?:number|null;last_published?:boolean;}
 export type Crumb={name:string;href:string};
 export interface ReaderEntry {

@@ -118,6 +118,9 @@ test('a catalog reference previews without registration, then Download stays in 
     const before=(await app.api()).transfers.map(t=>({id:t.id,active:t.active}));
     const data=await app.command({type:'read_content',id:child.id,parent:parent.id,offset:0});expect(data.name).toBe('Model files');expect(data.source_index).toBe(1);expect(data.files[0].length).toBe(7);
     expect((await app.api()).transfers.map(t=>({id:t.id,active:t.active}))).toEqual(before);
+    expect(await app.command({type:'read_content',id:child.id,parent:parent.id,index:1,offset:0})).toEqual(data);
+    await expect(app.command({type:'read_content',id:child.id,parent:parent.id,index:0,offset:0})).rejects.toThrow('not available from this catalog');
+    expect(await app.command({type:'read_catalog_entry',id:parent.id,path:'model.torrent'})).toMatchObject({index:1,infohash:child.id});
     await expect(app.command({type:'read_content',id:'f'.repeat(40),parent:parent.id,offset:0})).rejects.toThrow('not available from this catalog');
     await page.goto(app.url+'/#/library/'+parent.id);await expect(page.locator('#library-reader .reader-body')).toContainText('A catalog page.');
     const linked=page.locator('#library-reader').getByRole('button',{name:'Linked torrent',exact:true});await expect(linked).toHaveCount(1);

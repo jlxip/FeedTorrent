@@ -48,7 +48,7 @@ test('linked torrents and nested catalogs are distinct from included and unident
   await expect(reader.getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(2);
   await expect(row(1)).toContainText('1.0 GiB');await expect(help).toHaveText('');
   for(const i of[2,3,4,5])await expect(row(i).getByRole('button',{name:'Linked torrent',exact:true})).toHaveCount(0);
-  await expect(row(5).getByRole('button',{name:'Follow post',exact:true})).toBeVisible();
+  await expect(row(5).getByRole('link',{name:'Other post',exact:true})).toBeVisible();
   await help.hover();await expect(tip).toBeVisible();await expect(tip).toHaveText('Linked torrent');
   await help.focus();await expect(help).toBeFocused();await page.keyboard.press('Escape');await expect(tip).toBeHidden();await expect(help).toBeFocused();
   const before=x.commands.filter(c=>['download_entry','add_torrent','reveal_entry'].includes(c.type));
@@ -248,13 +248,21 @@ test('the primary reader state follows resolution, approval and the live transfe
   const catalog=x.f.catalogs[0];catalog.ready=false;catalog.state='Waiting for metadata';catalog.total=0;
   const transfer={...x.snapshot.transfers[0],id:catalog.id,name:catalog.id,state:'Waiting for metadata',held:true,verified:0,total:0,progress:0,files:[],warning:'Tracker unavailable'};
   x.f.available=x.f.head=null;
+  x.f.name=x.f.id.slice(0,12)+'…';x.f.local_name='';
   await page.goto(x.app.url+'/#/posts/'+x.f.id);
   const reader=page.locator('#post-reader'),primary=reader.locator('.content-totals [role=status]');
   const warning=reader.locator('.alert[role=status]'),approve=page.locator('#post-approve');
-  await expect(primary).toHaveText('Resolving post…');
+  const title=page.locator('#post-title');
+  await expect(title).toHaveText('Resolving post…');
+  await expect(title).toHaveCSS('font-style','italic');
   await expect(approve).toBeHidden();
 
   x.f.head=catalog.id;await x.publish();
+  await expect(title).toHaveText('Resolving post…');
+  x.f.name=catalog.name='Welcome!';await x.publish();
+  await expect(title).toHaveText('Welcome!');
+  await expect(title).toHaveCSS('font-style','normal');
+  await expect(page.locator('#post-tree .post-link span')).toHaveText('Welcome!');
   await expect(primary).toHaveText('Waiting for metadata');
   x.snapshot.transfers.push(transfer);await x.publish();
   await expect(reader.getByText('Waiting for metadata',{exact:true})).toHaveCount(1);

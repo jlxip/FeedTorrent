@@ -26,6 +26,7 @@ test(
         await page.locator('#open-button').click();
         await page.locator('#magnet').fill(fx.postMagnet);
         await page.locator('#magnet-form button[type=submit]').click();
+        await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
         await expect(page.locator('#post-dialog')).toBeVisible();
         await expect(page.locator('#post-mode')).toHaveValue('current_catalog');
         await expect(page.locator('#post-limit')).toHaveValue('8');
@@ -40,6 +41,7 @@ test(
           await page.locator('#open-button').click();
           await page.locator('#magnet').fill(fx.postMagnet);
           await page.locator('#magnet-form button[type=submit]').click();
+          await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
           await expect(page.locator('#post-magnet')).toHaveValue(fx.postMagnet);
           await expect(page.locator('#post-name')).toHaveValue('My reading list');
           await expect(page.locator('#post-mode')).toHaveValue('mirror_catalogs');
@@ -60,6 +62,7 @@ test(
         await page.locator('#open-button').click();
         await page.locator('#magnet').fill(nextMagnet);
         await page.locator('#magnet-form button[type=submit]').click();
+        await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
         await expect(page.locator('#post-magnet')).toHaveValue(nextMagnet);
         await expect(page.locator('#post-name')).toHaveValue('');
         await expect(page.locator('#post-mode')).toHaveValue('current_catalog');
@@ -67,6 +70,7 @@ test(
         await page.locator('#post-name').fill('Unsent next post');
         await page.mouse.click(2, 2);
         await expect(page.locator('#post-dialog')).toBeHidden();
+        await page.goBack();
         await expect(page.locator('.catalog-row')).toHaveCount(3);
         await expect(page.locator('.catalog-row').first()).toContainText('source');
         await expect(page.locator('.catalog-row').first().getByRole('button', {
@@ -106,11 +110,13 @@ test(
         await page.locator('#open-button').click();
         await page.locator('#magnet').fill(nextMagnet);
         await page.locator('#magnet-form button[type=submit]').click();
+        await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
         await expect(page.locator('#post-dialog')).toBeVisible();
         await expect(page.locator('#post-name')).toHaveValue('Unsent next post');
         await expect(page.locator('#post-magnet')).toHaveValue(nextMagnet);
         await page.mouse.click(2, 2);
         await expect(page.locator('#post-dialog')).toBeHidden();
+        await page.goBack();
         await page.setViewportSize({width: 320, height: 740});
         await expect
             .poll(

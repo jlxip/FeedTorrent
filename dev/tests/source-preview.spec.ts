@@ -34,45 +34,68 @@ test('new URL confirms once and replaces history; existing destinations do not a
   await page.goto(x.app.url+'/#/open?magnet='+encodeURIComponent(magnet));await expect(page).toHaveURL(new RegExp('#/library/'+id+'$'));await expect(page.locator('dialog[open]')).toHaveCount(0);expect(JSON.stringify(x.snapshot.transfers)).toBe(before);expect(x.mutations).toHaveLength(1);
  }finally{await cleanup(x.root,x.app);}
 });
-test('post URL previews without filling Name, confirms and respects cancellation',async({page})=>{
- const x=await fixture(page);try{
-  await page.goto(x.app.url+'/#/open?magnet='+encodeURIComponent(post));await expect(page.locator('#post-dialog')).toHaveAttribute('open','');await expect(page.locator('#post-dialog')).toBeVisible();await expect(page.locator('#post-preview')).toHaveText('Real <b> title & +');await expect(page.locator('#post-name')).toHaveValue('');expect(x.mutations).toEqual([]);
-  await page.locator('#post-submit').click();await expect(page).toHaveURL(/#\/posts\/[a-f0-9]{40}$/);expect(x.mutations).toHaveLength(1);expect(x.mutations[0].type).toBe('follow_post');
-  await page.goto(x.app.url+'/#/open?magnet='+encodeURIComponent(post));await expect(page.locator('#post-dialog')).toHaveAttribute('open','');await expect(page.locator('#post-dialog')).toBeVisible();await page.locator('#post-dialog [data-close]').click();await expect(page).toHaveURL(/#\/new$/);expect(x.mutations).toHaveLength(1);
- }finally{await cleanup(x.root,x.app);}
-});
-for(const phase of ['inspecting','opened'])test(`a delayed close from confirmation cannot cancel a later magnet URL while ${phase}`,async({page})=>{
- await page.addInitScript(()=>{
-  const w=window as any;let pending:HTMLDialogElement|null=null;
-  document.addEventListener('close',event=>{
-   if(w.holdPostClose&&(event.target as HTMLElement).id==='post-dialog'){
-    event.stopImmediatePropagation();pending=event.target as HTMLDialogElement;
-   }
-  },true);
-  w.pendingPostClose=()=>pending!==null;
-  w.releasePostClose=()=>{w.holdPostClose=false;const dialog=pending;pending=null;dialog?.dispatchEvent(new Event('close'));};
- });
- const x=await fixture(page);let release=()=>{};try{
-  const url=x.app.url+'/#/open?magnet='+encodeURIComponent(post);
-  await page.goto(url);await expect(page.locator('#post-dialog')).toHaveAttribute('open','');
-  await page.evaluate(()=>(window as any).holdPostClose=true);
-  await page.locator('#post-submit').click();await expect(page).toHaveURL(/#\/posts\/[a-f0-9]{40}$/);
-  await expect.poll(()=>page.evaluate(()=>(window as any).pendingPostClose())).toBe(true);
-  let entered=()=>{};const inspecting=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r);
-  await page.route('**/api/commands',async route=>{
-   if(route.request().postDataJSON().type==='inspect_source'){entered();await gate;}
-   await route.fallback();
+test('post URL opens the reader and Follow still requires explicit confirmation',async({page})=>{
+ const x=await fixture(page);let release=()=>{};
+ try{
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  let loads=0;
+  await page.route('**/api/post-read',async route=>{
+   loads++;
+   await blocked;
+   await route.fulfill({json:{phase:'approval',id,name:'Real <b> title & +',total:100,limit:10}}).catch(()=>{});
   });
-  await page.goto(url);await inspecting;
-  if(phase==='inspecting'){await page.evaluate(()=>(window as any).releasePostClose());await expect(page).toHaveURL(url);}
-  release();await expect(page.locator('#post-dialog')).toHaveAttribute('open','');
+  const url=x.app.url+'/#/open?magnet='+encodeURIComponent(post);
+  await page.goto(url);
+  await expect(page.locator('#post-reading')).toBeVisible();
+  await expect(page.locator('dialog[open]')).toHaveCount(0);
+  expect(x.mutations).toEqual([]);
+  const follow=page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true});
+  await expect.poll(()=>loads).toBe(1);
+  await follow.click();
+  await expect(page.locator('#post-preview')).toHaveText('Loading title…');
+  expect(x.previews).toEqual([]);
+  release();
   await expect(page.locator('#post-preview')).toHaveText('Real <b> title & +');
-  if(phase==='opened'){
-   await page.evaluate(()=>(window as any).releasePostClose());await expect(page.locator('#post-preview')).toHaveText('Real <b> title & +');
-   await page.locator('#post-submit').click();await expect(page).toHaveURL(/#\/posts\/[a-f0-9]{40}$/);expect(x.mutations).toHaveLength(2);
-  }else{
-   await page.locator('#post-dialog [data-close]').click();await expect(page).toHaveURL(/#\/new$/);expect(x.mutations).toHaveLength(1);
-  }
+  expect(x.previews).toEqual([]);
+  expect(loads).toBe(1);
+  await expect(page.locator('#post-name')).toHaveValue('');
+  await page.locator('#post-name').fill('Local name');
+  await page.locator('#post-dialog [data-close]').click();
+  await expect(page).toHaveURL(/#\/read\?magnet=/);
+  expect(x.mutations).toEqual([]);
+  await follow.click();
+  await expect(page.locator('#post-name')).toHaveValue('Local name');
+  await page.locator('#post-submit').click();
+  await expect(page).toHaveURL(/#\/posts\/[a-f0-9]{40}$/);
+  expect(x.mutations).toHaveLength(1);
+  expect(x.mutations[0]).toMatchObject({type:'follow_post',config:{name:'Local name'}});
+ }finally{release();await cleanup(x.root,x.app);}
+});
+test('leaving the temporary reader cancels resolution and discards a late catalog',async({page})=>{
+ const x=await fixture(page);let release=()=>{};
+ try{
+  let started=()=>{};
+  const seen=new Promise<void>(resolve=>{started=resolve;});
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  let queries=0;
+  await page.route('**/api/post-read',async route=>{
+   const request=route.request().postDataJSON();
+   if(request.type==='load'){started();await blocked;}
+   else queries++;
+   await route.fulfill({json:{phase:'ready',id,name:'Late catalog',total:10}}).catch(()=>{});
+  });
+  await page.goto(x.app.url+'/#/open?magnet='+encodeURIComponent(post));
+  await seen;
+  const heading=page.locator('#post-reading-heading');
+  await expect(heading).toHaveText('Resolving post…');
+  await expect(heading).toHaveCSS('font-style','italic');
+  await page.locator('#transfers-nav').click();
+  await expect(page).toHaveURL(/#\/library$/);
+  await expect.poll(()=>x.cancels.length).toBe(1);
+  release();
+  await expect(page.locator('#post-reading')).toBeHidden();
+  expect(x.mutations).toEqual([]);
+  expect(queries).toBe(0);
  }finally{release();await cleanup(x.root,x.app);}
 });
 test('manual editing cancels stale previews; confirmation never waits for a title',async({page})=>{

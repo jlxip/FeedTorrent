@@ -1,4 +1,4 @@
-use crate::{api_error, App, Settings};
+use crate::{api_error, post_read::Verified, App, Settings};
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{Path, State},
@@ -25,8 +25,8 @@ use std::{
 
 #[derive(Clone)]
 pub struct Service {
-    isolated: bool,
-    bootstrap: String,
+    pub(super) isolated: bool,
+    pub(super) bootstrap: String,
     active: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     canceled: Arc<Mutex<BTreeMap<String, Instant>>>,
 }
@@ -36,7 +36,7 @@ pub struct Request {
     token: String,
     uri: String,
 }
-struct Registration {
+pub(super) struct Registration {
     token: String,
     active: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     canceled: Arc<AtomicBool>,
@@ -49,14 +49,14 @@ impl Drop for Registration {
         }
     }
 }
-struct Probe {
-    backend: Option<LibtorrentBackend>,
-    dir: PathBuf,
+pub(super) struct Probe {
+    pub(super) backend: Option<LibtorrentBackend>,
+    pub(super) dir: ProbeDirectory,
 }
-impl Drop for Probe {
+pub(super) struct ProbeDirectory(pub PathBuf);
+impl Drop for ProbeDirectory {
     fn drop(&mut self) {
-        drop(self.backend.take());
-        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
             eprintln!("Preview cleanup: {error}");
         }
     }
@@ -70,7 +70,7 @@ impl Service {
             canceled: Default::default(),
         }
     }
-    fn register(&self, token: &str) -> Result<(Registration, Arc<AtomicBool>)> {
+    pub(super) fn register(&self, token: &str) -> Result<(Registration, Arc<AtomicBool>)> {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("Invalid preview token");
         }
@@ -124,12 +124,21 @@ pub async fn resolve(State(app): State<Arc<App>>, Json(request): Json<Request>) 
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
     };
-    let settings = app.view.borrow().settings.clone();
-    let isolated = app.source_preview.isolated;
-    let bootstrap = app.source_preview.bootstrap.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _registration = registration;
-        probe(&request.uri, isolated, &bootstrap, &settings, canceled)
+        let uri = if let Ok(key) = bep46::parse_magnet(&request.uri) {
+            bep46::format_magnet(&key)
+        } else {
+            feedtorrent_bep::normalize_magnet_input(&request.uri)?
+        };
+        let value = if let Some(cached) = app.post_read.cached_source(&uri) {
+            cached
+        } else {
+            let value = probe(&app, uri, canceled)?;
+            app.post_read.remember_title(value.clone())?;
+            value
+        };
+        Ok::<_, anyhow::Error>((!value.name.trim().is_empty()).then_some(value.name))
     })
     .await;
     match result {
@@ -138,44 +147,129 @@ pub async fn resolve(State(app): State<Arc<App>>, Json(request): Json<Request>) 
         Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
-fn probe(
-    uri: &str,
-    isolated: bool,
-    bootstrap: &str,
-    settings: &Settings,
-    canceled: Arc<AtomicBool>,
-) -> Result<Option<String>> {
+fn probe(app: &App, uri: String, canceled: Arc<AtomicBool>) -> Result<Verified> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let check = || -> Result<()> {
-        if canceled.load(Ordering::Relaxed) {
-            bail!("Preview canceled");
-        }
-        if Instant::now() >= deadline {
-            bail!("Title unavailable");
-        }
-        Ok(())
+    let check = || check_probe(&canceled, deadline);
+    let settings = app.view.borrow().settings.clone();
+    let create = || {
+        Probe::new(
+            &std::env::temp_dir(),
+            app.source_preview.isolated,
+            &app.source_preview.bootstrap,
+            &settings,
+        )
     };
+    let mut probe = None;
+    let record = if bep46::parse_magnet(&uri).is_ok() {
+        let backend = probe.insert(create()?).backend.as_mut().unwrap();
+        resolve_record(backend, &uri, &check, deadline)?
+    } else {
+        None
+    };
+    let target = source_preview::target(&uri, record.clone())?;
+    let metainfo = match app.post_read.metainfo(&target.id) {
+        Some(bytes) => bytes,
+        None => {
+            let mut probe = match probe {
+                Some(p) => p,
+                None => create()?,
+            };
+            Arc::from(probe.fetch_metadata(&target.id, &target.uri, &check)?)
+        }
+    };
+    let meta = source_preview::metadata(&uri, &target.id, &metainfo)?;
     check()?;
-    let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let dir = std::env::temp_dir().join(format!(
-        "feedtorrent-preview-{}",
-        feedtorrent_posts::hex(&random)
-    ));
-    std::fs::create_dir(&dir)?;
-    let mut probe = Probe { backend: None, dir };
-    probe.backend = Some(LibtorrentBackend::new(
-        probe.dir.to_str().context("Invalid preview directory")?,
-        0,
-        bootstrap,
-        isolated,
-    )?);
-    let backend = probe.backend.as_mut().unwrap();
-    backend.configure_webtorrent(
-        &settings.webtorrent_trackers,
-        &settings.webtorrent_stun_server,
-    )?;
-    let record = if let Ok(key) = bep46::parse_magnet(uri) {
+    Ok(Verified {
+        uri,
+        id: target.id,
+        metainfo,
+        record,
+        name: meta["name"].as_str().context("Missing title")?.to_owned(),
+        total: meta["total"].as_u64().context("Missing size")?,
+    })
+}
+
+pub(super) fn check_probe(canceled: &AtomicBool, deadline: Instant) -> Result<()> {
+    if canceled.load(Ordering::Relaxed) {
+        bail!("Request canceled");
+    }
+    if Instant::now() >= deadline {
+        bail!("Torrent unavailable or timed out");
+    }
+    Ok(())
+}
+
+impl Probe {
+    pub(super) fn fetch_metadata(
+        &mut self,
+        id: &str,
+        uri: &str,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let backend = self.backend.as_mut().unwrap();
+        backend.stage(AddTransfer {
+            id,
+            source: TorrentSource::Magnet(uri),
+            save_path: self
+                .dir
+                .0
+                .join("payload")
+                .to_str()
+                .context("Invalid preview directory")?,
+            active: true,
+            restore: false,
+        })?;
+        loop {
+            check()?;
+            backend.snapshot()?;
+            if let Some(info) = backend.info_bytes(id)? {
+                let mut bytes = b"d4:info".to_vec();
+                bytes.extend_from_slice(&info);
+                bytes.push(b'e');
+                return Ok(bytes);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub(super) fn new(
+        root: &std::path::Path,
+        isolated: bool,
+        bootstrap: &str,
+        settings: &Settings,
+    ) -> Result<Self> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let dir = root.join(format!(
+            "feedtorrent-preview-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        std::fs::create_dir(&dir)?;
+        let mut probe = Probe {
+            backend: None,
+            dir: ProbeDirectory(dir),
+        };
+        probe.backend = Some(LibtorrentBackend::new(
+            probe.dir.0.to_str().context("Invalid preview directory")?,
+            0,
+            bootstrap,
+            isolated,
+        )?);
+        probe.backend.as_mut().unwrap().configure_webtorrent(
+            &settings.webtorrent_trackers,
+            &settings.webtorrent_stun_server,
+        )?;
+        Ok(probe)
+    }
+}
+
+pub(super) fn resolve_record(
+    backend: &mut LibtorrentBackend,
+    uri: &str,
+    check: &impl Fn() -> Result<()>,
+    deadline: Instant,
+) -> Result<Option<feedtorrent_bep::bep44::MutableRecord>> {
+    Ok(if let Ok(key) = bep46::parse_magnet(uri) {
         let request = loop {
             check()?;
             backend.snapshot()?;
@@ -209,25 +303,5 @@ fn probe(
         }
     } else {
         None
-    };
-    let target = source_preview::target(uri, record)?;
-    let save = probe.dir.join("payload");
-    backend.stage(AddTransfer {
-        id: &target.id,
-        source: TorrentSource::Magnet(&target.uri),
-        save_path: save.to_str().context("Invalid preview directory")?,
-        active: true,
-        restore: false,
-    })?;
-    loop {
-        check()?;
-        backend.snapshot()?;
-        if let Some(info) = backend.info_bytes(&target.id)? {
-            let mut bytes = b"d4:info".to_vec();
-            bytes.extend_from_slice(&info);
-            bytes.push(b'e');
-            return source_preview::title(uri, &target.id, &bytes);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    })
 }

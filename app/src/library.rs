@@ -2,9 +2,9 @@ use super::*;
 pub(super) use feedtorrent_core::library::LibraryPost;
 pub(super) fn project(view: &Snapshot) -> Vec<LibraryPost> {
     feedtorrent_core::library::project(&feedtorrent_core::content::Snapshot {
-        transfers: view.transfers.clone(),
-        posts: view.posts.clone(),
-        publishing: view.publishing.clone(),
+        transfers: &view.transfers,
+        posts: &view.posts,
+        publishing: &view.publishing,
     })
 }
 impl Engine {

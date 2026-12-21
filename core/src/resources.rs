@@ -31,7 +31,11 @@ impl Need {
         }
     }
 }
-fn materialize_body(native: &Materialized<'_>, id: &str, mut value: Value) -> Result<Value> {
+pub(crate) fn materialize_body(
+    native: &Materialized<'_>,
+    id: &str,
+    mut value: Value,
+) -> Result<Value> {
     if let Some(key) = value.as_object_mut().unwrap().remove("body_path") {
         let index = key
             .as_str()
@@ -57,16 +61,18 @@ pub struct Data {
     pub bytes: Option<Vec<u8>>,
     pub error: Option<String>,
 }
+pub type ReadFile<'a> = dyn Fn(usize, usize) -> Result<Vec<u8>> + 'a;
 pub struct Materialized<'a> {
-    pub view: &'a Snapshot,
+    pub read: Option<&'a ReadFile<'a>>,
+    pub view: &'a Snapshot<'a>,
     pub data: BTreeMap<String, Data>,
     pub needs: RefCell<BTreeSet<Need>>,
 }
 impl Materialized<'_> {
-    fn get(&self, need: Need) -> Result<Vec<u8>> {
+    fn get(&self, need: Need) -> Result<&[u8]> {
         if let Some(data) = self.data.get(&need.key()) {
             if let Some(bytes) = &data.bytes {
-                return Ok(bytes.clone());
+                return Ok(bytes);
             }
             bail!(
                 "{}",
@@ -78,7 +84,7 @@ impl Materialized<'_> {
     }
     fn meta(&self, id: &str) -> Result<Value> {
         let bytes = self.get(Need::Metainfo { id: id.into() })?;
-        let value = crate::metadata::inspect(&bytes)?;
+        let value = crate::metadata::inspect(bytes)?;
         if value["id"] != id {
             bail!("Torrent identity mismatch");
         }
@@ -123,14 +129,33 @@ fn describe(meta: Value) -> Result<Description> {
     })
 }
 impl Backend for Materialized<'_> {
+    fn reference_start(&self, parent: &str) -> usize {
+        // A hash-only lookup keeps just the current candidate between rounds.
+        let prefix = format!("file/{parent}/");
+        self.data
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix)?.parse::<usize>().ok())
+            .min()
+            .unwrap_or(0)
+    }
+    fn pending(&self) -> bool {
+        !self.needs.borrow().is_empty()
+    }
     fn ensure(&self, id: &str) -> Result<()> {
         self.transfer(id).map(|_| ())
     }
     fn info_bytes(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        match self.meta(id) {
-            Ok(meta) => Ok(Some(serde_json::from_value(meta["info"].clone())?)),
-            Err(_) => Ok(None),
+        let Ok(bytes) = self.get(Need::Metainfo { id: id.into() }) else {
+            return Ok(None);
+        };
+        use feedtorrent_bep::bep49::{inspect_item, ItemContent};
+        let ItemContent::Torrent(item) = inspect_item(bytes) else {
+            bail!("Invalid torrent metainfo");
+        };
+        if feedtorrent_posts::hex(&item.infohash()) != id {
+            bail!("Torrent identity mismatch");
         }
+        Ok(Some(item.info().to_vec()))
     }
     fn file_at(&self, id: &str, index: usize) -> Result<TorrentFile> {
         self.transfer(id)?
@@ -154,6 +179,10 @@ impl Backend for Materialized<'_> {
         describe(crate::metadata::inspect(data)?)
     }
     fn read_file(&self, id: &str, index: usize, limit: usize) -> Result<Vec<u8>> {
+        if let Some(read) = self.read {
+            self.transfer(id)?;
+            return read(index, limit);
+        }
         let data = self.get(Need::File {
             id: id.into(),
             index,
@@ -162,7 +191,7 @@ impl Backend for Materialized<'_> {
         if data.len() > limit {
             bail!("Content metadata exceeds limit");
         }
-        Ok(data)
+        Ok(data.to_vec())
     }
     fn resource(&self, id: &str, name: &str) -> Result<String> {
         let t = self.transfer(id)?;
@@ -186,12 +215,18 @@ pub enum Query {
     Reference {
         parent: String,
         id: String,
+        index: Option<usize>,
     },
     Content {
         id: String,
         parent: Option<String>,
+        index: Option<usize>,
         #[serde(default)]
         offset: usize,
+    },
+    Entry {
+        id: String,
+        path: String,
     },
     LinkTargets {
         id: String,
@@ -225,12 +260,20 @@ pub fn query(
     for transfer in &mut transfers {
         state.retention.decorate(transfer);
     }
+    let library = matches!(query, Query::Library | Query::History { .. });
+    let posts = if library { manager.views() } else { Vec::new() };
+    let publishing = if library {
+        crate::publishing::summary(&state.library, String::new())
+    } else {
+        Default::default()
+    };
     let view = Snapshot {
-        transfers,
-        posts: manager.views(),
-        publishing: crate::publishing::summary(&state.library, String::new()),
+        transfers: &transfers,
+        posts: &posts,
+        publishing: &publishing,
     };
     let native = Materialized {
+        read: None,
         view: &view,
         data,
         needs: RefCell::new(BTreeSet::new()),
@@ -242,15 +285,21 @@ pub fn query(
     let value = (|| -> Result<Value> {
         Ok(match query {
             Query::Retention => json!({"edges":crate::retention::scan_catalogs(&reader)}),
-            Query::Reference { parent, id } => {
-                reader.content_reference(&parent, &id)?;
+            Query::Reference { parent, id, index } => {
+                reader.reference_source(&parent, &id, index)?;
                 json!({"ok":true})
             }
-            Query::Content { id, parent, offset } => materialize_body(
+            Query::Content {
+                id,
+                parent,
+                index,
+                offset,
+            } => materialize_body(
                 &native,
                 &id,
-                reader.read_content(&id, parent.as_deref(), offset)?,
+                reader.read_indexed_content(&id, parent.as_deref(), index, offset)?,
             )?,
+            Query::Entry { id, path } => json!(reader.entry_by_path(&id, &path)?),
             Query::LinkTargets { id, paths } => json!(reader.link_targets(&id, &paths)?),
             Query::Body { id } => materialize_body(&native, &id, reader.read_body_source(&id)?)?,
             Query::Dates { id } => {
@@ -269,7 +318,7 @@ pub fn query(
                         *page,
                         Previous {
                             fingerprint: p.fingerprint.clone(),
-                            metainfo: bytes,
+                            metainfo: bytes.to_vec(),
                             dates,
                         },
                     );
@@ -289,7 +338,7 @@ pub fn query(
                                 page,
                                 Previous {
                                     fingerprint: p.fingerprint,
-                                    metainfo: bytes,
+                                    metainfo: bytes.to_vec(),
                                     dates: date,
                                 },
                             );

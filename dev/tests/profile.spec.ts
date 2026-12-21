@@ -153,10 +153,9 @@ test('a remote profile that appears during creation blocks publishing and preser
     await page.goto(rival.url+'/#/own/'+id);
     await expect(page.locator('#own-body')).toHaveValue('The local draft to preserve');
     await page.getByRole('button',{name:'Open published profile',exact:true}).click();
-    await expect(page.locator('#post-magnet')).toHaveValue('magnet:?xs=urn:btpk:'+key);
-    await page.locator('#post-submit').click();
-    await expect(page).toHaveURL(new RegExp('#/posts/'+id+'$'));
-    await expect(page.locator('#post-reader')).toContainText('The remote profile');
+    await expect(page).toHaveURL(/#\/read\?magnet=/);
+    await expect(page.locator('#post-reading')).toContainText('The remote profile');
+    expect((await rival.api()).posts.some((post:any)=>post.id===id)).toBe(false);
     const saved=await rival.api('/api/publishing',{action:'get_post',id});
     expect(saved.draft.pages[0].body).toBe('The local draft to preserve');
   } finally {

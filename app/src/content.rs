@@ -26,41 +26,54 @@ pub(super) fn preview(data: &[u8]) -> Result<Value> {
         description(LibtorrentBackend::describe_torrent(data)?),
     )
 }
-struct NativeReader<'a>(&'a Engine);
+use feedtorrent_bep::BackendFile;
+use std::{cell::RefCell, collections::BTreeMap};
+
+struct NativeReader<'a> {
+    engine: &'a Engine,
+    files: RefCell<BTreeMap<String, Vec<Option<BackendFile>>>>,
+}
+impl NativeReader<'_> {
+    fn file(
+        &self,
+        id: &str,
+        select: impl FnOnce(&[Option<BackendFile>]) -> Option<&BackendFile>,
+    ) -> Result<TorrentFile> {
+        let mut files = self.files.borrow_mut();
+        if !files.contains_key(id) {
+            files.insert(id.to_owned(), self.engine.native.file_snapshot(id)?);
+        }
+        let f = select(&files[id]).context("Unknown torrent file")?;
+        Ok(TorrentFile {
+            name: f.name.clone(),
+            length: f.length,
+            verified: f.verified,
+            ready: f.length == f.verified,
+        })
+    }
+}
 impl Backend for NativeReader<'_> {
     fn ensure(&self, id: &str) -> Result<()> {
-        self.0.record(id).map(|_| ())
+        self.engine.record(id).map(|_| ())
     }
     fn info_bytes(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.native.info_bytes(id)?)
+        Ok(self.engine.native.info_bytes(id)?)
     }
     fn file_at(&self, id: &str, index: usize) -> Result<TorrentFile> {
-        let f = self.0.native.file_at(id, index)?;
-        Ok(TorrentFile {
-            name: f.name,
-            length: f.length,
-            verified: f.verified,
-            ready: f.length == f.verified,
-        })
+        self.file(id, |files| files.get(index)?.as_ref())
     }
     fn file_by_name(&self, id: &str, name: &str) -> Result<TorrentFile> {
-        let f = self.0.native.file_by_name(id, name)?;
-        Ok(TorrentFile {
-            name: f.name,
-            length: f.length,
-            verified: f.verified,
-            ready: f.length == f.verified,
-        })
+        self.file(id, |files| files.iter().flatten().find(|f| f.name == name))
     }
     fn description(&self, id: &str) -> Result<rules::Description> {
-        Ok(description(self.0.native.description(id)?))
+        Ok(description(self.engine.native.description(id)?))
     }
     fn inspect(&self, data: &[u8]) -> Result<rules::Description> {
         Ok(description(LibtorrentBackend::describe_torrent(data)?))
     }
     fn read_file(&self, id: &str, index: usize, limit: usize) -> Result<Vec<u8>> {
-        let file = self.0.native.file_at(id, index)?;
-        let path = self.0.verified_path(id, &file.name)?;
+        let file = self.file_at(id, index)?;
+        let path = self.engine.verified_path(id, &file.name)?;
         use std::io::Read;
         let mut data = Vec::new();
         File::open(path)?
@@ -70,7 +83,7 @@ impl Backend for NativeReader<'_> {
     }
     fn resource(&self, id: &str, name: &str) -> Result<String> {
         Ok(self
-            .0
+            .engine
             .verified_path(id, name)?
             .to_string_lossy()
             .into_owned())
@@ -79,27 +92,28 @@ impl Backend for NativeReader<'_> {
 impl Engine {
     pub(super) fn with_reader<T>(&self, query: impl FnOnce(&Reader<'_>) -> T) -> T {
         let view = rules::Snapshot {
-            transfers: self.view.transfers.clone(),
-            posts: self.view.posts.clone(),
-            publishing: self.view.publishing.clone(),
+            transfers: &self.view.transfers,
+            posts: &self.view.posts,
+            publishing: &self.view.publishing,
         };
         query(&Reader {
             view: &view,
-            native: &NativeReader(self),
+            native: &NativeReader {
+                engine: self,
+                files: Default::default(),
+            },
         })
     }
     pub(super) fn catalog_dates(&self, id: &str) -> Option<feedtorrent_posts::dates::Dates> {
         self.with_reader(|r| r.catalog_dates(id))
     }
-    pub(super) fn content_reference(&self, parent: &str, id: &str) -> Result<Value> {
-        self.with_reader(|r| r.content_reference(parent, id))
-    }
     pub(super) fn read_content(
         &self,
         id: &str,
         parent: Option<&str>,
+        index: Option<usize>,
         offset: usize,
     ) -> Result<Value> {
-        self.with_reader(|r| r.read_content(id, parent, offset))
+        self.with_reader(|r| r.read_indexed_content(id, parent, index, offset))
     }
 }

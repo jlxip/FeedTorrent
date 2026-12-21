@@ -45,7 +45,7 @@ export interface Transfer {
 export type InspectedSource =
   | {ok:true;kind:'post';magnet:string;id:string}
   | {ok:true;kind:'torrent';uri:string;id:string};
-export type SourceOrigin={kind:'own';id:string}|{kind:'catalog';parent:string};
+export type SourceOrigin={kind:'own';id:string}|{kind:'catalog';parent:string;index?:number};
 export type RemovalTarget={kind:'post';post_kind:'own'|'followed';id:string}|{kind:'unpin';id:string}|{kind:'torrent';id:string;delete_files:boolean};
 export interface RemovalPreview {revision:string;target:RemovalTarget;deleting:string[];shared:string[];protected:string[];bytes:number;names:string[];shared_names:string[];protected_names:string[];used_by?:string[];}
 export interface Cleanup {id:number;target:RemovalTarget|{kind:'mirror';id:string};detached:boolean;remaining:string[];error:string;}
@@ -87,7 +87,7 @@ export interface ContentData {
   body_state:'metadata'|'absent'|'pending'|'ready'|'error';body_error:string;error:string;
   source?:number[];source_uri?:string;source_index?:number;catalog_magnet?:string|null;previous?:string|null;archive?:string|null;
 }
-export type Command = {type:'read_link_targets';id:string;post?:string;paths:string[]}|{type:'set_publisher_name';key:string;name:string}|{type:'recover_profile'}|{type:'prepare_post_edit';id:string}|{type:'take_initial_post'}|{type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;offset:number}|{
+export type Command = {type:'read_catalog_entry';id:string;path:string}|{type:'read_link_targets';id:string;post?:string;paths:string[]}|{type:'set_publisher_name';key:string;name:string}|{type:'recover_profile'}|{type:'prepare_post_edit';id:string}|{type:'take_initial_post'}|{type:'read_post_version';post:string;catalog:string;sequence?:string|null}|{type:'read_post_history';post_kind:'own'|'followed';id:string}|{type:'read_peers';id:string}|{type:'set_image_preferences';update:{scope:'global';automatic:boolean}|{scope:'post';id:string;policy:'always'|'ask'|null}}|{type:'preview_removal';target:RemovalTarget}|{type:'delete_post';post_kind:'own'|'followed';id:string;revision:string}|{type:'set_pin';id:string;pinned:boolean;revision?:string}|{type:'retry_cleanup';id:number}|PostCommand|{type:'read_content';id:string;parent?:string;index?:number;offset:number}|{
   type: 'add_magnet';
   uri: string;
   origin?:SourceOrigin

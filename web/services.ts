@@ -1,3 +1,4 @@
+import type {PostReadProgress,PostReadRequest} from './post-read.js';
 import type {Command,Snapshot,Capabilities} from './types.js';
 import type {Draft} from './creation.js';
 import type {ImportOwner} from './file-imports.js';
@@ -21,14 +22,14 @@ export type CreationCommand=
  |{action:'delete_draft'|'create_torrent';id:string;revision:number}
  |{action:'cancel';id:string;operation:number}
  |{action:'bind_post';id:string;revision:number;password:string;confirmation:string};
-export type ImageRef={kind:'image';context:'torrent';id:string;path:string}|{kind:'image';context:'own';id:string;path:string;page:number;revision:number};
-export type ResourceRef=ImageRef|{kind:'torrent';id:string}|{kind:'backup';full:boolean;token:string};
+export type ImageRef={kind:'image';context:'torrent'|'post_read';id:string;path:string}|{kind:'image';context:'own';id:string;path:string;page:number;revision:number};
+export type ResourceRef=ImageRef|{kind:'post_read_file';id:string;index:number}|{kind:'torrent';id:string}|{kind:'backup';full:boolean;token:string};
 export type AppOperation=
- |{kind:'source_preview';uri:string}|{kind:'snapshot'}|{kind:'command';command:Command}|{kind:'publishing';command:PublishingCommand}|{kind:'creation';command:CreationCommand}
+ |{kind:'post_read';request:PostReadRequest;progress?:(value:PostReadProgress)=>void}|{kind:'source_preview';uri:string}|{kind:'snapshot'}|{kind:'command';command:Command}|{kind:'publishing';command:PublishingCommand}|{kind:'creation';command:CreationCommand}
  |{kind:'import_start';owner:ImportOwner;page:number;revision:number;files:{path:string[];size:number}[]}
  |{kind:'import_commit'|'import_cancel';id:string}
  |{kind:'backup_prepare';full:boolean}|{kind:'backup_import';file:Blob;password:string}
- |{kind:'image_inspect';resource:ImageRef}
+ |{kind:'image_load';resource:ImageRef}
  |{kind:'updates_query'}|{kind:'updates_command';command:object};
 export interface AppServices {
   capabilities:Capabilities|null;
@@ -44,20 +45,41 @@ const json=async<T>(response:Response):Promise<T>=>{const value=await response.j
 function resourcePath(resource:ResourceRef){switch(resource.kind){
  case 'torrent':return './api/torrent?'+new URLSearchParams({id:resource.id});
  case 'backup':return './api/publishing/backup?'+new URLSearchParams({full:String(resource.full),token:resource.token});
- case 'image':{const params=new URLSearchParams({context:resource.context,id:resource.id,path:resource.path});if(resource.context==='own'){params.set('page',String(resource.page));params.set('revision',String(resource.revision));}return './api/image?'+params;}
+ case 'post_read_file':return './api/post-read/'+encodeURIComponent(resource.id)+'?'+new URLSearchParams({type:'file',index:String(resource.index)});
+ case 'image':{if(resource.context==='post_read')return './api/post-read/'+encodeURIComponent(resource.id)+'?'+new URLSearchParams({type:'image',path:resource.path});
+ const params=new URLSearchParams({context:resource.context,id:resource.id,path:resource.path});if(resource.context==='own'){params.set('page',String(resource.page));params.set('revision',String(resource.revision));}return './api/image?'+params;}
 }}
 const native:AppServices={capabilities:null,
  async execute<T>(op:AppOperation,signal?:AbortSignal):Promise<T>{
-  if(op.kind==='source_preview'){
+  if(op.kind==='source_preview'||op.kind==='post_read'&&op.request.type==='load'){
    const token=crypto.randomUUID().replaceAll('-','');
    const cancel=()=>{void fetch('./api/source-preview/'+token,{method:'DELETE',keepalive:true}).catch(()=>{});};
    if(signal?.aborted)throw signal.reason;
    signal?.addEventListener('abort',cancel,{once:true});
-   try{return await json<T>(await fetch('./api/source-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,uri:op.uri}),signal}));}
-   finally{signal?.removeEventListener('abort',cancel);}
+   const path=op.kind==='source_preview'?'./api/source-preview':'./api/post-read';
+   const request=op.kind==='source_preview'?{token,uri:op.uri}:{...op.request,token};
+   let polling:ReturnType<typeof setTimeout>|undefined, finished=false;
+   const progress=op.kind==='post_read'?op.progress:undefined;
+   const poll=async()=>{
+    try {
+     const response=await fetch('./api/post-read/progress/'+token,{signal,cache:'no-store'});
+     if(response.ok){const value=await response.json();if(!finished&&value)progress?.(value);}
+    }catch{}
+    if(!finished)polling=setTimeout(poll,250);
+   };
+   if(progress)polling=setTimeout(poll,250);
+   try{return await json<T>(await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),signal}));}
+   finally{finished=true;clearTimeout(polling);signal?.removeEventListener('abort',cancel);}
+  }
+  if(op.kind==='image_load'){
+   const response=await fetch(resourcePath(op.resource),{signal,cache:'no-store'});
+   if(response.status===409&&op.resource.context==='torrent')return null as T;
+   if(!response.ok)throw Error('Image attachment unavailable');
+   return await response.blob() as T;
   }
   let path:string,init:RequestInit={signal};const post=(body:unknown)=>{init={...init,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};};
   switch(op.kind){
+   case 'post_read':path='./api/post-read';post(op.request);break;
    case 'snapshot':{const snapshot=await json<Snapshot>(await fetch('./api/snapshot',init));native.capabilities=snapshot.capabilities;return snapshot as T;}
    case 'command':path='./api/commands';post(op.command);break;
    case 'publishing':path='./api/publishing';post(op.command);break;
@@ -67,7 +89,6 @@ const native:AppServices={capabilities:null,
    case 'import_cancel':path='./api/file-imports/'+encodeURIComponent(op.id);init.method='DELETE';break;
    case 'backup_prepare':path='./api/publishing/backup?'+new URLSearchParams({full:String(op.full),prepare:'true'});break;
    case 'backup_import':path='./api/publishing/import';init={...init,method:'POST',headers:{'Content-Type':'application/x-tar','X-FeedTorrent-Password':Array.from(new TextEncoder().encode(op.password),b=>b.toString(16).padStart(2,'0')).join('')},body:op.file};break;
-   case 'image_inspect':path=resourcePath(op.resource)+'&inspect=true';break;
    case 'updates_query':path='./api/updates';init.cache='no-store';break;
    case 'updates_command':path='./api/updates';post(op.command);break;
   }return json<T>(await fetch(path,init));

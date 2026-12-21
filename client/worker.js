@@ -113,7 +113,7 @@ class PublicationClient {
     close(){return this.closing||=(async()=>{this.closed=true;this.lifetime.abort(cancelled());for(const stop of [...this.watchers])stop();await Promise.allSettled([...this.handles].map(h=>h.close()));await Promise.allSettled([...this.jobs].map(j=>j.stop()));this.jobs.clear();if(this.ownsPort)this.io.close();})();}
 }
 class Publication {
-    constructor(client,hash,record,lifetime) {this.client=client;this.infoHash=hash;this.record=record;this.lifetime=lifetime;this.session='torrent:'+(++serial);this.metadataBytes=0;this.metas=new Map();this.watches=new Set();this.closed=false;}
+    constructor(client,hash,record,lifetime) {this.client=client;this.infoHash=hash;this.record=record;this.lifetime=lifetime;this.session='torrent:'+(++serial);this.metadataBytes=0;this.metas=new Map();this.pending=new Map();this.watches=new Set();this.closed=false;}
     check(){this.client.check();if(this.closed)throw cancelled();if(this.error)throw this.error;}
     async operation(signal,work) {
         this.check();const controller=new AbortController(),signals=[this.lifetime.signal,...(signal?[signal]:[])];
@@ -121,14 +121,52 @@ class Publication {
         try {if(controller.signal.aborted)throw controller.signal.reason;const result=await work(controller.signal);this.check();return result;}
         finally{for(const s of signals)s.removeEventListener('abort',abort);}
     }
+    async shared(key,signal,work) {
+        signal.throwIfAborted();
+        let job=this.pending.get(key);
+        if(!job) {
+            const controller=new AbortController();
+            job={controller,readers:0};
+            this.pending.set(key,job);
+            job.promise=Promise.resolve().then(()=>{
+                controller.signal.throwIfAborted();
+                return work(controller.signal);
+            }).finally(()=>{if(this.pending.get(key)===job)this.pending.delete(key);});
+        }
+        job.readers++;
+        return new Promise((resolve,reject)=>{
+            let waiting=true;
+            const finish=(callback,value)=>{
+                if(!waiting)return;
+                waiting=false;
+                signal.removeEventListener('abort',abort);
+                if(!--job.readers && this.pending.get(key)===job) {
+                    // The last subscriber left early. A retry in the same turn
+                    // must not join an operation that is being cancelled.
+                    this.pending.delete(key);
+                    job.controller.abort(signal.reason);
+                }
+                callback(value);
+            };
+            const abort=()=>finish(reject,signal.reason);
+            signal.addEventListener('abort',abort,{once:true});
+            job.promise.then(value=>finish(resolve,value),error=>finish(reject,error));
+        });
+    }
     async metadata(hash,metadata,signal,kind) {
         if(this.metas.has(hash))return this.metas.get(hash);
-        const bytes=await this.client.io.call('metadata',{session:this.session,infoHash:hash,metadata,kind},signal);
-        const result=await verifyMetadata(bytes,hash);if(this.metadataBytes+bytes.byteLength>MAX_METADATA_BYTES)throw fail('INVALID_PUBLICATION','Publication metadata exceeds its budget');this.metadataBytes+=bytes.byteLength;this.metas.set(hash,result);return result;
+        return this.shared(hash,signal,async signal=>{
+            const bytes=await this.client.io.call('metadata',{session:this.session,infoHash:hash,metadata,kind},signal);
+            const result=await verifyMetadata(bytes,hash);
+            signal.throwIfAborted();
+            if(this.metadataBytes+bytes.byteLength>MAX_METADATA_BYTES)throw fail('INVALID_PUBLICATION','Publication metadata exceeds its budget');
+            this.metadataBytes+=bytes.byteLength;
+            this.metas.set(hash,result);
+            return result;
+        });
     }
     async entries({signal}={}) {
-        return this.operation(signal,async signal=>{
-            if(this.files)return this.files;
+        return this.operation(signal,signal=>this.files||this.shared('entries',signal,async signal=>{
             const files=[],ids=new Set();
             const collect=async(meta,prefix,depth)=>{
                 if(depth>16)throw fail('INVALID_PUBLICATION','Catalog nesting exceeds limit');
@@ -142,13 +180,19 @@ class Publication {
                             const length=Math.min(MAX_RANGE_BYTES,item.length-offset),part=await this.client.io.call('read',{session:this.session,infoHash:meta.infoHash,offset:item.offset+offset,length},signal);
                             if(part.length!==length)throw fail('TRANSPORT_ERROR','Short catalog item read');bytes.set(part,offset);
                         }
-                        const child=await verifyCatalogItem(bytes,item);await this.metadata(child.infoHash,child.metadata,signal,child.kind);await collect(child,[...prefix,...item.path],depth+1);
+                        const child=await verifyCatalogItem(bytes,item);
+                        signal.throwIfAborted();
+                        await this.metadata(child.infoHash,child.metadata,signal,child.kind);
+                        await collect(child,[...prefix,...item.path],depth+1);
                     }
                 }else for(const file of meta.files)if(!file.padding)add(meta,file,prefix);
             };
             const add=(meta,file,prefix)=>{const location=[...prefix,...file.path],id=location.join('/');if(ids.has(id)||files.length>=1024)throw fail('INVALID_PUBLICATION','Duplicate or excessive publication files');ids.add(id);files.push(Object.freeze({id,path:Object.freeze(location),size:file.length,infoHash:meta.infoHash,offset:file.offset}));};
-            await collect(this.root,[],0);this.files=Object.freeze(files);return this.files;
-        });
+            await collect(this.root,[],0);
+            signal.throwIfAborted();
+            this.files=Object.freeze(files);
+            return this.files;
+        }));
     }
     async readRange(id,{offset,length,signal}={}) {
         return this.operation(signal,async signal=>{

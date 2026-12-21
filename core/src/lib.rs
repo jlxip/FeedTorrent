@@ -11,6 +11,7 @@ pub mod metadata;
 pub mod migration;
 pub mod organization;
 pub mod ownership;
+pub mod post_read;
 pub mod publisher_names;
 pub mod publishing;
 pub mod resources;

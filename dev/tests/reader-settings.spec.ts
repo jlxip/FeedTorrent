@@ -94,9 +94,10 @@ test('navigation flushes valid edits without letting late saves reopen settings,
     await page.locator('#post-settings').click();await expect(page.locator('#reader-post-name')).toHaveValue('Second');release();
     await expect.poll(async()=>(await x.post()).local_name).toBe('Saved after leaving');await expect(page.locator('#reader-post-name')).toHaveValue('Second');await close(page);
     await page.locator('#open-button').click();const key=generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');await page.locator('#magnet').fill('magnet:?xs=urn:btpk:'+key);await page.locator('#magnet-form button[type=submit]').click();
+    await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
     await expect(page.locator('#post-dialog')).toBeVisible();await expect(page.locator('#post-submit')).toHaveText('Follow post');
     await page.locator('#post-name').fill('Not followed yet');await page.locator('#post-mode').selectOption('mirror_catalogs');await page.locator('#post-dialog [data-close]').click();expect((await x.app.api()).posts).toHaveLength(2);
-    await expect(page).toHaveURL(new RegExp(x.ids[1]+'$'));
+    await expect(page).toHaveURL(/#\/read\?magnet=/);
   }finally{release();await cleanup(x.root,x.app);}
 });
 
