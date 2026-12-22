@@ -32,15 +32,17 @@ impl Gateway {
         Ok(address)
     }
 }
+const LEGACY_TRACKERS: [&str; 3] = [
+    "wss://tracker.btorrent.xyz",
+    "wss://tracker.openwebtorrent.com",
+    "wss://tracker.webtorrent.dev",
+];
 pub fn default_trackers() -> Vec<String> {
-    [
-        "wss://tracker.btorrent.xyz",
-        "wss://tracker.openwebtorrent.com",
-        "wss://tracker.webtorrent.dev",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    LEGACY_TRACKERS
+        .into_iter()
+        .chain(["wss://tracker.feedtorrent.net"])
+        .map(str::to_owned)
+        .collect()
 }
 pub fn default_stun() -> String {
     "stun.l.google.com:19302".into()
@@ -224,6 +226,13 @@ impl Settings {
         Ok(())
     }
 
+    pub fn migrate_trackers(&mut self, updated: &mut bool) {
+        if !*updated && self.webtorrent_trackers == LEGACY_TRACKERS {
+            self.webtorrent_trackers = default_trackers();
+        }
+        *updated = true;
+    }
+
     pub fn migrate_browser_dht(&mut self) {
         if self.browser_dht_mode.is_some() {
             return;
@@ -246,6 +255,52 @@ impl Settings {
 mod tests {
     use super::{Settings, WebDhtMode};
     use crate::capabilities::Capabilities;
+
+    #[test]
+    fn web_tracker_defaults_migrate_once_without_replacing_custom_lists() {
+        use crate::{application::State, migration::web_legacy};
+        use serde_json::json;
+
+        let old = super::LEGACY_TRACKERS;
+        let defaults = Settings::web().webtorrent_trackers;
+        assert_eq!(
+            defaults,
+            [old[0], old[1], old[2], "wss://tracker.feedtorrent.net"]
+        );
+        for (urls, expected) in [
+            (old.to_vec(), defaults.clone()),
+            (vec![], vec![]),
+            (vec![old[0]], vec![old[0].to_owned()]),
+            (
+                vec![old[1], old[0], old[2]],
+                vec![old[1].into(), old[0].into(), old[2].into()],
+            ),
+            (
+                vec!["wss://custom.test/a?b=c"],
+                vec!["wss://custom.test/a?b=c".into()],
+            ),
+        ] {
+            let mut saved = json!(State::web());
+            saved
+                .as_object_mut()
+                .unwrap()
+                .remove("webtorrent_defaults_updated");
+            saved["settings"]["webtorrent_trackers"] = json!(urls);
+            let mut state: State = serde_json::from_value(saved).unwrap();
+            state.restore(0, &Capabilities::web()).unwrap();
+            assert_eq!(state.settings.webtorrent_trackers, expected);
+            let legacy = json!({"version":1,"settings":{"webtorrent_trackers":urls}});
+            assert_eq!(
+                web_legacy(&legacy, 0).unwrap().settings.webtorrent_trackers,
+                expected
+            );
+
+            state.settings.webtorrent_trackers = old.map(String::from).to_vec();
+            let mut reopened: State = serde_json::from_value(json!(state)).unwrap();
+            reopened.restore(0, &Capabilities::web()).unwrap();
+            assert_eq!(reopened.settings.webtorrent_trackers, old);
+        }
+    }
 
     #[test]
     fn legacy_defaults_move_to_automatic_and_explicit_gateways_survive() {

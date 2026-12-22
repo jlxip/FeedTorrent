@@ -24,6 +24,8 @@ pub struct State {
     pub publisher_names: crate::publisher_names::Names,
     pub settings: Settings,
     #[serde(default)]
+    pub(crate) webtorrent_defaults_updated: bool,
+    #[serde(default)]
     pub recovery_assets: BTreeMap<u64, Value>,
     #[serde(default)]
     pub renewals: BTreeMap<String, u64>,
@@ -43,6 +45,7 @@ impl State {
             image_preferences: images::Preferences::default(),
             publisher_names: Default::default(),
             settings: Settings::web(),
+            webtorrent_defaults_updated: true,
             recovery_assets: BTreeMap::new(),
             renewals: BTreeMap::new(),
             draft_aliases: BTreeMap::new(),
@@ -68,6 +71,8 @@ impl State {
     pub fn restore(&mut self, now: u64, caps: &Capabilities) -> Result<()> {
         self.validate(caps)?;
         if caps.gateway_client {
+            self.settings
+                .migrate_trackers(&mut self.webtorrent_defaults_updated);
             self.settings.migrate_browser_dht();
             // Web persists wall-clock deadlines. Reloading a freshly confirmed
             // post must not queue another PUT before its scheduled renewal.

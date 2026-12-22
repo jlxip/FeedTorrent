@@ -90,6 +90,8 @@ struct Record {
 struct Store {
     version: u32,
     settings: Settings,
+    #[serde(default)]
+    webtorrent_defaults_updated: bool,
     records: Vec<Record>,
     #[serde(default)]
     image_preferences: images::Preferences,
@@ -364,6 +366,7 @@ fn default_seed() -> bool {
 fn default_store() -> Store {
     Store {
         version: 4,
+        webtorrent_defaults_updated: true,
         settings: Settings {
             browser_gateways: vec![],
             browser_dht_mode: None,
@@ -393,6 +396,9 @@ fn migrate_store(store: &mut Store, home: &Path) -> Result<()> {
         _ => bail!("Unsupported transfer registry version; data preserved"),
     }
     store.version = 4;
+    store
+        .settings
+        .migrate_trackers(&mut store.webtorrent_defaults_updated);
     store.retention.validate()?;
     Ok(())
 }
@@ -2069,6 +2075,32 @@ mod tests {
         assert_eq!(store.settings.download_dir, "/custom");
         store.version = 99;
         assert!(migrate_store(&mut store, home).is_err());
+    }
+    #[test]
+    fn saved_tracker_defaults_migrate_once_for_existing_seeds() {
+        let home = Path::new("/fixture-home");
+        let defaults = webtorrent::default_trackers();
+        let old = &defaults[..3];
+        let mut saved = serde_json::json!(default_store());
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("webtorrent_defaults_updated");
+        saved["settings"]["webtorrent_trackers"] = serde_json::json!(old);
+        saved["settings"]["dht_bridge"] = serde_json::json!("read_only");
+        let mut store: Store = serde_json::from_value(saved).unwrap();
+        migrate_store(&mut store, home).unwrap();
+        assert_eq!(store.settings.webtorrent_trackers, defaults);
+        assert_eq!(
+            store.settings.dht_bridge.publication_permission(),
+            Some(false)
+        );
+
+        store.settings.webtorrent_trackers = old.to_vec();
+        let mut reopened: Store =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        migrate_store(&mut reopened, home).unwrap();
+        assert_eq!(reopened.settings.webtorrent_trackers, old);
     }
     #[test]
     fn identifiers_and_commands_are_strict() {

@@ -206,6 +206,7 @@ pub fn web_legacy(value: &Value, now: u64) -> Result<State> {
             settings["browser_gateways"] = json!(Settings::web().browser_gateways);
         }
         result.settings = serde_json::from_value(settings)?;
+        result.webtorrent_defaults_updated = false;
     }
     let mut org = value["organization"].clone();
     if !org.is_null() {

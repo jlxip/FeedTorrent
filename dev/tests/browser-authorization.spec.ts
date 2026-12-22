@@ -204,6 +204,40 @@ test('Web approval commits and selects once, deletion never checks the discarded
  }finally{await f.close();}
 });
 
+test('Web restores only source trackers after global trackers are cleared',async({browser})=>{
+ const f=await fixture(browser);
+ try{
+  const source='wss://source.test/announce',global='wss://global.test/announce';
+  const info={name:'tiny.bin',length:1,'piece length':16384,pieces:Buffer.alloc(20,1)};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  await f.page.routeWebSocket(/.*/,socket=>socket.close());
+  await f.page.goto(f.base+'/empty');
+  const result=await f.page.evaluate(async({bytes,id,global})=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   let app=new BrowserApp();
+   const configure=(urls:string[])=>app.execute({kind:'command',command:{type:'configure',
+    settings:{...app.domain.settings,webtorrent_trackers:urls,webtorrent_stun_server:''}}});
+   try{
+    await app.start({deferBackground:true});
+    await configure([global]);
+    await app.execute({kind:'command',command:{type:'add_torrent',data:bytes}});
+    const torrent=await app.transfers.open(app.data.transfers[id]);
+    const initial=torrent.announce;
+    const original=Array.from(app.data.transfers[id].metainfo);
+    app.data.transfers[id].metainfo=new Uint8Array(torrent.torrentFile);
+    await configure([]);
+    const current=torrent.discovery._announce;
+    await app.close();
+    app=new BrowserApp();
+    await app.start({deferBackground:true});
+    const restored=await app.transfers.open(app.data.transfers[id]);
+    return {original,initial,current,restored:restored.announce};
+   }finally{await app.close();}
+  },{bytes:Array.from(bencode.encode({announce:source,info})),id,global});
+  expect(result).toEqual({original:Array.from(bencode.encode({announce:source,info})),initial:[source,global],current:[source],restored:[source]});
+ }finally{await f.close();}
+});
+
 test('Web cached reads reuse the file layout, verify pieces again and omit derived records on disk',async({browser})=>{
  const f=await fixture(browser);
  try{

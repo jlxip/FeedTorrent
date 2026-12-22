@@ -95,6 +95,7 @@ function claimOffer (opts) {
 class WebSocketTracker extends Tracker {
   constructor (client, announceUrl) {
     super(client, announceUrl)
+    this._poolKey = client.peerId + ':' + announceUrl
     debug('new websocket tracker %s', announceUrl)
 
     this.peers = {} // peers (offer id -> peer)
@@ -224,15 +225,9 @@ class WebSocketTracker extends Tracker {
     this._onSocketDataBound = null
     this._onSocketCloseBound = null
 
-    if (socketPool[this.announceUrl]) {
-      socketPool[this.announceUrl].consumers -= 1
-    }
-
-    // Other instances are using the socket, so there's nothing left to do here
-    if (socketPool[this.announceUrl].consumers > 0) return cb()
-
-    let socket = socketPool[this.announceUrl]
-    delete socketPool[this.announceUrl]
+    let socket = socketPool[this._poolKey]
+    if (--socket.consumers > 0) return cb()
+    delete socketPool[this._poolKey]
     socket.on('error', noop) // ignore all future errors
     socket.once('close', cb)
 
@@ -279,9 +274,9 @@ class WebSocketTracker extends Tracker {
       this._onSocketClose()
     }
 
-    this.socket = socketPool[this.announceUrl]
+    this.socket = socketPool[this._poolKey]
     if (this.socket) {
-      socketPool[this.announceUrl].consumers += 1
+      this.socket.consumers += 1
       if (this.socket.connected) {
         this._onSocketConnectBound()
       } else {
@@ -298,7 +293,7 @@ class WebSocketTracker extends Tracker {
           agent = this.client._proxyOpts.socksProxy
         }
       }
-      this.socket = socketPool[this.announceUrl] = new Socket({ url: this.announceUrl, agent })
+      this.socket = socketPool[this._poolKey] = new Socket({ url: this.announceUrl, agent })
       this.socket.consumers = 1
       this.socket.once('connect', this._onSocketConnectBound)
     }

@@ -79,14 +79,14 @@ export async function recoveryRegression(){
   finally{setDefaultCACertificates(oldCAs);for(const socket of occupied)socket.close();await cleanup(root,receiver,app,source,second,tr,other);}
 }
 
-// Match the publisher's four components and three global trackers while the
+// Match the publisher's four components and four global trackers while the
 // receiving library already contains unavailable metadata. Idle proposals
 // must not prevent new native peers from discovering one another.
 export async function libraryRegression({magnets=true}={}){
   const root=await temporary(),oldCAs=getCACertificates('default'),trackers=[];
   let source,receiver;const result={};
   try{
-    for(let i=0;i<3;i++)trackers.push(await signaling(join(root,'tracker-'+i)));
+    for(let i=0;i<4;i++)trackers.push(await signaling(join(root,'tracker-'+i)));
     const pem=await Promise.all(trackers.map(t=>readFile(t.ca,'utf8'))),ca=join(root,'ca.pem');await writeFile(ca,pem.join(''));
     setDefaultCACertificates([...oldCAs,...pem]);const settings={webtorrent_trackers:trackers.map(t=>t.url),webtorrent_stun_server:''};
     const fixtures=[];
@@ -99,17 +99,21 @@ export async function libraryRegression({magnets=true}={}){
     source=await startApp(join(root,'source'),[],{env:{...process.env,SSL_CERT_FILE:ca,FEEDTORRENT_ICE_PORT_RANGE:'58000-58199'}});
     await source.command({type:'configure',settings:{...(await source.api()).settings,...settings}});
     for(const f of fixtures){await source.command({type:'add_torrent',data:f.bytes});await wait(async()=>(await source.api()).transfers.find(t=>t.id===f.id)?.progress===1,'native library source ready');}
-    await new Promise(r=>setTimeout(r,1000));
+    await wait(()=>trackers.every(t=>fixtures.every(f=>t.announces.some(a=>a.hash===f.id))),'all source torrents announced on every tracker');
     receiver=await startApp(join(root,'receiver'),[],{env:{...process.env,SSL_CERT_FILE:ca,FEEDTORRENT_ICE_PORT_RANGE:'60000-60199'}});
     await receiver.command({type:'configure',settings:{...(await receiver.api()).settings,...settings}});
     for(let i=0;i<32;i++)await receiver.command({type:'add_magnet',uri:'magnet:?xt=urn:btih:'+createHash('sha1').update('unavailable-'+i).digest('hex')});
     await new Promise(r=>setTimeout(r,1000));const begin=performance.now();
     await Promise.all(fixtures.map(f=>receiver.command(magnets?{type:'add_magnet',uri:'magnet:?xt=urn:btih:'+f.id}:{type:'add_torrent',data:f.bytes})));
-    await wait(async()=>{const x=await receiver.api();return fixtures.every(f=>x.transfers.find(t=>t.id===f.id)?.progress===1);},'four native components through three WSS trackers despite idle library offers',30000);
+    await wait(async()=>{const x=await receiver.api();return fixtures.every(f=>x.transfers.find(t=>t.id===f.id)?.progress===1);},'four native components through four WSS trackers despite idle library offers',30000);
     result.seconds=(performance.now()-begin)/1000;
     for(const f of fixtures){const t=(await receiver.api()).transfers.find(t=>t.id===f.id);assert.equal(hash(await readFile(join(t.save_path,f.name))),hash(f.data));}
-    console.log('PASS four native components '+(magnets?'fetch metadata and transfer':'transfer')+' exact bytes through three WSS trackers despite idle library offers');
-    await writeFile(evidencePath(magnets?'webtorrent-library.json':'webtorrent-library-metainfo.json'),JSON.stringify({status:'PASS',unavailableTorrents:32,components:4,trackers:3,input:magnets?'magnets':'metainfo',...result},null,2)+'\n');
+    await source.command({type:'configure',settings:{...(await source.api()).settings,dht_bridge:'read_only'}});
+    await wait(()=>trackers.every(t=>t.announces.some(a=>a.hash==='a503da95bbc74f1c572b793072dc3ad2bf9e29c7')),'bridge announced on all four trackers');
+    await source.stop();source=undefined;
+    assert((await readFile(join(root,'source/state/session.state'))).length>0);
+    console.log('PASS four native components '+(magnets?'fetch metadata and transfer':'transfer')+' exact bytes through four WSS trackers despite idle library offers');
+    await writeFile(evidencePath(magnets?'webtorrent-library.json':'webtorrent-library-metainfo.json'),JSON.stringify({status:'PASS',unavailableTorrents:32,components:4,trackers:trackers.length,input:magnets?'magnets':'metainfo',...result},null,2)+'\n');
   }catch(error){console.error('Native library diagnostics',JSON.stringify({error:error.message,result,sourceState:await source?.api(),receiverState:await receiver?.api(),sourceLogs:source?.logs,receiverLogs:receiver?.logs,announces:trackers.map(t=>t.announces)}));throw error;}
   finally{setDefaultCACertificates(oldCAs);await cleanup(root,source,receiver,...trackers);}
 }

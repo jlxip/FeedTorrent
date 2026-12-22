@@ -89,11 +89,12 @@ export class Transfers {
  async open(record){if(this.opening.has(record.id))return this.opening.get(record.id);if(this.live.has(record.id)){const torrent=this.live.get(record.id);if(torrent.ready&&record.meta&&record.permission==='explicit'&&!record.payload_enabled)await this.enablePayload(record,torrent);return torrent;}
   const pending=(async()=>{await this.priming.get(record.id);if(this.closed)throw Error('Transfer engine closed');record.error='';
    let source=record.metainfo?Buffer.from(record.metainfo):record.uri;
-   if(record.metainfo&&record.uri){
+   if(record.metainfo){
     source=await parseTorrent(source);
-    if(source.infoHash!==record.id||source.private)throw Error('Invalid cached magnet metadata');
-    source.announce=record.sourceTrackers||[];
-    source.urlList=[];
+    if(source.infoHash!==record.id||source.private)throw Error('Invalid cached torrent metadata');
+    record.sourceTrackers??=record.uri?[]:source.announce;
+    source.announce=record.sourceTrackers;
+    if(record.uri)source.urlList=[];
    }
    if(this.closed||!record.active||this.records[record.id]!==record)throw Error('Torrent is paused or stopped');
    const torrent=this.client.add(source,{announce:this.settings().webtorrent_trackers,store:this.Store,storeCacheSlots:4,skipVerify:false,destroyStoreOnDestroy:false,deselect:true});
@@ -111,7 +112,7 @@ export class Transfers {
    if(torrent.private)throw Error('Private torrents are not supported in the browser');
    const meta=await this.storage.wasm({op:'inspect_torrent',summary:true,data:Array.from(torrent.torrentFile)});
    if(meta.id!==record.id)throw Error('Torrent identity mismatch');
-   record.metainfo=new Uint8Array(torrent.torrentFile);record.name=torrent.name;record.kind=meta.catalog?'catalog':'torrent';record.meta=meta;record.error='';
+   record.metainfo??=new Uint8Array(torrent.torrentFile);record.name=torrent.name;record.kind=meta.catalog?'catalog':'torrent';record.meta=meta;record.error='';
    if(record.payload_enabled||record.permission!=='explicit')await this.save();
    if(record.payload_enabled||record.permission==='explicit')await this.enablePayload(record,torrent);
    this.changed();return torrent;

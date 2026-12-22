@@ -144,7 +144,7 @@ test('WebRTC settings validate, autosave, retain explicit empty values and fit m
   try {
     app=await startApp(root);await page.goto(app.url);await page.locator('#settings-open').click();
     const trackers=page.locator('#webtorrent-trackers'),stun=page.locator('#webtorrent-stun-server');
-    await expect(trackers).toHaveValue('wss://tracker.btorrent.xyz\nwss://tracker.openwebtorrent.com\nwss://tracker.webtorrent.dev');await expect(stun).toHaveValue('stun.l.google.com:19302');
+    await expect(trackers).toHaveValue('wss://tracker.btorrent.xyz\nwss://tracker.openwebtorrent.com\nwss://tracker.webtorrent.dev\nwss://tracker.feedtorrent.net');await expect(stun).toHaveValue('stun.l.google.com:19302');
     await trackers.fill('https://invalid.test');await stun.click();await expect(trackers).toHaveAttribute('aria-invalid','true');await expect(page.locator('#webtorrent-trackers-error')).toContainText('wss://');
     await trackers.fill('wss://localhost:8443/announce\nwss://localhost:8443/announce');await stun.click();await expect.poll(async()=>(await app.api()).settings.webtorrent_trackers).toEqual(['wss://localhost:8443/announce']);
     await stun.fill('stun://host:3478');await trackers.click();await expect(stun).toHaveAttribute('aria-invalid','true');
@@ -154,6 +154,37 @@ test('WebRTC settings validate, autosave, retain explicit empty values and fit m
     await page.locator('#settings-dialog [data-close]').click();await expect(page.locator('#settings-dialog')).toBeHidden();
     await app.stop();app=await startApp(root);await page.goto(app.url);await page.locator('#settings-open').click();await expect(trackers).toHaveValue('');await expect(stun).toHaveValue('');
   } finally {await cleanup(root,app);}
+});
+
+test('WebRTC shares a tracker socket only within the same peer identity',async({page})=>{
+  const root=await temporary();let tr:any;
+  try {
+    tr=await signaling(join(root,'tls'));
+    const sessions=new Map<object,Set<string>>();
+    tr.tracker.ws.on('connection',(socket:any)=>{
+      const peers=new Set<string>();
+      sessions.set(socket,peers);
+      socket.on('message',(data:Buffer)=>peers.add(JSON.parse(data.toString()).peer_id));
+      socket.on('close',()=>sessions.delete(socket));
+    });
+    await page.route(tr.page+'/webtorrent.js',route=>route.fulfill({path:'dist/browser/browser/webtorrent.js',contentType:'text/javascript'}));
+    await page.goto(tr.page);
+    await page.evaluate(async url=>{
+      const {default:Client}=await import('/webtorrent.js' as string);
+      const clients=(window as any).clients=[1,2].map(()=>new Client({
+        dht:false,lsd:false,webSeeds:false,tracker:{rtcConfig:{iceServers:[]},getAnnounceOpts:()=>({numwant:0})}
+      }));
+      for(const [index,id] of [[0,'1'],[0,'2'],[1,'3']] as const)
+        clients[index].add('magnet:?xt=urn:btih:'+id.repeat(40),{announce:[url],deselect:true});
+    },tr.url);
+    await expect.poll(()=>new Set(tr.announces.map((a:any)=>a.hash)).size).toBe(3);
+    expect(new Set(tr.announces.map((a:any)=>a.peer)).size).toBe(2);
+    expect([...sessions.values()].map(peers=>peers.size)).toEqual([1,1]);
+    for(const remaining of [1,0]){
+      await page.evaluate(()=>new Promise<void>(resolve=>(window as any).clients.pop().destroy(resolve)));
+      await expect.poll(()=>sessions.size).toBe(remaining);
+    }
+  } finally {await cleanup(root,tr);}
 });
 
 test('prepared WebRTC offers wait for demand and only keep claimed connections',async({page})=>{

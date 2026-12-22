@@ -542,18 +542,22 @@ struct Session::Impl {
         errors[hash(t->handle.info_hashes())] = t->error.message();
         t->handle.pause();
       }
-      if (auto *t = lt::alert_cast<lt::tracker_error_alert>(a)) {
-        auto id = hash(t->handle.info_hashes());
-        warnings[id] = t->message();
-        private_tracker_failed(id, t->tracker_url());
-      }
-      if (auto *t = lt::alert_cast<lt::tracker_reply_alert>(a)) {
-        auto id = hash(t->handle.info_hashes());
+      auto *failure = lt::alert_cast<lt::tracker_error_alert>(a);
+      auto *reply = lt::alert_cast<lt::tracker_reply_alert>(a);
+      if (failure || reply) {
+        auto const hashes = (failure ? failure->handle : reply->handle).info_hashes();
+        if (!hashes.has_v1()) continue;
+        auto const id = hash(hashes);
+        if (failure) {
+          warnings[id] = failure->message();
+          private_tracker_failed(id, failure->tracker_url());
+          continue;
+        }
         warnings.erase(id);
         auto found = private_trackers.find(id);
         if (found != private_trackers.end()) {
           auto& policy = found->second;
-          if (!policy.pending && policy.entries[policy.active].url == t->tracker_url()) {
+          if (!policy.pending && policy.entries[policy.active].url == reply->tracker_url()) {
             policy.backoff[policy.active] = lt::announce_infohash{};
             policy.retry[policy.active] = lt::time_point32::min();
           }
