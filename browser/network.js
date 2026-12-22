@@ -1,229 +1,303 @@
-import {DhtDiscovery} from './dht-discovery.js';
+import { DhtDiscovery } from './dht-discovery.js';
 
-const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 
 function unhex(value) {
-    if (typeof value !== 'string' || value.length % 2 || !/^[a-f0-9]*$/i.test(value))
-        throw Error('Invalid hexadecimal response');
-    return Uint8Array.from(value.match(/../g) || [], byte => parseInt(byte, 16));
+  if (typeof value !== 'string' || value.length % 2 || !/^[a-f0-9]*$/i.test(value))
+    throw Error('Invalid hexadecimal response');
+  return Uint8Array.from(value.match(/../g) || [], (byte) => parseInt(byte, 16));
 }
 
-export const publicRecord = value => ({
-    key: Array.from(unhex(value.key)), salt: Array.from(unhex(value.salt || '')),
-    signature: Array.from(unhex(value.signature)), sequence: String(value.sequence),
-    value: Array.from(unhex(value.value)),
+export const publicRecord = (value) => ({
+  key: Array.from(unhex(value.key)),
+  salt: Array.from(unhex(value.salt || '')),
+  signature: Array.from(unhex(value.signature)),
+  sequence: String(value.sequence),
+  value: Array.from(unhex(value.value)),
 });
 
-const networkError = message => Object.assign(Error(message), {transient: true});
+const networkError = (message) => Object.assign(Error(message), { transient: true });
 
 export class Network {
-    constructor(storage, settings) {
-        this.storage = storage;
-        this.settings = settings;
-        this.discovery = new DhtDiscovery(settings);
-        this.controllers = new Set();
-        this.generation = new AbortController();
-    }
+  constructor(storage, settings) {
+    this.storage = storage;
+    this.settings = settings;
+    this.discovery = new DhtDiscovery(settings);
+    this.controllers = new Set();
+    this.generation = new AbortController();
+  }
 
-    manual() {
-        return this.settings().browser_dht_mode === 'manual';
-    }
+  manual() {
+    return this.settings().browser_dht_mode === 'manual';
+  }
 
-    async request(url, init = {}, signal) {
-        if (this.closed) throw Error('FeedTorrent is closed');
-        const controller = new AbortController();
-        const abort = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-        this.controllers.add(controller);
-        const timer = setTimeout(() => controller.abort(), 125_000);
-        try {
-            const response = await fetch(url, {
-                ...init, signal: abort, cache: 'no-store', credentials: 'omit',
-                referrerPolicy: 'no-referrer',
+  async request(url, init = {}, signal) {
+    if (this.closed) throw Error('FeedTorrent is closed');
+    const controller = new AbortController();
+    const abort = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    this.controllers.add(controller);
+    const timer = setTimeout(() => controller.abort(), 125_000);
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: abort,
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+      });
+      const body = response.ok ? JSON.parse(await response.text()) : null;
+      return { ok: response.ok, status: response.status, body };
+    } catch (error) {
+      if (abort.aborted) throw networkError('DHT gateway request interrupted');
+      throw networkError(String(error.message || error));
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
+  }
+
+  signal(signal) {
+    return signal ? AbortSignal.any([signal, this.generation.signal]) : this.generation.signal;
+  }
+
+  configure(previous) {
+    const current = this.settings();
+    const fields = [
+      'browser_dht_mode',
+      'browser_gateways',
+      'webtorrent_trackers',
+      'webtorrent_stun_server',
+    ];
+    if (
+      !previous ||
+      fields.some((key) => JSON.stringify(previous[key]) !== JSON.stringify(current[key]))
+    )
+      this.reset();
+  }
+
+  reset() {
+    this.generation.abort(networkError('DHT access changed'));
+    this.generation = new AbortController();
+    this.discovery.reset();
+    for (const controller of this.controllers) controller.abort();
+  }
+
+  httpProviders() {
+    return (this.settings().browser_gateways || []).map((base) => ({
+      id: base,
+      read: async ({ key, salt }, { signal }) => {
+        const response = await this.request(
+          `${base}/dht/mutable/${hex(key)}?salt=${hex(salt)}`,
+          {},
+          signal,
+        );
+        if (response.status === 404) return null;
+        if (!response.ok) throw networkError('DHT gateway returned ' + response.status);
+        return publicRecord(response.body);
+      },
+      put: async (record, { signal }) => {
+        const response = await this.request(
+          `${base}/dht/mutable/${hex(record.key)}?salt=${hex(record.salt)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sequence: record.sequence,
+              signature: hex(record.signature),
+              value: hex(record.value),
+            }),
+          },
+          signal,
+        );
+        if (!response.ok)
+          throw Object.assign(Error('DHT publication returned ' + response.status), {
+            transient: response.status >= 500 || response.status === 408 || response.status === 429,
+          });
+        return response.body;
+      },
+    }));
+  }
+
+  lookup(identity, signal, options) {
+    signal = this.signal(signal);
+    if (!options?.first) return this.resolve(identity, signal, options);
+    return new Promise((resolve, reject) => {
+      this.resolve(identity, signal, {
+        ...options,
+        onRecord: (record) => {
+          resolve(record);
+          return options.onRecord?.(record);
+        },
+      }).then(resolve, reject);
+    });
+  }
+
+  async resolve(
+    { key, salt, magnet },
+    signal,
+    {
+      onRecord,
+      exclude = new Set(),
+      only,
+      one = false,
+      waitForProvider = true,
+      prepareCatalog = false,
+    } = {},
+  ) {
+    const identity = { key: unhex(key), salt: unhex(salt) };
+    let found = null,
+      available = false,
+      failure,
+      conflict;
+    let selection = Promise.resolve();
+    const allowed = (provider) => !exclude.has(provider.id) && (!only || only.has(provider.id));
+    const accept = async (record) => {
+      if (hex(record.key) !== key || hex(record.salt) !== salt)
+        throw Error('DHT source returned a different identity');
+      await this.storage.wasm({ op: 'verify', record, magnet });
+      selection = selection
+        .then(async () => {
+          if (conflict || signal.aborted) return;
+          const previous = found;
+          try {
+            found = await this.storage.wasm({
+              op: 'select_record',
+              current: found,
+              incoming: record,
             });
-            const body = response.ok ? JSON.parse(await response.text()) : null;
-            return {ok: response.ok, status: response.status, body};
-        } catch (error) {
-            if (abort.aborted) throw networkError('DHT gateway request interrupted');
-            throw networkError(String(error.message || error));
-        } finally {
-            clearTimeout(timer);
-            this.controllers.delete(controller);
-        }
-    }
-
-    signal(signal) {
-        return signal ? AbortSignal.any([signal, this.generation.signal]) : this.generation.signal;
-    }
-
-    configure(previous) {
-        const current = this.settings();
-        const fields = ['browser_dht_mode', 'browser_gateways', 'webtorrent_trackers', 'webtorrent_stun_server'];
-        if (!previous || fields.some(key => JSON.stringify(previous[key]) !== JSON.stringify(current[key])))
-            this.reset();
-    }
-
-    reset() {
-        this.generation.abort(networkError('DHT access changed'));
-        this.generation = new AbortController();
-        this.discovery.reset();
-        for (const controller of this.controllers) controller.abort();
-    }
-
-    httpProviders() {
-        return (this.settings().browser_gateways || []).map(base => ({
-            id: base,
-            read: async ({key, salt}, {signal}) => {
-                const response = await this.request(`${base}/dht/mutable/${hex(key)}?salt=${hex(salt)}`, {}, signal);
-                if (response.status === 404) return null;
-                if (!response.ok) throw networkError('DHT gateway returned ' + response.status);
-                return publicRecord(response.body);
-            },
-            put: async (record, {signal}) => {
-                const response = await this.request(`${base}/dht/mutable/${hex(record.key)}?salt=${hex(record.salt)}`, {
-                    method: 'PUT', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        sequence: record.sequence, signature: hex(record.signature), value: hex(record.value),
-                    }),
-                }, signal);
-                if (!response.ok) throw Object.assign(Error('DHT publication returned ' + response.status), {
-                    transient: response.status >= 500 || response.status === 408 || response.status === 429,
-                });
-                return response.body;
-            },
-        }));
-    }
-
-    lookup(identity, signal, options) {
-        signal = this.signal(signal);
-        if (!options?.first) return this.resolve(identity, signal, options);
-        return new Promise((resolve, reject) => {
-            this.resolve(identity, signal, {
-                ...options, onRecord: record => {
-                    resolve(record);
-                    return options.onRecord?.(record);
-                },
-            }).then(resolve, reject);
+          } catch (error) {
+            conflict = Object.assign(error, { conflict: true });
+            return;
+          }
+          if (!previous || found.sequence !== previous.sequence) await onRecord?.(found);
+        })
+        .catch((error) => {
+          failure = error;
         });
-    }
-
-    async resolve({key, salt, magnet}, signal, {onRecord, exclude = new Set(), only, one = false,
-        waitForProvider = true, prepareCatalog = false} = {}) {
-        const identity = {key: unhex(key), salt: unhex(salt)};
-        let found = null, available = false, failure, conflict;
-        let selection = Promise.resolve();
-        const allowed = provider => !exclude.has(provider.id) && (!only || only.has(provider.id));
-        const accept = async record => {
-            if (hex(record.key) !== key || hex(record.salt) !== salt)
-                throw Error('DHT source returned a different identity');
-            await this.storage.wasm({op: 'verify', record, magnet});
-            selection = selection.then(async () => {
-                if (conflict || signal.aborted) return;
-                const previous = found;
-                try {
-                    found = await this.storage.wasm({op: 'select_record', current: found, incoming: record});
-                } catch (error) {
-                    conflict = Object.assign(error, {conflict: true});
-                    return;
-                }
-                if (!previous || found.sequence !== previous.sequence) await onRecord?.(found);
-            }).catch(error => { failure = error; });
-            await selection;
-        };
-        const get = async provider => {
-            let provisional = Promise.resolve();
-            try {
-                const record = await provider.read(identity, {signal, onRecord: onRecord ? record => {
-                    provisional = provisional.then(() => accept(record)).catch(error => {
-                        failure = error;
-                    });
-                } : undefined});
-                await provisional;
-                if (record) await accept(record);
-                available = true;
-            } catch (error) {
-                await provisional;
-                if (error.conflict) conflict = error;
-                failure = error;
-            }
-        };
-        if (this.manual()) {
-            const providers = this.httpProviders().filter(allowed);
-            if (!providers.length) throw networkError('No matching DHT gateway configured');
-            await Promise.all((one ? providers.slice(0, 1) : providers).map(get));
-        } else {
-            await this.discovery.use(signal, async () => {
-                const providers = waitForProvider
-                    ? await this.discovery.wait(allowed, signal)
-                    : this.discovery.available(allowed);
-                if (!providers.length) throw networkError('No DHT bridge available');
-                if (one) await get(providers[0]);
-                else {
-                    const first = providers[0];
-                    const second = providers[1];
-                    const initial = get(first);
-                    const join = peer => {
-                        const pending = get(peer);
-                        if (prepareCatalog && !found) this.discovery.prepareCatalog(signal);
-                        return pending;
-                    };
-                    if (second) await Promise.all([initial, join(second)]);
-                    else {
-                        // Allow another peer that is already connecting to join
-                        // without delaying a usable result delivered via onRecord.
-                        const additional = this.discovery.wait(p => p.id !== first.id && allowed(p), signal, 2000)
-                            .then(peers => join(peers[0]), () => {});
-                        await Promise.all([initial, additional]);
-                    }
-                }
-            });
-        }
-        signal.throwIfAborted();
-        if (conflict) throw conflict;
-        if (!available) throw failure || networkError('DHT sources unavailable');
-        return found;
-    }
-
-    async put(record, magnet, options = {}) {
-        const signal = this.signal(options.signal);
-        const manual = this.manual();
-        const gateways = manual ? this.httpProviders() : [];
-        const verified = await this.storage.wasm({op: 'verify', record, magnet});
-        const expected = await this.storage.wasm({
-            op: 'identity', key: hex(record.key), salt: hex(record.salt),
-        });
-        const allowed = provider => provider.put && !options.exclude?.has(provider.id);
-        const write = async providers => {
-            let failure;
-            const eligible = providers.filter(allowed);
-            if (options.prefer) eligible.sort((a, b) =>
-                Number(options.prefer.has(b.id)) - Number(options.prefer.has(a.id)));
-            for (const provider of eligible) {
-                signal.throwIfAborted();
-                await options.beforeSend?.(provider.id);
-                signal.throwIfAborted();
-                try {
-                    const result = await provider.put({
-                        ...record, key: Uint8Array.from(record.key), salt: Uint8Array.from(record.salt),
-                        signature: Uint8Array.from(record.signature), value: Uint8Array.from(record.value),
-                    }, {signal});
-                    if (result.target !== expected.id) throw Error('DHT acknowledgement identity mismatch');
-                    if (!Number.isSafeInteger(result.acknowledged_nodes) || result.acknowledged_nodes < 1)
-                        throw networkError('No DHT nodes acknowledged publication');
-                    return {...result, sequence: verified.sequence, provider: provider.id,
-                        trustedByConfiguration: manual && gateways.length === 1};
-                } catch (error) {
+      await selection;
+    };
+    const get = async (provider) => {
+      let provisional = Promise.resolve();
+      try {
+        const record = await provider.read(identity, {
+          signal,
+          onRecord: onRecord
+            ? (record) => {
+                provisional = provisional
+                  .then(() => accept(record))
+                  .catch((error) => {
                     failure = error;
-                    if (error.conflict || options.one) throw error;
-                }
-            }
-            throw failure || networkError('No DHT publication provider available');
-        };
-        if (manual) return write(gateways);
-        return this.discovery.use(signal, async () => write(await this.discovery.wait(allowed, signal)));
+                  });
+              }
+            : undefined,
+        });
+        await provisional;
+        if (record) await accept(record);
+        available = true;
+      } catch (error) {
+        await provisional;
+        if (error.conflict) conflict = error;
+        failure = error;
+      }
+    };
+    if (this.manual()) {
+      const providers = this.httpProviders().filter(allowed);
+      if (!providers.length) throw networkError('No matching DHT gateway configured');
+      await Promise.all((one ? providers.slice(0, 1) : providers).map(get));
+    } else {
+      await this.discovery.use(signal, async () => {
+        const providers = waitForProvider
+          ? await this.discovery.wait(allowed, signal)
+          : this.discovery.available(allowed);
+        if (!providers.length) throw networkError('No DHT bridge available');
+        if (one) await get(providers[0]);
+        else {
+          const first = providers[0];
+          const second = providers[1];
+          const initial = get(first);
+          const join = (peer) => {
+            const pending = get(peer);
+            if (prepareCatalog && !found) this.discovery.prepareCatalog(signal);
+            return pending;
+          };
+          if (second) await Promise.all([initial, join(second)]);
+          else {
+            // Allow another peer that is already connecting to join
+            // without delaying a usable result delivered via onRecord.
+            const additional = this.discovery
+              .wait((p) => p.id !== first.id && allowed(p), signal, 2000)
+              .then(
+                (peers) => join(peers[0]),
+                () => {},
+              );
+            await Promise.all([initial, additional]);
+          }
+        }
+      });
     }
+    signal.throwIfAborted();
+    if (conflict) throw conflict;
+    if (!available) throw failure || networkError('DHT sources unavailable');
+    return found;
+  }
 
-    close() {
-        this.closed = true;
-        this.reset();
-    }
+  async put(record, magnet, options = {}) {
+    const signal = this.signal(options.signal);
+    const manual = this.manual();
+    const gateways = manual ? this.httpProviders() : [];
+    const verified = await this.storage.wasm({ op: 'verify', record, magnet });
+    const expected = await this.storage.wasm({
+      op: 'identity',
+      key: hex(record.key),
+      salt: hex(record.salt),
+    });
+    const allowed = (provider) => provider.put && !options.exclude?.has(provider.id);
+    const write = async (providers) => {
+      let failure;
+      const eligible = providers.filter(allowed);
+      if (options.prefer)
+        eligible.sort(
+          (a, b) => Number(options.prefer.has(b.id)) - Number(options.prefer.has(a.id)),
+        );
+      for (const provider of eligible) {
+        signal.throwIfAborted();
+        await options.beforeSend?.(provider.id);
+        signal.throwIfAborted();
+        try {
+          const result = await provider.put(
+            {
+              ...record,
+              key: Uint8Array.from(record.key),
+              salt: Uint8Array.from(record.salt),
+              signature: Uint8Array.from(record.signature),
+              value: Uint8Array.from(record.value),
+            },
+            { signal },
+          );
+          if (result.target !== expected.id) throw Error('DHT acknowledgement identity mismatch');
+          if (!Number.isSafeInteger(result.acknowledged_nodes) || result.acknowledged_nodes < 1)
+            throw networkError('No DHT nodes acknowledged publication');
+          return {
+            ...result,
+            sequence: verified.sequence,
+            provider: provider.id,
+            trustedByConfiguration: manual && gateways.length === 1,
+          };
+        } catch (error) {
+          failure = error;
+          if (error.conflict || options.one) throw error;
+        }
+      }
+      throw failure || networkError('No DHT publication provider available');
+    };
+    if (manual) return write(gateways);
+    return this.discovery.use(signal, async () =>
+      write(await this.discovery.wait(allowed, signal)),
+    );
+  }
+
+  close() {
+    this.closed = true;
+    this.reset();
+  }
 }

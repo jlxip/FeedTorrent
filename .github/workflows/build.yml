@@ -338,8 +338,9 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           chmod +x target/release/feedtorrent
           export MACOSX_DEPLOYMENT_TARGET=15.0
+          make check-native
           make test-deps
-          make check-native test-native-prebuilt
+          make test-native-prebuilt
       - name: Snapshot compiled Rust dependencies
         if: steps.rust-cache.outputs.cache-hit != 'true'
         run: node dev/ci/rust-cache.mjs snapshot

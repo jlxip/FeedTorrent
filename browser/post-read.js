@@ -1,4 +1,4 @@
-import WebTorrent, {Buffer} from './webtorrent.js';
+import WebTorrent, { Buffer } from './webtorrent.js';
 
 const cacheBytes = 64 * 1024 * 1024;
 const maxSources = 4;
@@ -23,13 +23,20 @@ class ReadingStore {
     }
     const bytes = this.pieces.get(index);
     const start = options?.offset || 0;
-    queueMicrotask(() => bytes
-      ? callback(null, bytes.subarray(start, start + (options?.length ?? bytes.length)))
-      : callback(Object.assign(Error('Piece unavailable'), {notFound: true})));
+    queueMicrotask(() =>
+      bytes
+        ? callback(null, bytes.subarray(start, start + (options?.length ?? bytes.length)))
+        : callback(Object.assign(Error('Piece unavailable'), { notFound: true })),
+    );
   }
 
-  close(callback) { queueMicrotask(() => callback?.(null)); }
-  destroy(callback) { this.pieces.clear(); this.close(callback); }
+  close(callback) {
+    queueMicrotask(() => callback?.(null));
+  }
+  destroy(callback) {
+    this.pieces.clear();
+    this.close(callback);
+  }
 
   parts(offset, length) {
     const parts = [];
@@ -49,20 +56,22 @@ class ReadingStore {
 
 class Catalog {
   constructor(id, meta, metainfo, store, wasm) {
-    Object.assign(this, {id, meta, metainfo, store, wasm});
+    Object.assign(this, { id, meta, metainfo, store, wasm });
     this.references = new Map();
     let offset = 0;
-    this.offsets = meta.entries.map(entry => {
+    this.offsets = meta.entries.map((entry) => {
       const start = offset;
       offset += entry.length;
       return start;
     });
   }
 
-  get cost() { return this.meta.total + this.metainfo.length; }
+  get cost() {
+    return this.meta.total + this.metainfo.length;
+  }
 
   summary(phase = 'ready') {
-    return {phase, id: this.id, name: this.meta.name, total: this.meta.total};
+    return { phase, id: this.id, name: this.meta.name, total: this.meta.total };
   }
 
   parts(index, limit) {
@@ -73,37 +82,46 @@ class Catalog {
   }
 
   file(index, type = 'application/octet-stream') {
-    return new Blob(this.parts(index), {type});
+    return new Blob(this.parts(index), { type });
   }
 
   async query(query, signal) {
-    const {name, total, files} = this.meta;
+    const { name, total, files } = this.meta;
     let data = {};
     if (query.type === 'reference' && query.index == null) {
-      query = {...query,index:this.references.get(query.id)};
+      query = { ...query, index: this.references.get(query.id) };
     }
     for (;;) {
       signal?.throwIfAborted();
       const result = await this.wasm({
-        op: 'post_read_query', id: this.id, name, total, files, metainfo: Array.from(this.metainfo), query, data,
+        op: 'post_read_query',
+        id: this.id,
+        name,
+        total,
+        files,
+        metainfo: Array.from(this.metainfo),
+        query,
+        data,
       });
       if (!result.needs.length) {
-        const {value,source_index:index} = result;
-        if(query.type==='reference' && index!=null)this.references.set(query.id,index);
-        const entries=query.type==='page'?value.entries:query.type==='entry'?[value]:[];
-        for(const entry of entries)if(entry.infohash)this.references.set(entry.infohash,entry.index);
+        const { value, source_index: index } = result;
+        if (query.type === 'reference' && index != null) this.references.set(query.id, index);
+        const entries =
+          query.type === 'page' ? value.entries : query.type === 'entry' ? [value] : [];
+        for (const entry of entries)
+          if (entry.infohash) this.references.set(entry.infohash, entry.index);
         return value;
       }
       for (const need of result.needs) {
         const key = 'file/' + need.id + '/' + need.index;
         if (need.kind !== 'file' || data[key]) throw Error('Catalog query did not converge');
-        if(query.type==='reference')data={};
+        if (query.type === 'reference') data = {};
         try {
           const parts = this.parts(need.index, need.limit);
           const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
-          data[key] = {bytes: Array.from(bytes), error: null};
+          data[key] = { bytes: Array.from(bytes), error: null };
         } catch (error) {
-          data[key] = {bytes: null, error: String(error.message || error)};
+          data[key] = { bytes: null, error: String(error.message || error) };
         }
       }
     }
@@ -112,7 +130,7 @@ class Catalog {
 
 export class PostReading {
   constructor(storage, network, settings) {
-    this.wasm = request => storage.wasm(request);
+    this.wasm = (request) => storage.wasm(request);
     this.network = network;
     this.settings = settings;
     this.catalogs = new Map();
@@ -138,7 +156,8 @@ export class PostReading {
     this.recent.delete(uri);
     const root = this.roots.get(uri);
     const catalog = root && this.catalogs.get(root.id);
-    if (catalog) return {uri, id: root.id, root, title: catalog.meta.name, metainfo: catalog.metainfo};
+    if (catalog)
+      return { uri, id: root.id, root, title: catalog.meta.name, metainfo: catalog.metainfo };
   }
 
   record(uri) {
@@ -162,26 +181,27 @@ export class PostReading {
       if (old.id === id) return old.root;
       throw Error('Post has an older revision');
     }
-    if (old.root.sequence === root.sequence && old.id !== id) throw Error('Conflicting post revision');
+    if (old.root.sequence === root.sequence && old.id !== id)
+      throw Error('Conflicting post revision');
     return root;
   }
 
   keep(key, entry) {
     if (entry.root) {
       const root = this.checkedRoot(entry.id, entry.root);
-      entry = {...entry, root};
+      entry = { ...entry, root };
       if (this.roots.get(key)?.id !== entry.id) this.roots.delete(key);
       const pending = this.pending.get(key);
       if (pending && pending.id !== entry.id) this.pending.delete(key);
       else if (pending && !entry.approval) {
-        this.pending.set(key, {...pending, root});
+        this.pending.set(key, { ...pending, root });
         return;
       }
     }
     this.recent.delete(key);
     const cache = entry.approval ? this.pending : this.recent;
     cache.delete(key);
-    cache.set(key, entry.approval ? entry : {...entry, expires: performance.now() + recentMs});
+    cache.set(key, entry.approval ? entry : { ...entry, expires: performance.now() + recentMs });
     if (cache.size > maxSources) cache.delete(cache.keys().next().value);
   }
 
@@ -193,7 +213,7 @@ export class PostReading {
   remember(catalog, root, key = root?.uri) {
     if (root) {
       root = this.checkedRoot(catalog.id, root);
-      this.roots.set(root.uri, {...root, id: catalog.id});
+      this.roots.set(root.uri, { ...root, id: catalog.id });
       this.recent.delete(root.uri);
     }
     if (key) this.pending.delete(key);
@@ -213,38 +233,52 @@ export class PostReading {
 
   async lookup(uri, signal) {
     const magnet = new URL(uri);
-    const record = await this.network.lookup({
-      key: magnet.searchParams.get('xs').slice('urn:btpk:'.length),
-      salt: magnet.searchParams.get('s') || '', magnet: uri,
-    }, signal, {first: true});
+    const record = await this.network.lookup(
+      {
+        key: magnet.searchParams.get('xs').slice('urn:btpk:'.length),
+        salt: magnet.searchParams.get('s') || '',
+        magnet: uri,
+      },
+      signal,
+      { first: true },
+    );
     signal.throwIfAborted();
-    const target = await this.wasm({op: 'source_preview_target', uri, record});
+    const target = await this.wasm({ op: 'source_preview_target', uri, record });
     signal.throwIfAborted();
-    return {id: target.id, transportUri: target.uri, root: {uri, sequence: target.sequence, record}};
+    return {
+      id: target.id,
+      transportUri: target.uri,
+      root: { uri, sequence: target.sequence, record },
+    };
   }
 
   async postSource(uri, refresh, signal, progress) {
     let old = this.source(uri);
     if (!refresh && old) return old;
-    progress?.({phase: 'resolving'});
+    progress?.({ phase: 'resolving' });
     const target = await this.lookup(uri, signal);
     old = this.source(uri) || old;
     if (old?.root) {
       if (BigInt(old.root.sequence) > BigInt(target.root.sequence)) return old;
-      if (old.id === target.id) return {...old, root: target.root};
+      if (old.id === target.id) return { ...old, root: target.root };
       if (old.root.sequence === target.root.sequence) throw Error('Conflicting post revision');
     }
-    return {...target, metainfo: this.metainfo(target.id)};
+    return { ...target, metainfo: this.metainfo(target.id) };
   }
 
-  async load({source, approved, refresh}, signal, progress) {
+  async load({ source, approved, refresh }, signal, progress) {
     if (this.closed || this.active.size >= 4) throw Error('Post reader is busy');
     const controller = new AbortController();
     const abort = () => controller.abort(signal.reason);
     if (signal?.aborted) abort();
-    else signal?.addEventListener('abort', abort, {once: true});
+    else signal?.addEventListener('abort', abort, { once: true });
     let finish;
-    this.active.set(controller, new Promise(resolve => { finish = resolve; }));
+    this.active.set(
+      controller,
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     let timer = setTimeout(() => controller.abort(Error('Post unavailable or timed out')), 30000);
     const stop = controller.signal;
     let client;
@@ -252,7 +286,7 @@ export class PostReading {
       stop.throwIfAborted();
       let uri, transportUri, id, metainfo, root, meta;
       if (source.kind === 'post') {
-        const inspected = await this.wasm({op: 'inspect', uri: source.uri});
+        const inspected = await this.wasm({ op: 'inspect', uri: source.uri });
         stop.throwIfAborted();
         if (inspected.kind !== 'post') throw Error('Invalid post magnet');
         uri = inspected.magnet;
@@ -260,14 +294,15 @@ export class PostReading {
       const key = uri || JSON.stringify([source.parent, source.id]);
       const pending = this.pending.get(key);
       if (approved != null) {
-        if (refresh || !pending || pending.id !== approved) throw Error('Approval expired. Refresh the post.');
-        ({uri, id, metainfo, root} = pending);
+        if (refresh || !pending || pending.id !== approved)
+          throw Error('Approval expired. Refresh the post.');
+        ({ uri, id, metainfo, root } = pending);
       } else if (!refresh && pending) {
         return pending.approval;
       } else if (source.kind === 'post') {
         const target = await this.postSource(uri, refresh, stop, progress);
         stop.throwIfAborted();
-        ({id, root, metainfo, transportUri} = target);
+        ({ id, root, metainfo, transportUri } = target);
         if (target.approval) {
           this.keep(key, target);
           return target.approval;
@@ -281,16 +316,28 @@ export class PostReading {
         id = source.id;
         uri = 'magnet:?xt=urn:btih:' + id;
         if (parent.references.has(id) && this.catalogs.has(id)) return this.get(id).summary();
-        metainfo = Uint8Array.from(await parent.query({type: 'reference', id}, stop));
+        metainfo = Uint8Array.from(await parent.query({ type: 'reference', id }, stop));
         if (this.catalogs.has(id)) return this.get(id).summary();
       }
 
-      const inspect = async bytes => {
-        const result = await this.wasm({op: 'post_read_inspect', uri, id, metainfo: Array.from(bytes), approved});
+      const inspect = async (bytes) => {
+        const result = await this.wasm({
+          op: 'post_read_inspect',
+          uri,
+          id,
+          metainfo: Array.from(bytes),
+          approved,
+        });
         stop.throwIfAborted();
-        const entry = {uri, id, root, title: result.name, metainfo: bytes};
+        const entry = { uri, id, root, title: result.name, metainfo: bytes };
         if (!result.allowed) {
-          entry.approval = {phase: 'approval', id, name: result.name, total: result.total, limit: result.limit};
+          entry.approval = {
+            phase: 'approval',
+            id,
+            name: result.name,
+            total: result.total,
+            limit: result.limit,
+          };
           this.keep(key, entry);
           return entry.approval;
         }
@@ -302,43 +349,69 @@ export class PostReading {
         const approval = await inspect(metainfo);
         if (approval) return approval;
         if (this.catalogs.has(id)) return this.remember(this.get(id), root, key).summary();
-      } else progress?.({phase: 'metadata'});
+      } else progress?.({ phase: 'metadata' });
       const settings = this.settings();
       client = new WebTorrent({
-        dht: false, lsd: false, webSeeds: false,
-        tracker: {rtcConfig: {iceServers: settings.webtorrent_stun_server
-          ? [{urls: 'stun:' + settings.webtorrent_stun_server}] : []}},
+        dht: false,
+        lsd: false,
+        webSeeds: false,
+        tracker: {
+          rtcConfig: {
+            iceServers: settings.webtorrent_stun_server
+              ? [{ urls: 'stun:' + settings.webtorrent_stun_server }]
+              : [],
+          },
+        },
       });
       let store;
       const Store = class extends ReadingStore {
-        constructor(length) { super(length); store = this; }
+        constructor(length) {
+          super(length);
+          store = this;
+        }
       };
       const catalog = await new Promise((resolve, reject) => {
-        stop.addEventListener('abort', () => reject(stop.reason), {once: true});
+        stop.addEventListener('abort', () => reject(stop.reason), { once: true });
         client.on('error', reject);
         const torrent = client.add(metainfo ? Buffer.from(metainfo) : transportUri, {
-          announce: settings.webtorrent_trackers, store: Store, deselect: true, storeCacheSlots: 0, uploads: 0,
+          announce: settings.webtorrent_trackers,
+          store: Store,
+          deselect: true,
+          storeCacheSlots: 0,
+          uploads: 0,
         });
         torrent.on('error', reject);
         torrent.once('metadata', async () => {
           try {
-            if (torrent.metadata.length > 8 * 1024 * 1024) throw Error('Torrent metadata exceeds 8 MiB');
+            if (torrent.metadata.length > 8 * 1024 * 1024)
+              throw Error('Torrent metadata exceeds 8 MiB');
             if (!meta) {
               metainfo = new Uint8Array(torrent.torrentFile);
               const approval = await inspect(metainfo);
-              if (approval) { resolve(approval); return; }
+              if (approval) {
+                resolve(approval);
+                return;
+              }
             }
             stop.throwIfAborted();
             if (torrent.infoHash !== id) throw Error('Torrent identity mismatch');
             let last = 0;
             const update = () => {
               last = performance.now();
-              progress?.({phase: 'downloading', name: meta.name, total: meta.total, verified: torrent.downloaded});
+              progress?.({
+                phase: 'downloading',
+                name: meta.name,
+                total: meta.total,
+                verified: torrent.downloaded,
+              });
             };
             update();
             const restartIdleTimer = () => {
               clearTimeout(timer);
-              timer = setTimeout(() => controller.abort(Error('Catalog download timed out')), 180000);
+              timer = setTimeout(
+                () => controller.abort(Error('Catalog download timed out')),
+                180000,
+              );
             };
             torrent.on('download', () => {
               restartIdleTimer();
@@ -362,14 +435,14 @@ export class PostReading {
       });
       stop.throwIfAborted();
       if (!(catalog instanceof Catalog)) return catalog;
-      await new Promise(resolve => client.destroy(resolve));
+      await new Promise((resolve) => client.destroy(resolve));
       client = null;
       stop.throwIfAborted();
       return this.remember(catalog, root, key).summary();
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
-      if (client) await new Promise(resolve => client.destroy(resolve));
+      if (client) await new Promise((resolve) => client.destroy(resolve));
       this.active.delete(controller);
       finish();
     }

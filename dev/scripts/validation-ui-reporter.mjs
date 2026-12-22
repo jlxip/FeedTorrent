@@ -1,5 +1,5 @@
-import {relative, resolve} from 'node:path';
-import {recordTest} from './validation-results.mjs';
+import { relative, resolve } from 'node:path';
+import { recordTest } from './validation-results.mjs';
 
 function testId(test) {
   const file = relative(resolve('dev/tests'), test.location.file);
@@ -14,7 +14,10 @@ export default class ValidationReporter {
 
   onTestEnd(test, result) {
     if (result.status === 'skipped') return;
-    recordTest(testId(test), test.expectedStatus === 'passed' && result.status === 'passed'
-      && result.retry === 0, result.duration / 1000);
+    recordTest(
+      testId(test),
+      test.expectedStatus === 'passed' && result.status === 'passed' && result.retry === 0,
+      result.duration / 1000,
+    );
   }
 }

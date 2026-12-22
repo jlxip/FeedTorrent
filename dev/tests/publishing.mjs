@@ -1,37 +1,29 @@
-import {keysWithoutPosts} from './ownership-fixture.mjs';
-import {publicationFlow} from './publication-flow.mjs';
-import {evidencePath} from './runtime.mjs';
-import { decryptVault, encryptVault } from "./key-vault-fixture.mjs";
-import assert from "node:assert/strict";
-import { join } from "node:path";
-import { readFile, writeFile, stat, mkdir } from "node:fs/promises";
-import {
-  createHash,
-  createPrivateKey,
-  createPublicKey,
-  verify,
-} from "node:crypto";
-import DHT from "bittorrent-dht";
-import bencode from "bencode";
-import { temporary, startApp, wait, reference, cleanup } from "./helpers.mjs";
-const report = { checks: [], status: "running" };
+import { keysWithoutPosts } from './ownership-fixture.mjs';
+import { publicationFlow } from './publication-flow.mjs';
+import { evidencePath } from './runtime.mjs';
+import { decryptVault, encryptVault } from './key-vault-fixture.mjs';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { readFile, writeFile, stat, mkdir } from 'node:fs/promises';
+import { createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
+import DHT from 'bittorrent-dht';
+import bencode from 'bencode';
+import { temporary, startApp, wait, reference, cleanup } from './helpers.mjs';
+const report = { checks: [], status: 'running' };
 const pass = (name) => {
   report.checks.push(name);
-  console.log("PASS", name);
+  console.log('PASS', name);
 };
-const digest = (bytes) => createHash("sha1").update(bytes).digest();
+const digest = (bytes) => createHash('sha1').update(bytes).digest();
 const check = (sig, msg, key) => {
   try {
     return verify(
       null,
       msg,
       createPublicKey({
-        key: Buffer.concat([
-          Buffer.from("302a300506032b6570032100", "hex"),
-          key,
-        ]),
-        format: "der",
-        type: "spki",
+        key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key]),
+        format: 'der',
+        type: 'spki',
       }),
       sig,
     );
@@ -43,47 +35,42 @@ const root = await temporary(),
   nodes = [],
   resources = [];
 let app, reader;
-const pw = "publication test password with spaces";
+const pw = 'publication test password with spaces';
 try {
   for (let i = 0; i < 6; i++) {
-    const n = new DHT({ bootstrap: false, host: "127.0.0.1", verify: check });
-    n.on("error", () => {});
-    await new Promise((r) => n.listen(0, "127.0.0.1", r));
+    const n = new DHT({ bootstrap: false, host: '127.0.0.1', verify: check });
+    n.on('error', () => {});
+    await new Promise((r) => n.listen(0, '127.0.0.1', r));
     nodes.push(n);
   }
   for (const n of nodes)
     for (const other of nodes)
-      if (n !== other)
-        n.addNode({ host: "127.0.0.1", port: other.address().port });
-  await wait(
-    () => nodes.every((n) => n.nodes.toArray().length >= 5),
-    "DHT fixture",
-  );
-  const args = ["--dht-bootstrap", `127.0.0.1:${nodes[0].address().port}`];
-  app = await startApp(join(root, "publisher"), args);
+      if (n !== other) n.addNode({ host: '127.0.0.1', port: other.address().port });
+  await wait(() => nodes.every((n) => n.nodes.toArray().length >= 5), 'DHT fixture');
+  const args = ['--dht-bootstrap', `127.0.0.1:${nodes[0].address().port}`];
+  app = await startApp(join(root, 'publisher'), args);
   resources.push(app);
-  const pub = (command) => app.api("/api/publishing", command);
-  await pub({ action: "create_key", password: pw, confirmation: pw });
-  const { id } = await pub({ action: "create_post", title: "Field notes" });
-  let { draft, revision } = await pub({ action: "get_post", id });
+  const pub = (command) => app.api('/api/publishing', command);
+  await pub({ action: 'create_key', password: pw, confirmation: pw });
+  const { id } = await pub({ action: 'create_post', title: 'Field notes' });
+  let { draft, revision } = await pub({ action: 'get_post', id });
   draft.pages[0].body =
-    "# Field notes\n\n<script>bad()</script>\n\n![alt](https://no.invalid/a.svg)";
-  draft.pages[0].entries.push({ kind: "page", page: 2 });
+    '# Field notes\n\n<script>bad()</script>\n\n![alt](https://no.invalid/a.svg)';
+  draft.pages[0].entries.push({ kind: 'page', page: 2 });
   draft.pages.push({
     id: 2,
-    title: "Harbour",
-    body: "# Harbour\n\nFirst revision.",
+    title: 'Harbour',
+    body: '# Harbour\n\nFirst revision.',
     entries: [],
   });
-  revision = (await pub({ action: "save_draft", id, revision, draft }))
-    .revision;
+  revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
   await assert.rejects(
-    () => pub({ action: "save_draft", id, revision: revision - 1, draft }),
+    () => pub({ action: 'save_draft', id, revision: revision - 1, draft }),
     /another tab/,
   );
   const before = (await app.api()).settings;
   await app.command({
-    type: "configure",
+    type: 'configure',
     settings: { ...before, seed_by_default: false },
   });
   const initialRevision = revision;
@@ -92,135 +79,157 @@ try {
     if (!f) return false;
     if (f.operation != null) {
       assert.equal(f.operation, operation);
-      if (f.phase === "Retrying" && f.next_retry_at != null) return false;
+      if (f.phase === 'Retrying' && f.next_retry_at != null) return false;
     }
     if (f.error) throw Error(f.error);
-    return f.state === "Published" && f.operation == null &&
-      f.published_sequence === sequence && f.sequence === sequence && f;
+    return (
+      f.state === 'Published' &&
+      f.operation == null &&
+      f.published_sequence === sequence &&
+      f.sequence === sequence &&
+      f
+    );
   };
-  const first = await pub({ action: "publish", id, revision, password: pw });
-  draft.pages[0].body += "\n\nUnpublished note.";
-  revision = (await pub({ action: "save_draft", id, revision, draft }))
-    .revision;
-  const own = await wait(() => published(first.operation, "0"), "first publication", 90000);
-  let saved = JSON.parse(
-    await readFile(join(root, "publisher/state/publishing.json")),
-  );
+  const first = await pub({ action: 'publish', id, revision, password: pw });
+  draft.pages[0].body += '\n\nUnpublished note.';
+  revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
+  const own = await wait(() => published(first.operation, '0'), 'first publication', 90000);
+  let saved = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
   assert.equal(saved.posts[id].record.sequence, 0);
-  assert.equal(saved.posts[id].published_sequence,0);
-  assert.equal(own.published_sequence,'0');assert.equal(own.pending_sequence,null);assert.equal(own.sequence,'0');
+  assert.equal(saved.posts[id].published_sequence, 0);
+  assert.equal(own.published_sequence, '0');
+  assert.equal(own.pending_sequence, null);
+  assert.equal(own.sequence, '0');
   assert.equal(saved.posts[id].published_revision, initialRevision);
   assert.equal(saved.posts[id].revision, revision);
   assert(initialRevision < revision);
-  assert.equal(
-    (await stat(join(root, "publisher/state/publishing.json"))).mode &
-      0o777,
-    0o600,
-  );
+  assert.equal((await stat(join(root, 'publisher/state/publishing.json'))).mode & 0o777, 0o600);
   const seedBytes = decryptVault(saved.vault, pw);
   const independentKey = createPublicKey(
     createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from("302e020100300506032b657004220420", "hex"),
-        seedBytes,
-      ]),
-      format: "der",
-      type: "pkcs8",
+      key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seedBytes]),
+      format: 'der',
+      type: 'pkcs8',
     }),
   )
-    .export({ format: "der", type: "spki" })
+    .export({ format: 'der', type: 'spki' })
     .subarray(-32);
-  assert.equal(independentKey.toString("hex"), saved.vault.public_key);
+  assert.equal(independentKey.toString('hex'), saved.vault.public_key);
   pass(
-    "independent Node decoder verifies Argon2id, authenticated key envelope and Ed25519 identity",
+    'independent Node decoder verifies Argon2id, authenticated key envelope and Ed25519 identity',
   );
   const signed = saved.posts[id].record;
   const salt = Buffer.from(signed.salt),
     pk = Buffer.from(signed.key),
     target = digest(Buffer.concat([pk, salt]));
   const value = bencode.decode(Buffer.from(signed.value));
-  const message = bencode
-    .encode({ salt, seq: signed.sequence, v: value })
-    .subarray(1, -1);
+  const message = bencode.encode({ salt, seq: signed.sequence, v: value }).subarray(1, -1);
   assert(check(Buffer.from(signed.signature), message, pk));
   const remote = await new Promise((yes, no) =>
     nodes[1].get(target, { salt }, (e, v) => (e ? no(e) : yes(v))),
   );
   assert(remote);
-  assert.equal(
-    Buffer.from(remote.v.ih).toString("hex"),
-    Buffer.from(value.ih).toString("hex"),
-  );
+  assert.equal(Buffer.from(remote.v.ih).toString('hex'), Buffer.from(value.ih).toString('hex'));
   pass(
-    "signed BEP46 record stored on independent Node DHT; native catalogs seed despite global seeding off",
+    'signed BEP46 record stored on independent Node DHT; native catalogs seed despite global seeding off',
   );
-  const hash = Buffer.from(value.ih).toString("hex"),
+  const hash = Buffer.from(value.ih).toString('hex'),
     snapshot = await app.api(),
     rootTransfer = snapshot.transfers.find((t) => t.id === hash);
-  assert.equal(rootTransfer.state, "Seeding");
-  const metainfo = await readFile(join(root, "publisher/state/published", hash + ".source")),
+  assert.equal(rootTransfer.state, 'Seeding');
+  const metainfo = await readFile(join(root, 'publisher/state/published', hash + '.source')),
     decoded = bencode.decode(metainfo);
-  const pkg = {files: await Promise.all(decoded.info.files
-    .filter(f => !Buffer.from(f.attr || []).includes(112))
-    .map(async f => {
-      const parts = f.path.map(p => Buffer.from(p).toString());
-      return [parts, await readFile(join(root, "publisher/state/published", hash,
-        Buffer.from(decoded.info.name).toString(), ...parts))];
-    }))};
-  const declared = JSON.parse(Buffer.from(pkg.files.find(([p])=>p.join('/')==='metadata/dates.json')[1]));
-  assert.equal(declared.created_at,declared.updated_at);
-  assert.equal(decoded['creation date'],declared.updated_at);
-  assert(declared.updated_at > Date.now()/1000-300 && declared.updated_at <= Date.now()/1000);
-  const ownDates = await pub({action:'get_post',id});
-  assert.deepEqual(ownDates.published_dates['1'],declared);
-  assert.equal(ownDates.draft_differs,true);
+  const pkg = {
+    files: await Promise.all(
+      decoded.info.files
+        .filter((f) => !Buffer.from(f.attr || []).includes(112))
+        .map(async (f) => {
+          const parts = f.path.map((p) => Buffer.from(p).toString());
+          return [
+            parts,
+            await readFile(
+              join(
+                root,
+                'publisher/state/published',
+                hash,
+                Buffer.from(decoded.info.name).toString(),
+                ...parts,
+              ),
+            ),
+          ];
+        }),
+    ),
+  };
+  const declared = JSON.parse(
+    Buffer.from(pkg.files.find(([p]) => p.join('/') === 'metadata/dates.json')[1]),
+  );
+  assert.equal(declared.created_at, declared.updated_at);
+  assert.equal(decoded['creation date'], declared.updated_at);
+  assert(declared.updated_at > Date.now() / 1000 - 300 && declared.updated_at <= Date.now() / 1000);
+  const ownDates = await pub({ action: 'get_post', id });
+  assert.deepEqual(ownDates.published_dates['1'], declared);
+  assert.equal(ownDates.draft_differs, true);
 
   assert(decoded.info.bep49);
-  assert.equal(digest(bencode.encode(decoded.info)).toString("hex"), hash);
+  assert.equal(digest(bencode.encode(decoded.info)).toString('hex'), hash);
   const independent = await reference();
   resources.push(independent);
   const download = independent.client.add(metainfo, {
-    path: join(root, "independent"),
+    path: join(root, 'independent'),
     announce: [],
   });
-  download.on("error", () => {});
-  await new Promise((r) => download.once("infoHash", r));
+  download.on('error', () => {});
+  await new Promise((r) => download.once('infoHash', r));
   download.addPeer(`127.0.0.1:${snapshot.listen_port}`);
-  await wait(() => download.done, "WebTorrent reverse catalog download");
+  await wait(() => download.done, 'WebTorrent reverse catalog download');
   for (const [path, bytes] of pkg.files) {
     const f = download.files.find(
-      (f) =>
-        f.path ===
-        Buffer.from(decoded.info.name).toString() + "/" + path.join("/"),
+      (f) => f.path === Buffer.from(decoded.info.name).toString() + '/' + path.join('/'),
     );
     assert(f);
     assert.deepEqual(Buffer.from(await f.arrayBuffer()), Buffer.from(bytes));
   }
   pass(
-    "WebTorrent downloads generated catalogs byte-for-byte; canonical metainfo and independent Ed25519 checks",
+    'WebTorrent downloads generated catalogs byte-for-byte; canonical metainfo and independent Ed25519 checks',
   );
   // A fresh, independent Node reader derives identity and content only from the post magnet.
-  const magnetReader = await reference({dht:{bootstrap:nodes.map(n=>({host:'127.0.0.1',port:n.address().port}))}});
+  const magnetReader = await reference({
+    dht: { bootstrap: nodes.map((n) => ({ host: '127.0.0.1', port: n.address().port })) },
+  });
   resources.push(magnetReader);
-  await wait(()=>magnetReader.client.dht.nodes.toArray().length>0,'magnet reader routing');
-  const uri = new URL(own.magnet), keyFromMagnet = Buffer.from(uri.searchParams.get('xs').slice('urn:btpk:'.length),'hex'), saltFromMagnet=Buffer.from(uri.searchParams.get('s')||'','hex');
-  const found=await new Promise((yes,no)=>magnetReader.client.dht.get(digest(Buffer.concat([keyFromMagnet,saltFromMagnet])),{salt:saltFromMagnet,verify:check},(e,v)=>e?no(e):yes(v)));
-  assert(found);assert.deepEqual(Buffer.from(found.k),keyFromMagnet);
-  const readHash=Buffer.from(found.v.ih).toString('hex');
-  const magnetTorrent=magnetReader.client.add('magnet:?xt=urn:btih:'+readHash,{path:join(root,'magnet-reader')});
-  await wait(()=>magnetTorrent.done,'independent magnet-only catalog and dates',90000);
-  assert.equal(digest(magnetTorrent.infoBuffer).toString('hex'),hash);
-  const datesFile=magnetTorrent.files.find(f=>f.path.endsWith('/metadata/dates.json'));
-  assert(datesFile);assert.deepEqual(JSON.parse(Buffer.from(await datesFile.arrayBuffer())),declared);
-  pass('independent Node reader resolves only post magnet via DHT and downloads verified dates without tracker/manual peer');
-  reader = await startApp(join(root, "reader"), args);
+  await wait(() => magnetReader.client.dht.nodes.toArray().length > 0, 'magnet reader routing');
+  const uri = new URL(own.magnet),
+    keyFromMagnet = Buffer.from(uri.searchParams.get('xs').slice('urn:btpk:'.length), 'hex'),
+    saltFromMagnet = Buffer.from(uri.searchParams.get('s') || '', 'hex');
+  const found = await new Promise((yes, no) =>
+    magnetReader.client.dht.get(
+      digest(Buffer.concat([keyFromMagnet, saltFromMagnet])),
+      { salt: saltFromMagnet, verify: check },
+      (e, v) => (e ? no(e) : yes(v)),
+    ),
+  );
+  assert(found);
+  assert.deepEqual(Buffer.from(found.k), keyFromMagnet);
+  const readHash = Buffer.from(found.v.ih).toString('hex');
+  const magnetTorrent = magnetReader.client.add('magnet:?xt=urn:btih:' + readHash, {
+    path: join(root, 'magnet-reader'),
+  });
+  await wait(() => magnetTorrent.done, 'independent magnet-only catalog and dates', 90000);
+  assert.equal(digest(magnetTorrent.infoBuffer).toString('hex'), hash);
+  const datesFile = magnetTorrent.files.find((f) => f.path.endsWith('/metadata/dates.json'));
+  assert(datesFile);
+  assert.deepEqual(JSON.parse(Buffer.from(await datesFile.arrayBuffer())), declared);
+  pass(
+    'independent Node reader resolves only post magnet via DHT and downloads verified dates without tracker/manual peer',
+  );
+  reader = await startApp(join(root, 'reader'), args);
   resources.push(reader);
   await reader.command({
-    type: "follow_post",
+    type: 'follow_post',
     uri: own.magnet,
     config: {
-      name: "Independent reader",
-      mode: "current_catalog",
+      name: 'Independent reader',
+      mode: 'current_catalog',
       automatic_limit: 8 * 1024 * 1024,
     },
   });
@@ -229,285 +238,391 @@ try {
       const f = (await reader.api()).posts[0];
       return f?.catalogs.some((c) => c.id === hash && c.ready);
     },
-    "post magnet -> metadata -> catalog",
+    'post magnet -> metadata -> catalog',
     90000,
   );
-  const datePage=await reader.command({type:'catalog_page',post:id,catalog:hash,offset:0});
-  assert.equal(datePage.created_at,declared.created_at);assert.equal(datePage.updated_at,declared.updated_at);
-  const content=await reader.command({type:'read_content',id:hash,offset:0});
-  assert.equal(content.created_at,declared.created_at);assert.equal(content.updated_at,declared.updated_at);
+  const datePage = await reader.command({
+    type: 'catalog_page',
+    post: id,
+    catalog: hash,
+    offset: 0,
+  });
+  assert.equal(datePage.created_at, declared.created_at);
+  assert.equal(datePage.updated_at, declared.updated_at);
+  const content = await reader.command({ type: 'read_content', id: hash, offset: 0 });
+  assert.equal(content.created_at, declared.created_at);
+  assert.equal(content.updated_at, declared.updated_at);
   const body = await reader.command({
-    type: "read_catalog_body",
+    type: 'read_catalog_body',
     post: id,
     catalog: hash,
   });
   const rendered = JSON.stringify(body);
-  assert(rendered.includes("<script>"));
-  assert(!rendered.includes("Unpublished note"));
+  assert(rendered.includes('<script>'));
+  assert(!rendered.includes('Unpublished note'));
   assert(rendered.includes('"kind":"image"'));
-  assert(rendered.includes("https://no.invalid/a.svg"));
-  assert(!rendered.includes("password"));
-  pass(
-    "second native instance resolves post magnet, downloads catalog and returns inert Markdown",
-  );
+  assert(rendered.includes('https://no.invalid/a.svg'));
+  assert(!rendered.includes('password'));
+  pass('second native instance resolves post magnet, downloads catalog and returns inert Markdown');
   await wait(
     async () => (await reader.api()).posts[0]?.update_peers > 0,
-    "own publisher BEP50 discovery",
+    'own publisher BEP50 discovery',
     90000,
   );
-  draft.pages[1].body = "# Harbour\n\nSecond revision.";
-  revision = (await pub({ action: "save_draft", id, revision, draft }))
-    .revision;
-  const nested = await pub({ action: "publish", id, revision, password: pw });
-  await wait(() => published(nested.operation, "1"), "nested revision");
-  saved = JSON.parse(
-    await readFile(join(root, "publisher/state/publishing.json")),
-  );
+  draft.pages[1].body = '# Harbour\n\nSecond revision.';
+  revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
+  const nested = await pub({ action: 'publish', id, revision, password: pw });
+  await wait(() => published(nested.operation, '1'), 'nested revision');
+  saved = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
   assert.equal(saved.posts[id].history.length, 4);
-  const next = Buffer.from(
-    bencode.decode(Buffer.from(saved.posts[id].record.value)).ih,
-  ).toString("hex");
-  assert.notEqual(next, hash);
-  assert(
-    (await app.api()).transfers.some(
-      (t) => t.id === hash && t.state === "Seeding",
-    ),
+  const next = Buffer.from(bencode.decode(Buffer.from(saved.posts[id].record.value)).ih).toString(
+    'hex',
   );
+  assert.notEqual(next, hash);
+  assert((await app.api()).transfers.some((t) => t.id === hash && t.state === 'Seeding'));
   await wait(
     async () => {
       const f = (await reader.api()).posts[0];
       return f?.head === next && f.available === next;
     },
-    "reader update",
+    'reader update',
     90000,
   );
   pass(
-    "BEP50 delivers nested revision without Refresh; ancestors rebuild and old seeding catalogs remain",
+    'BEP50 delivers nested revision without Refresh; ancestors rebuild and old seeding catalogs remain',
   );
-  await pub({ action: "publish", id, revision, password: "wrong" });
+  await pub({ action: 'publish', id, revision, password: 'wrong' });
   await wait(async () => {
     const f = (await app.api()).publishing.posts[0];
     return !f.operation && /password/i.test(f.error);
-  }, "incorrect password");
-  const recoveryBefore = JSON.parse(await readFile(join(root, "publisher/state/publishing.json")));
-  assert.equal(recoveryBefore.posts[id].state, "Error");
+  }, 'incorrect password');
+  const recoveryBefore = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+  assert.equal(recoveryBefore.posts[id].state, 'Error');
   assert.equal(recoveryBefore.posts[id].active, false);
   let recoveryPuts = 0;
   const observeRecovery = (key) => {
     if (key.equals(target)) recoveryPuts++;
   };
-  for (const node of nodes) node.on("put", observeRecovery);
-  await pub({ action: "set_active", id, active: true });
+  for (const node of nodes) node.on('put', observeRecovery);
+  await pub({ action: 'set_active', id, active: true });
   await wait(async () => {
-    const s = await app.api(), f = s.publishing.posts.find(p => p.id === id);
-    return recoveryPuts > 0 && f?.state === "Published" && !f.operation && s;
-  }, "reactivated Error publication acknowledged by independent DHT");
-  const recoveryAfter = JSON.parse(await readFile(join(root, "publisher/state/publishing.json")));
+    const s = await app.api(),
+      f = s.publishing.posts.find((p) => p.id === id);
+    return recoveryPuts > 0 && f?.state === 'Published' && !f.operation && s;
+  }, 'reactivated Error publication acknowledged by independent DHT');
+  const recoveryAfter = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
   assert(recoveryAfter.next_operation > recoveryBefore.next_operation);
   assert.equal(recoveryAfter.posts[id].active, true);
-  assert.equal(recoveryAfter.posts[id].error, "");
+  assert.equal(recoveryAfter.posts[id].error, '');
   assert.equal(recoveryAfter.posts[id].pending, null);
-  for (const field of ["record", "pages", "history", "draft", "revision", "signed_revision",
-    "published_revision", "published_sequence", "published", "changed_at_us"])
+  for (const field of [
+    'record',
+    'pages',
+    'history',
+    'draft',
+    'revision',
+    'signed_revision',
+    'published_revision',
+    'published_sequence',
+    'published',
+    'changed_at_us',
+  ])
     assert.deepEqual(recoveryAfter.posts[id][field], recoveryBefore.posts[id][field], field);
-  const recoveredLibrary = (await app.api()).library_posts.find(p => p.post_kind === "own" && p.id === id);
-  assert.equal(recoveredLibrary.state, "Published");
-  assert.equal(recoveredLibrary.error, "");
+  const recoveredLibrary = (await app.api()).library_posts.find(
+    (p) => p.post_kind === 'own' && p.id === id,
+  );
+  assert.equal(recoveredLibrary.state, 'Published');
+  assert.equal(recoveredLibrary.error, '');
   // DHT nodes retain the old endpoint. Keep it live for both pages,
   // including the nested one that the current-catalog reader never seeds.
   const publisherPort = (await app.api()).listen_port;
   await app.stop();
   const announced = new Set();
   const observeCatalog = (peer, infoHash) => {
-    announced.add(`${peer.port}:${infoHash.toString("hex")}`);
+    announced.add(`${peer.port}:${infoHash.toString('hex')}`);
   };
-  for (const node of nodes) node.on("announce", observeCatalog);
+  for (const node of nodes) node.on('announce', observeCatalog);
   const putsBeforeRestart = recoveryPuts;
-  app = await startApp(join(root, "publisher"), [...args, "--peer-port", String(publisherPort)]);
+  app = await startApp(join(root, 'publisher'), [...args, '--peer-port', String(publisherPort)]);
   resources.push(app);
   await wait(async () => {
-    const s = await app.api(), f = s.publishing.posts.find(p => p.id === id);
+    const s = await app.api(),
+      f = s.publishing.posts.find((p) => p.id === id);
     // The initial snapshot can still show the previous Published state, and
     // another follower can PUT this same key. Require this restarted author's
     // newly allocated renewal to have completed durably before changing policy.
-    const persisted = JSON.parse(await readFile(join(root, "publisher/state/publishing.json")));
-    return recoveryPuts > putsBeforeRestart && f?.active && f.state === "Published" && !f.operation && !f.error
-      && persisted.next_operation > recoveryAfter.next_operation && persisted.posts[id].pending === null
-      && persisted.posts[id].state === "Published";
-  }, "reactivated publication remains healthy after restart");
-  for (const node of nodes) node.off("put", observeRecovery);
+    const persisted = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+    return (
+      recoveryPuts > putsBeforeRestart &&
+      f?.active &&
+      f.state === 'Published' &&
+      !f.operation &&
+      !f.error &&
+      persisted.next_operation > recoveryAfter.next_operation &&
+      persisted.posts[id].pending === null &&
+      persisted.posts[id].state === 'Published'
+    );
+  }, 'reactivated publication remains healthy after restart');
+  for (const node of nodes) node.off('put', observeRecovery);
   assert.equal((await app.api()).listen_port, publisherPort);
   const pages = Object.values(recoveryAfter.posts[id].published.pages);
   assert.equal(pages.length, 2);
-  await wait(
-    async () => {
-      const {transfers} = await app.api();
-      return pages.every(page => announced.has(`${publisherPort}:${page.hash}`)
-        && transfers.some(t => t.id === page.hash && t.state === "Seeding"));
-    },
-    "restarted publisher announced both catalogs on its current port",
+  await wait(async () => {
+    const { transfers } = await app.api();
+    return pages.every(
+      (page) =>
+        announced.has(`${publisherPort}:${page.hash}`) &&
+        transfers.some((t) => t.id === page.hash && t.state === 'Seeding'),
+    );
+  }, 'restarted publisher announced both catalogs on its current port');
+  for (const node of nodes) node.off('announce', observeCatalog);
+  assert.deepEqual(
+    JSON.parse(await readFile(join(root, 'publisher/state/publishing.json'))).posts[id].record,
+    recoveryBefore.posts[id].record,
   );
-  for (const node of nodes) node.off("announce", observeCatalog);
-  assert.deepEqual(JSON.parse(await readFile(join(root, "publisher/state/publishing.json"))).posts[id].record,
-    recoveryBefore.posts[id].record);
   // Restore the fixture's original inactive policy before the backup/password
   // scenarios; otherwise their restart intentionally starts another renewal.
-  await pub({ action: "set_active", id, active: false });
-  pass("reactivating Error reannounces the existing signed record to independent DHT, clears Library error and survives restart without changing content or version");
+  await pub({ action: 'set_active', id, active: false });
+  pass(
+    'reactivating Error reannounces the existing signed record to independent DHT, clears Library error and survives restart without changing content or version',
+  );
   for (const full of [false, true]) {
     const r = await fetch(app.url + `/api/publishing/backup?full=${full}`, {
       headers: { Cookie: app.cookie },
     });
     assert.equal(r.status, 200);
     const bytes = Buffer.from(await r.arrayBuffer());
-    await writeFile(join(root, full ? "full.tar" : "keys.tar"), bytes);
-    if(!full){
-      const missing=await startApp(join(root,'missing-owned-post'),args);resources.push(missing);
-      const imported=await fetch(missing.url+'/api/publishing/import',{method:'POST',headers:{Cookie:missing.cookie,Origin:missing.url,'Content-Type':'application/x-tar','X-FeedTorrent-Password':Buffer.from(pw).toString('hex')},body:keysWithoutPosts(bytes)});assert.equal(imported.status,200,await imported.text());
-      assert.equal((await missing.api()).publishing.posts.length,0);
-      await missing.command({type:'follow_post',uri:own.magnet,config:{name:'Welcome missing from backup',mode:'current_catalog',automatic_limit:8*1024*1024}});
-      await wait(async()=>{const s=await missing.api();return s.editable_posts.includes(id)&&s.posts.find(p=>p.id===id)?.available;},'native recognized ownership and verified published content');
-      assert.equal((await missing.api()).publishing.posts.length,0,'recognizing a key must not prepare a draft');
-      const accepted=await missing.command({type:'prepare_post_edit',id});assert.equal(accepted.id,id);
+    await writeFile(join(root, full ? 'full.tar' : 'keys.tar'), bytes);
+    if (!full) {
+      const missing = await startApp(join(root, 'missing-owned-post'), args);
+      resources.push(missing);
+      const imported = await fetch(missing.url + '/api/publishing/import', {
+        method: 'POST',
+        headers: {
+          Cookie: missing.cookie,
+          Origin: missing.url,
+          'Content-Type': 'application/x-tar',
+          'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
+        },
+        body: keysWithoutPosts(bytes),
+      });
+      assert.equal(imported.status, 200, await imported.text());
+      assert.equal((await missing.api()).publishing.posts.length, 0);
+      await missing.command({
+        type: 'follow_post',
+        uri: own.magnet,
+        config: {
+          name: 'Welcome missing from backup',
+          mode: 'current_catalog',
+          automatic_limit: 8 * 1024 * 1024,
+        },
+      });
+      await wait(async () => {
+        const s = await missing.api();
+        return s.editable_posts.includes(id) && s.posts.find((p) => p.id === id)?.available;
+      }, 'native recognized ownership and verified published content');
+      assert.equal(
+        (await missing.api()).publishing.posts.length,
+        0,
+        'recognizing a key must not prepare a draft',
+      );
+      const accepted = await missing.command({ type: 'prepare_post_edit', id });
+      assert.equal(accepted.id, id);
       let recovery;
       try {
         await wait(async () => {
           recovery = await missing.api();
-          return recovery.publishing.posts.some(p => p.id === id && !p.restoration);
-        }, "native recovered omitted post");
+          return recovery.publishing.posts.some((p) => p.id === id && !p.restoration);
+        }, 'native recovered omitted post');
       } catch (error) {
-        report.status = "failed";
+        report.status = 'failed';
         report.recovery = {
           publisherPort,
-          restoration: recovery?.publishing.posts.find(p => p.id === id)?.restoration,
-          transfers: recovery?.transfers.map(({id, state, progress, peers, error}) =>
-            ({id, state, progress, peers, error})),
+          restoration: recovery?.publishing.posts.find((p) => p.id === id)?.restoration,
+          transfers: recovery?.transfers.map(({ id, state, progress, peers, error }) => ({
+            id,
+            state,
+            progress,
+            peers,
+            error,
+          })),
         };
-        console.error("Omitted post recovery", JSON.stringify(report.recovery));
+        console.error('Omitted post recovery', JSON.stringify(report.recovery));
         throw error;
       }
-      const restored=await missing.api('/api/publishing',{action:'get_post',id});assert.deepEqual(restored.draft.pages.map(p=>({title:p.title,body:p.body})),(await pub({action:'get_post',id})).draft.pages.map(p=>({title:p.title,body:p.body})));
-      const state=await missing.api();assert.equal(state.posts.filter(p=>p.id===id).length,1);assert.equal(state.library_posts.filter(p=>p.id===id).length,1);assert.equal(state.publishing.posts[0].active,false);
-      restored.draft.pages[0].body+=' Local unpublished work';await missing.api('/api/publishing',{action:'save_draft',id,revision:restored.revision,draft:restored.draft});
-      await missing.command({type:'prepare_post_edit',id});assert.match((await missing.api('/api/publishing',{action:'get_post',id})).draft.pages[0].body,/Local unpublished work/);
-      await missing.deletePost('own',id);await missing.stop();
-      const restarted=await startApp(join(root,'missing-owned-post'),args);resources.push(restarted);const deleted=await restarted.api();assert.equal(deleted.publishing.posts.length,0);assert.equal(deleted.posts.length,0);
-      pass('native omitted-backup post: capability by key, lazy recovery, exact published pages, one entry, draft preservation and deletion without resurrection');
+      const restored = await missing.api('/api/publishing', { action: 'get_post', id });
+      assert.deepEqual(
+        restored.draft.pages.map((p) => ({ title: p.title, body: p.body })),
+        (await pub({ action: 'get_post', id })).draft.pages.map((p) => ({
+          title: p.title,
+          body: p.body,
+        })),
+      );
+      const state = await missing.api();
+      assert.equal(state.posts.filter((p) => p.id === id).length, 1);
+      assert.equal(state.library_posts.filter((p) => p.id === id).length, 1);
+      assert.equal(state.publishing.posts[0].active, false);
+      restored.draft.pages[0].body += ' Local unpublished work';
+      await missing.api('/api/publishing', {
+        action: 'save_draft',
+        id,
+        revision: restored.revision,
+        draft: restored.draft,
+      });
+      await missing.command({ type: 'prepare_post_edit', id });
+      assert.match(
+        (await missing.api('/api/publishing', { action: 'get_post', id })).draft.pages[0].body,
+        /Local unpublished work/,
+      );
+      await missing.deletePost('own', id);
+      await missing.stop();
+      const restarted = await startApp(join(root, 'missing-owned-post'), args);
+      resources.push(restarted);
+      const deleted = await restarted.api();
+      assert.equal(deleted.publishing.posts.length, 0);
+      assert.equal(deleted.posts.length, 0);
+      pass(
+        'native omitted-backup post: capability by key, lazy recovery, exact published pages, one entry, draft preservation and deletion without resurrection',
+      );
     }
-    const restored = await startApp(
-      join(root, full ? "full-restore" : "key-restore"),
-      args,
-    );
+    const restored = await startApp(join(root, full ? 'full-restore' : 'key-restore'), args);
     resources.push(restored);
-    const result = await fetch(restored.url + "/api/publishing/import", {
-      method: "POST",
+    const result = await fetch(restored.url + '/api/publishing/import', {
+      method: 'POST',
       headers: {
         Cookie: restored.cookie,
         Origin: restored.url,
-        "Content-Type": "application/x-tar",
-        "X-FeedTorrent-Password": Buffer.from(pw).toString("hex"),
+        'Content-Type': 'application/x-tar',
+        'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
       },
       body: bytes,
     });
     assert.equal(result.status, 200, await result.text());
-    await wait(
-      async () => (await restored.api()).publishing.posts.length === 1,
-      "restored post",
-    );
+    await wait(async () => (await restored.api()).publishing.posts.length === 1, 'restored post');
     const f = (await restored.api()).publishing.posts[0];
     assert.equal(f.active, false);
-    assert.equal(f.published_sequence,'1');assert.equal(f.pending_sequence,null);
-    const restoredDraft = await restored.api("/api/publishing", {
-      action: "get_post",
+    assert.equal(f.published_sequence, '1');
+    assert.equal(f.pending_sequence, null);
+    const restoredDraft = await restored.api('/api/publishing', {
+      action: 'get_post',
       id,
     });
     assert.equal(restoredDraft.draft.pages.length, full ? 2 : 1);
-    if(full){
-      assert.deepEqual(restoredDraft.published_dates,(await pub({action:'get_post',id})).published_dates);
-      assert.deepEqual(await readFile(join(root,'full-restore/state/published',hash+'.source')),metainfo);
-      for(const [parts,bytes] of pkg.files) assert.deepEqual(
-        await readFile(join(root,'full-restore/state/published',hash,Buffer.from(decoded.info.name).toString(),...parts)), bytes);
-    }else assert.deepEqual(restoredDraft.published_dates,{});
-
+    if (full) {
+      assert.deepEqual(
+        restoredDraft.published_dates,
+        (await pub({ action: 'get_post', id })).published_dates,
+      );
+      assert.deepEqual(
+        await readFile(join(root, 'full-restore/state/published', hash + '.source')),
+        metainfo,
+      );
+      for (const [parts, bytes] of pkg.files)
+        assert.deepEqual(
+          await readFile(
+            join(
+              root,
+              'full-restore/state/published',
+              hash,
+              Buffer.from(decoded.info.name).toString(),
+              ...parts,
+            ),
+          ),
+          bytes,
+        );
+    } else assert.deepEqual(restoredDraft.published_dates, {});
   }
   pass(
-    "minimal and complete backups import with encrypted seed and plaintext catalogs; imported publishing stays disabled",
+    'minimal and complete backups import with encrypted seed and plaintext catalogs; imported publishing stays disabled',
   );
   await pub({
-    action: "change_password",
+    action: 'change_password',
     old: pw,
-    password: "new test password",
-    confirmation: "new test password",
+    password: 'new test password',
+    confirmation: 'new test password',
   });
   assert(!app.logs.includes(pw));
   assert(!JSON.stringify(await app.api()).includes(pw));
-  await app.command({ type: "pause", id: hash });
+  await app.command({ type: 'pause', id: hash });
   await app.stop();
-  const restoredLibrary = JSON.parse(
-    await readFile(join(root, "publisher/state/publishing.json")),
-  );
+  const restoredLibrary = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
   restoredLibrary.vault.ciphertext = Array.from(
-    encryptVault(seedBytes, "new test password", restoredLibrary.vault.public_key),
+    encryptVault(seedBytes, 'new test password', restoredLibrary.vault.public_key),
   );
   seedBytes.fill(0);
-  await writeFile(
-    join(root, "publisher/state/publishing.json"),
-    JSON.stringify(restoredLibrary),
-  );
-  app = await startApp(join(root, "publisher"), args);
+  await writeFile(join(root, 'publisher/state/publishing.json'), JSON.stringify(restoredLibrary));
+  app = await startApp(join(root, 'publisher'), args);
   resources.push(app);
   await wait(
-    async () =>
-      (await app.api()).transfers.find((t) => t.id === hash)?.state ===
-      "Paused",
-    "durable own pause",
+    async () => (await app.api()).transfers.find((t) => t.id === hash)?.state === 'Paused',
+    'durable own pause',
   );
-  const after = await app.api("/api/publishing", { action: "get_post", id });
+  const after = await app.api('/api/publishing', { action: 'get_post', id });
   assert.equal(after.draft.pages[1].body, draft.pages[1].body);
   await wait(
-    async () =>
-      (await app.api()).publishing.public_key ===
-      own.magnet.match(/btpk:([a-f0-9]+)/)[1],
-    "restored public key snapshot",
+    async () => (await app.api()).publishing.public_key === own.magnet.match(/btpk:([a-f0-9]+)/)[1],
+    'restored public key snapshot',
   );
-  const beforeRepublish=await readFile(join(root,"publisher/state/published",next+".source"));
-  await app.api("/api/publishing", {
-    action: "publish",
+  const beforeRepublish = await readFile(join(root, 'publisher/state/published', next + '.source'));
+  await app.api('/api/publishing', {
+    action: 'publish',
     id,
     revision: after.revision,
-    password: "new test password",
+    password: 'new test password',
   });
   await wait(async () => {
     const f = (await app.api()).publishing.posts[0];
-    return f.state === "Published" && f.sequence === "2";
-  }, "Rust decrypts independent Node Argon2id key");
+    return f.state === 'Published' && f.sequence === '2';
+  }, 'Rust decrypts independent Node Argon2id key');
   pass(
-    "independent Node Argon2id encryption is accepted by Rust; password change, durable drafts, restart, paused old seed and secret-free snapshots/logs",
+    'independent Node Argon2id encryption is accepted by Rust; password change, durable drafts, restart, paused old seed and secret-free snapshots/logs',
   );
-  const unchanged=await app.api('/api/publishing',{action:'get_post',id});
-  assert.deepEqual(unchanged.published_dates,after.published_dates);
-  const version=(await app.api()).publishing.posts[0];assert.equal(version.published_sequence,'2');assert.equal(version.pending_sequence,null);assert.equal(version.sequence,'2');
-  assert.deepEqual(await readFile(join(root,'publisher/state/published',next+'.source')),beforeRepublish);
-  const finalLibrary=JSON.parse(await readFile(join(root,'publisher/state/publishing.json')));
-  assert.equal(Buffer.from(bencode.decode(Buffer.from(finalLibrary.posts[id].record.value)).ih).toString('hex'),next);
-  assert.equal(finalLibrary.posts[id].history.length,4);
+  const unchanged = await app.api('/api/publishing', { action: 'get_post', id });
+  assert.deepEqual(unchanged.published_dates, after.published_dates);
+  const version = (await app.api()).publishing.posts[0];
+  assert.equal(version.published_sequence, '2');
+  assert.equal(version.pending_sequence, null);
+  assert.equal(version.sequence, '2');
+  assert.deepEqual(
+    await readFile(join(root, 'publisher/state/published', next + '.source')),
+    beforeRepublish,
+  );
+  const finalLibrary = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+  assert.equal(
+    Buffer.from(bencode.decode(Buffer.from(finalLibrary.posts[id].record.value)).ih).toString(
+      'hex',
+    ),
+    next,
+  );
+  assert.equal(finalLibrary.posts[id].history.length, 4);
   pass('unchanged republish after restart preserves every catalog byte, hash and declared date');
-  await app.command({type:'set_pin',id:next,pinned:true});
-  await app.deletePost('own',id);
-  await wait(async()=>{
-    const s=await app.api(),t=s.transfers.find(t=>t.id===next);
-    return s.cleanup.length===0 && t?.save_path===join(root,'publisher/downloads',next) && t.progress===1;
-  },'published torrent moves to downloads when retained by Pin',20000);
-  assert.deepEqual(await readFile(join(root,'publisher/downloads',next+'.source')),beforeRepublish);
-  pass('deleting an own post moves a still-pinned catalog to downloads without duplicating its files');
+  await app.command({ type: 'set_pin', id: next, pinned: true });
+  await app.deletePost('own', id);
+  await wait(
+    async () => {
+      const s = await app.api(),
+        t = s.transfers.find((t) => t.id === next);
+      return (
+        s.cleanup.length === 0 &&
+        t?.save_path === join(root, 'publisher/downloads', next) &&
+        t.progress === 1
+      );
+    },
+    'published torrent moves to downloads when retained by Pin',
+    20000,
+  );
+  assert.deepEqual(
+    await readFile(join(root, 'publisher/downloads', next + '.source')),
+    beforeRepublish,
+  );
+  pass(
+    'deleting an own post moves a still-pinned catalog to downloads without duplicating its files',
+  );
   await publicationFlow();
-  report.status = "passed";
+  report.status = 'passed';
 } finally {
   for (const n of nodes) await new Promise((r) => n.destroy(r));
   await cleanup(root, ...resources);
   await mkdir(evidencePath(), { recursive: true });
-  await writeFile(
-    evidencePath("publishing.json"),
-    JSON.stringify(report, null, 2),
-  );
+  await writeFile(evidencePath('publishing.json'), JSON.stringify(report, null, 2));
 }

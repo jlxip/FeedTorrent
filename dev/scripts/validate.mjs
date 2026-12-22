@@ -1,15 +1,29 @@
-import {execFileSync, spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {join, resolve} from 'node:path';
-import {createRequire} from 'node:module';
-import {hostname, release} from 'node:os';
-import {performance} from 'node:perf_hooks';
-import {assertPortsAvailable} from './test-ports.mjs';
-import {resources} from './native.mjs';
-import {fingerprint, input, sources, stamp, treeFiles, withoutRepositoryEnvironment} from './validation-inputs.mjs';
-import {impact, usesSource} from './validation-impact.mjs';
-import {previous, readResult, record} from './validation-results.mjs';
-import {commandOutput, resolveExecutable, useXcodeBuildDefaults, usesBuildEnvironment, validationEnvironment} from './validation-environment.mjs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { hostname, release } from 'node:os';
+import { performance } from 'node:perf_hooks';
+import { assertPortsAvailable } from './test-ports.mjs';
+import { resources } from './native.mjs';
+import {
+  fingerprint,
+  input,
+  sources,
+  stamp,
+  treeFiles,
+  withoutRepositoryEnvironment,
+} from './validation-inputs.mjs';
+import { impact, usesSource } from './validation-impact.mjs';
+import { webFormatSource } from './format-scope.mjs';
+import { previous, readResult, record } from './validation-results.mjs';
+import {
+  commandOutput,
+  resolveExecutable,
+  useXcodeBuildDefaults,
+  usesBuildEnvironment,
+  validationEnvironment,
+} from './validation-environment.mjs';
 
 const argv = process.argv.slice(2);
 const separator = argv.indexOf('--');
@@ -21,34 +35,53 @@ const capture = captureUI || captureNative;
 const staged = args.delete('--staged');
 const status = args.delete('--status');
 const all = args.delete('--all');
-const focused = [...args].find(arg => arg.startsWith('--only='));
+const focused = [...args].find((arg) => arg.startsWith('--only='));
 args.delete(focused);
-if (args.size || (staged && (status || focused || capture)) || (capture && (focused || status || all))
-    || (captureUI && captureNative) || (separator >= 0 && !capture))
+if (
+  args.size ||
+  (staged && (status || focused || capture)) ||
+  (capture && (focused || status || all)) ||
+  (captureUI && captureNative) ||
+  (separator >= 0 && !capture)
+)
   throw Error('Usage: validate.mjs [--status | --staged] [--all] [--only=kind:path]');
-const originalEnv = {...process.env};
-const commonOptions = {encoding: 'utf8', maxBuffer: 32 * 1024 * 1024};
-const git = (...argv) => execFileSync('git', argv, {...commonOptions, env: originalEnv}).trimEnd();
+const originalEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+const commonOptions = { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 };
+const git = (...argv) =>
+  execFileSync('git', argv, { ...commonOptions, env: originalEnv }).trimEnd();
 const root = git('rev-parse', '--show-toplevel');
 process.chdir(root);
 // The selected index is retained only for source verification. Test fixtures own their Git context.
 const env = withoutRepositoryEnvironment(originalEnv);
+delete env.GIT_OPTIONAL_LOCKS;
 const requestedMake = env.FEEDTORRENT_VALIDATION_MAKE || 'make';
 const defaultMake = resolveExecutable('make', env);
-const appleMake = process.platform === 'darwin' && defaultMake === '/usr/bin/make'
-  ? commandOutput(env, '/usr/bin/xcrun', '--find', 'make') : null;
+const appleMake =
+  process.platform === 'darwin' && defaultMake === '/usr/bin/make'
+    ? commandOutput(env, '/usr/bin/xcrun', '--find', 'make')
+    : null;
 // Match the compiler defaults Apple Git injects, while honoring explicit overrides.
 if (appleMake) useXcodeBuildDefaults(env);
-const make = requestedMake === 'make' || requestedMake === '/usr/bin/make'
-  ? appleMake || defaultMake || requestedMake
-  : resolveExecutable(requestedMake, env) || requestedMake;
+const make =
+  requestedMake === 'make' || requestedMake === '/usr/bin/make'
+    ? appleMake || defaultMake || requestedMake
+    : resolveExecutable(requestedMake, env) || requestedMake;
 const localJobs = process.platform === 'darwin' ? '3' : '2';
 const nativeJobs = env.FEEDTORRENT_VALIDATION_NATIVE_JOBS || localJobs;
 const uiJobs = env.FEEDTORRENT_VALIDATION_UI_JOBS || localJobs;
-if (![nativeJobs, uiJobs].every(value => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))))
+if (
+  ![nativeJobs, uiJobs].every(
+    (value) => /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)),
+  )
+)
   throw Error('Validation worker counts must be positive integers.');
 for (const name of Object.keys(env)) {
-  if (/^(?:FEEDTORRENT_VALIDATION_|FEEDTORRENT_(?:UI_|TEST_|BROWSER_)|MAKEFLAGS$|MAKEOVERRIDES$|MFLAGS$|GNUMAKEFLAGS$|UNIT_ARGS$|UI_ARGS$|NATIVE_SUITES$)/.test(name)) delete env[name];
+  if (
+    /^(?:FEEDTORRENT_VALIDATION_|FEEDTORRENT_(?:UI_|TEST_|BROWSER_)|MAKEFLAGS$|MAKEOVERRIDES$|MFLAGS$|GNUMAKEFLAGS$|UNIT_ARGS$|UI_ARGS$|NATIVE_SUITES$)/.test(
+      name,
+    )
+  )
+    delete env[name];
 }
 delete env.NODE_OPTIONS;
 delete env.FEEDTORRENT_ISOLATED_UI_JOBS;
@@ -56,13 +89,18 @@ delete env.FEEDTORRENT_ISOLATED_UI_JOBS;
 const base = resolve('.runtime/validation');
 const lock = join(base, 'lock');
 const start = performance.now();
-let directory, work, interrupted, child, ownsLock = false;
-const totals = {reused: 0, ran: 0};
+let directory,
+  work,
+  interrupted,
+  child,
+  ownsLock = false;
+const totals = { reused: 0, ran: 0 };
 let nativeCatalog = [];
 let browserPaths;
 let buildEnvironment;
-const settings = {staged, originalEnv};
-const block = (id, command = ['make', id]) => ({id, command});
+let formatEnvironment;
+const settings = { staged, originalEnv };
+const block = (id, command = ['make', id]) => ({ id, command });
 const node = (script, ...flags) => [process.execPath, script, ...flags];
 const isBSD = process.platform === 'openbsd';
 const nativeBinary = 'target/release/feedtorrent';
@@ -70,8 +108,11 @@ const nativeBinary = 'target/release/feedtorrent';
 function stop(signal) {
   interrupted ??= signal;
   if (child?.pid) {
-    try { process.kill(-child.pid, signal); }
-    catch (error) { if (error.code !== 'ESRCH') throw error; }
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if (error.code !== 'ESRCH') throw error;
+    }
   }
 }
 
@@ -80,7 +121,9 @@ function run(argv, additional = {}) {
   const [command, ...parameters] = argv;
   return new Promise((resolve, reject) => {
     child = spawn(command === 'make' ? make : command, parameters, {
-      env: {...env, ...additional}, stdio: 'inherit', detached: true,
+      env: { ...env, ...additional },
+      stdio: 'inherit',
+      detached: true,
     });
     child.on('error', reject);
     child.on('close', (code, signal) => {
@@ -92,13 +135,18 @@ function run(argv, additional = {}) {
 }
 
 function acquire() {
-  mkdirSync(base, {recursive: true});
-  try { mkdirSync(lock); }
-  catch (error) {
+  mkdirSync(base, { recursive: true });
+  try {
+    mkdirSync(lock);
+  } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     let pid;
-    try { pid = Number(readFileSync(join(lock, 'pid'), 'utf8')); } catch {}
-    throw Error(`Validation is locked${pid ? ` by PID ${pid}` : ''}. Check that the run ended before removing ${lock}.`);
+    try {
+      pid = Number(readFileSync(join(lock, 'pid'), 'utf8'));
+    } catch {}
+    throw Error(
+      `Validation is locked${pid ? ` by PID ${pid}` : ''}. Check that the run ended before removing ${lock}.`,
+    );
   }
   ownsLock = true;
   writeFileSync(join(lock, 'pid'), String(process.pid));
@@ -107,28 +155,46 @@ function acquire() {
 
 function artifacts(group) {
   if (group === 'build') return [nativeBinary];
-  if (group === 'native') return [nativeBinary, ...treeFiles('target/release/examples').filter(path => !path.endsWith('.d'))];
+  if (group === 'native')
+    return [
+      nativeBinary,
+      ...treeFiles('target/release/examples').filter((path) => !path.endsWith('.d')),
+    ];
   if (group === 'test-platform') return [nativeBinary];
-  if (group === 'ui' || group === 'browser') return [
-    nativeBinary, 'dist/browser/index.html', 'dist/client/index.js',
-    // Release manifests describe provenance. These scenarios exercise the bundles.
-    ...treeFiles('dist/browser').filter(path => path !== 'dist/browser/browser-build.json'),
-    ...treeFiles('dist/client').filter(path => path !== 'dist/client/client-build.json'),
-  ];
+  if (group === 'ui' || group === 'browser')
+    return [
+      nativeBinary,
+      'dist/browser/index.html',
+      'dist/client/index.js',
+      // Release manifests describe provenance. These scenarios exercise the bundles.
+      ...treeFiles('dist/browser').filter((path) => path !== 'dist/browser/browser-build.json'),
+      ...treeFiles('dist/client').filter((path) => path !== 'dist/client/client-build.json'),
+    ];
   return [];
 }
 
-function estimates(snapshot, group, items, platform, {report = true} = {}) {
+function estimates(snapshot, group, items, platform, { report = true } = {}) {
   const built = [...new Set(artifacts(group))].sort().map(input);
   const canReuse = built.every(([, stamp]) => stamp !== null) && !snapshot.dirtySubmodules;
-  const keys = new Map(), pending = [], reasons = new Map();
-  const common = snapshot.entries.filter(([path]) => usesSource(group, path, undefined, nativeCatalog));
+  const keys = new Map(),
+    pending = [],
+    reasons = new Map();
+  const common = snapshot.entries.filter(([path]) =>
+    usesSource(group, path, undefined, nativeCatalog),
+  );
   for (const item of items) {
     const own = item.spec ? snapshot.entries.find(([path]) => item.spec === path) : undefined;
     const inputs = own ? [...common, own] : common;
-    const key = fingerprint([3, item.id, platform,
-      usesBuildEnvironment(group, item.id) ? buildEnvironment : null, dependencyStamps(group), inputs.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
-      built.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash])]);
+    const key = fingerprint([
+      3,
+      item.id,
+      platform,
+      (group === 'check-fmt' ? formatEnvironment : null) ??
+        (usesBuildEnvironment(group, item.id) ? buildEnvironment : null),
+      dependencyStamps(group),
+      inputs.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
+      built.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
+    ]);
     keys.set(item.id, key);
     const result = readResult(directory, item.id);
     let reason;
@@ -148,27 +214,36 @@ function estimates(snapshot, group, items, platform, {report = true} = {}) {
     if (status) for (const item of pending) console.log(`  ${item.id} (${reasons.get(item.id)})`);
     totals.reused += reused;
   }
-  const stamps = [...snapshot.entries, ...built, ...dependencyStamps(group)].filter(([, identity]) => identity !== null)
+  const stamps = [...snapshot.entries, ...built, ...dependencyStamps(group)]
+    .filter(([, identity]) => identity !== null)
     .map(([path, identity]) => [path, identity]);
-  return {keys, pending, stamps};
+  return { keys, pending, stamps };
 }
 
 function dependencyStamps(group) {
-  const paths = group === 'docs' ? [] : ['dev/node_modules/.feedtorrent-ready', 'dev/node_modules/.package-lock.json'];
-  if (['build', 'native', 'test-unit', 'check-rust', 'test-platform'].includes(group))
+  const paths =
+    group === 'docs'
+      ? []
+      : ['dev/node_modules/.feedtorrent-ready', 'dev/node_modules/.package-lock.json'];
+  if (group === 'check-fmt') paths.push('dev/node_modules/prettier/package.json');
+  if (['build', 'native', 'test-unit', 'check-clippy', 'test-platform'].includes(group))
     paths.push('.tools/native/.ready');
   if (group === 'ui' || group === 'browser') {
     if (!browserPaths) {
       const require = createRequire(resolve('dev/package.json'));
-      const {firefox, webkit} = require('playwright');
-      const chrome = process.platform === 'darwin'
-        ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-        : '/opt/google/chrome/chrome';
+      const { firefox, webkit } = require('playwright');
+      const chrome =
+        process.platform === 'darwin'
+          ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          : '/opt/google/chrome/chrome';
       browserPaths = [chrome, firefox.executablePath(), webkit.executablePath()];
     }
-    return [...paths.map(path => [path, stamp(path)]), ...browserPaths.map(path => [path, stamp(path)])];
+    return [
+      ...paths.map((path) => [path, stamp(path)]),
+      ...browserPaths.map((path) => [path, stamp(path)]),
+    ];
   }
-  return paths.map(path => [path, stamp(path)]);
+  return paths.map((path) => [path, stamp(path)]);
 }
 
 function catalog() {
@@ -178,39 +253,83 @@ function catalog() {
 }
 
 function collectUI() {
-  const list = execFileSync(process.execPath, ['dev/scripts/ui.mjs', ...(captureUI ? filters : []), '--list'], {
-    ...commonOptions, env, stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  const result = list.trim().split('\n').map(line => {
-    const match = line.match(/^\[[^\]]+\] › (.+\.spec\.ts) › .+$/);
-    if (!match) throw Error(`Cannot identify UI test: ${line}`);
-    return {id: 'ui:' + line, spec: 'dev/tests/' + match[1]};
-  });
-  if (new Set(result.map(test => test.id)).size !== result.length) throw Error('Duplicate UI test identity');
+  const list = execFileSync(
+    process.execPath,
+    ['dev/scripts/ui.mjs', ...(captureUI ? filters : []), '--list'],
+    {
+      ...commonOptions,
+      env,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    },
+  );
+  const result = list
+    .trim()
+    .split('\n')
+    .map((line) => {
+      const match = line.match(/^\[[^\]]+\] › (.+\.spec\.ts) › .+$/);
+      if (!match) throw Error(`Cannot identify UI test: ${line}`);
+      return { id: 'ui:' + line, spec: 'dev/tests/' + match[1] };
+    });
+  if (new Set(result.map((test) => test.id)).size !== result.length)
+    throw Error('Duplicate UI test identity');
   return result;
 }
 
+function uiDependenciesReady() {
+  return [
+    'dev/node_modules/playwright/cli.js',
+    'dev/node_modules/node-datachannel/build/Release/node_datachannel.node',
+  ].every((path) => existsSync(path));
+}
+
 function browserCases() {
-  return ['extended', 'cross'].flatMap(mode => ['chromium', 'firefox', 'webkit'].map(engine => ({
-    ...block(`browser:${mode}:${engine}`, node('dev/tests/browser.mjs')),
-    env: {FEEDTORRENT_BROWSER_ENGINES: engine, ...(mode === 'extended'
-      ? {FEEDTORRENT_BROWSER_EXTENDED: '1', FEEDTORRENT_BROWSER_NATIVE: '1'}
-      : {FEEDTORRENT_BROWSER_CROSS: '1'})},
-  })));
+  return ['extended', 'cross'].flatMap((mode) =>
+    ['chromium', 'firefox', 'webkit'].map((engine) => ({
+      ...block(`browser:${mode}:${engine}`, node('dev/tests/browser.mjs')),
+      env: {
+        FEEDTORRENT_BROWSER_ENGINES: engine,
+        ...(mode === 'extended'
+          ? { FEEDTORRENT_BROWSER_EXTENDED: '1', FEEDTORRENT_BROWSER_NATIVE: '1' }
+          : { FEEDTORRENT_BROWSER_CROSS: '1' }),
+      },
+    })),
+  );
 }
 
 function select(snapshot, allNative) {
-  const plan = impact(snapshot.changed, {all, dirtySubmodules: snapshot.dirtySubmodules, nativeCatalog: allNative});
+  const plan = impact(snapshot.changed, {
+    all,
+    dirtySubmodules: snapshot.dirtySubmodules,
+    nativeCatalog: allNative,
+  });
   if (focused && !/^(?:ui:[^/]+\.spec\.ts|native:[\w-]+)$/.test(focused.slice(7)))
     throw Error('Use --only=ui:file.spec.ts or --only=native:suite');
-  const set = name => plan.all || plan.blocks.has(name);
+  const set = (name) => plan.all || plan.blocks.has(name);
   const groups = new Map();
-  for (const id of ['check-rust', 'check-web', 'host-wasm', 'test-unit', 'test-build', 'test-platform', 'build', 'docs']) {
-    if (id === 'docs' ? plan.blocks.has(id) : set(id) && (id !== 'test-platform' || isBSD) && (id !== 'host-wasm' || !isBSD))
+  for (const id of [
+    'check-fmt',
+    'check-clippy',
+    'check-web',
+    'host-wasm',
+    'test-unit',
+    'test-build',
+    'test-platform',
+    'build',
+    'docs',
+  ]) {
+    if (
+      id === 'docs'
+        ? plan.blocks.has(id)
+        : set(id) && (id !== 'test-platform' || isBSD) && (id !== 'host-wasm' || !isBSD)
+    )
       groups.set(id, [block(id, id === 'docs' ? null : undefined)]);
   }
-  const native = allNative.filter(name => plan.all || plan.native.has(name));
-  if (native.length) groups.set('native', native.map(name => ({id: 'native:' + name, spec: `dev/tests/${name}.mjs`})));
+  const native = allNative.filter((name) => plan.all || plan.native.has(name));
+  if (native.length)
+    groups.set(
+      'native',
+      native.map((name) => ({ id: 'native:' + name, spec: `dev/tests/${name}.mjs` })),
+    );
   if (!isBSD && set('browser')) groups.set('browser', browserCases());
   let ui = !isBSD && (plan.uiAll || plan.uiFiles.size > 0) ? plan : null;
   if (focused) {
@@ -218,43 +337,70 @@ function select(snapshot, allNative) {
     const [kind, name] = focused.slice(7).split(':');
     if (kind === 'native') {
       if (!allNative.includes(name)) throw Error(`Unknown native suite: ${name}`);
-      groups.set('native', [{id: 'native:' + name, spec: `dev/tests/${name}.mjs`}]);
+      groups.set('native', [{ id: 'native:' + name, spec: `dev/tests/${name}.mjs` }]);
       ui = null;
     } else {
       if (isBSD) throw Error('Playwright UI tests are unavailable on OpenBSD.');
-      ui = {uiAll: false, uiFiles: new Set(['dev/tests/' + name])};
+      ui = { uiAll: false, uiFiles: new Set(['dev/tests/' + name]) };
     }
   }
   if (capture) {
     groups.clear();
-    ui = captureUI ? {uiAll: true, uiFiles: new Set()} : null;
+    ui = captureUI ? { uiAll: true, uiFiles: new Set() } : null;
     if (captureNative) {
-      if (!filters.length || new Set(filters).size !== filters.length || filters.some(name => !allNative.includes(name)))
+      if (
+        !filters.length ||
+        new Set(filters).size !== filters.length ||
+        filters.some((name) => !allNative.includes(name))
+      )
         throw Error('Invalid or empty native suite selection');
-      groups.set('native', filters.map(name => ({id: 'native:' + name, spec: `dev/tests/${name}.mjs`})));
+      groups.set(
+        'native',
+        filters.map((name) => ({ id: 'native:' + name, spec: `dev/tests/${name}.mjs` })),
+      );
     }
   }
-  return {groups, ui, reason: focused || capture ? 'explicit development selection' : plan.reason};
+  return {
+    groups,
+    ui,
+    reason: focused || capture ? 'explicit development selection' : plan.reason,
+  };
 }
 
 function verify(snapshot) {
-  if (sources(settings).signature !== snapshot.signature) throw Error('Validation inputs changed during execution. Run validation again.');
+  if (sources(settings).signature !== snapshot.signature)
+    throw Error('Validation inputs changed during execution. Run validation again.');
 }
 
 async function execute(snapshot, group, items, platform, allNative) {
-  const {pending, keys, stamps} = estimates(snapshot, group, items, platform);
+  const { pending, keys, stamps } = estimates(snapshot, group, items, platform);
   if (status || !pending.length) return;
   if (group === 'native' || group === 'ui') {
-    const tests = Object.fromEntries(pending.map(({id}) => [id, keys.get(id)]));
+    const tests = Object.fromEntries(pending.map(({ id }) => [id, keys.get(id)]));
     const journal = join(work, 'journal.json');
-    writeFileSync(journal, JSON.stringify({directory, attempt: work, items: tests, stamps}));
-    const argv = group === 'ui' ? node('dev/scripts/ui.mjs', ...(captureUI ? filters : [])) : node('dev/scripts/native.mjs',
-      '--all', allNative.join(' '), '--jobs', nativeJobs, '--', ...pending.map(({id}) => id.slice(7)));
-    if (group === 'native' && pending.some(({id}) => resources(id.slice(7)).length)) await assertPortsAvailable();
-    await run(argv, {FEEDTORRENT_VALIDATION_JOURNAL: journal, FEEDTORRENT_ISOLATED_UI_JOBS: uiJobs});
+    writeFileSync(journal, JSON.stringify({ directory, attempt: work, items: tests, stamps }));
+    const argv =
+      group === 'ui'
+        ? node('dev/scripts/ui.mjs', ...(captureUI ? filters : []))
+        : node(
+            'dev/scripts/native.mjs',
+            '--all',
+            allNative.join(' '),
+            '--jobs',
+            nativeJobs,
+            '--',
+            ...pending.map(({ id }) => id.slice(7)),
+          );
+    if (group === 'native' && pending.some(({ id }) => resources(id.slice(7)).length))
+      await assertPortsAvailable();
+    await run(argv, {
+      FEEDTORRENT_VALIDATION_JOURNAL: journal,
+      FEEDTORRENT_ISOLATED_UI_JOBS: uiJobs,
+    });
     verify(snapshot);
-    for (const {id} of pending) {
-      if (!previous(directory, id, keys.get(id), work)) throw Error(`Missing stable passing result for ${id}`);
+    for (const { id } of pending) {
+      if (!previous(directory, id, keys.get(id), work))
+        throw Error(`Missing stable passing result for ${id}`);
     }
     totals.ran += pending.length;
     return;
@@ -265,16 +411,30 @@ async function execute(snapshot, group, items, platform, allNative) {
     let key = keys.get(item.id);
     console.log(item.id);
     try {
-      if (item.command) await run(item.command, item.env);
+      if (group === 'check-fmt') {
+        // Use the verified snapshot even when the hook was given an alternate index.
+        const files = join(work, 'format-files.json');
+        const paths = snapshot.entries
+          .filter(
+            ([path, , , mode]) => webFormatSource(path) && ['100644', '100755'].includes(mode),
+          )
+          .map(([path]) => path);
+        writeFileSync(files, JSON.stringify(paths));
+        await run(item.command, { FEEDTORRENT_FORMAT_FILES: files });
+      } else if (item.command) await run(item.command, item.env);
       else {
         const flags = staged ? ['--cached'] : [];
         git('diff', '--check', ...flags, snapshot.head);
       }
       verify(snapshot);
-      if (artifacts(group).some(path => !stamps.some(([f, original]) => f === path && stamp(path) === original)))
+      if (
+        artifacts(group).some(
+          (path) => !stamps.some(([f, original]) => f === path && stamp(path) === original),
+        )
+      )
         throw Error(`Artifacts changed while running ${item.id}`);
       // A Make target can install its locked tools before running the actual check.
-      key = estimates(snapshot, group, [item], platform, {report: false}).keys.get(item.id);
+      key = estimates(snapshot, group, [item], platform, { report: false }).keys.get(item.id);
       record(directory, item.id, key, true, (performance.now() - started) / 1000);
       totals.ran++;
     } catch (error) {
@@ -286,31 +446,47 @@ async function execute(snapshot, group, items, platform, allNative) {
 
 async function main() {
   if (captureUI && filters.includes('--list')) {
-    if (!existsSync('dev/node_modules/playwright/cli.js')) await run(['make', 'test-deps']);
+    if (!uiDependenciesReady()) await run(['make', 'test-deps']);
     await run(node('dev/scripts/ui.mjs', ...filters));
     return;
   }
   const snapshot = sources(settings);
-  const allNative = nativeCatalog = catalog();
-  const {groups, ui, reason} = select(snapshot, allNative);
+  const allNative = (nativeCatalog = catalog());
+  const { groups, ui, reason } = select(snapshot, allNative);
   directory = join(base, snapshot.head);
-  console.log(`FeedTorrent validation: ${staged ? 'index' : 'working tree'}, ${snapshot.head.slice(0, 7)} (${reason})`);
+  console.log(
+    `FeedTorrent validation: ${staged ? 'index' : 'working tree'}, ${snapshot.head.slice(0, 7)} (${reason})`,
+  );
   if (!status) acquire();
 
   const toolEnvironment = validationEnvironment(env, make);
-  const platform = fingerprint([hostname(), process.platform, process.arch, release(), process.version, toolEnvironment.runtime]);
-  buildEnvironment = fingerprint([toolEnvironment.build, commandOutput(env, 'rustc', '-Vv'),
-    commandOutput(env, 'cargo', '--version')]);
+  const platform = fingerprint([
+    hostname(),
+    process.platform,
+    process.arch,
+    release(),
+    process.version,
+    toolEnvironment.runtime,
+  ]);
+  buildEnvironment = fingerprint([
+    toolEnvironment.build,
+    commandOutput(env, 'rustc', '-Vv'),
+    commandOutput(env, 'cargo', '--version'),
+  ]);
+  if (groups.has('check-fmt')) {
+    formatEnvironment = fingerprint([buildEnvironment, commandOutput(env, 'rustfmt', '--version')]);
+    await execute(snapshot, 'check-fmt', groups.get('check-fmt'), platform, allNative);
+  }
   if (ui) {
-    if (!existsSync('dev/node_modules/playwright/cli.js')) {
+    if (!uiDependenciesReady()) {
       if (status) throw Error('Install test dependencies to enumerate Playwright cases.');
       await run(['make', 'test-deps']);
     }
-    const removed = [...ui.uiFiles].some(file => !existsSync(file));
-    const items = collectUI().filter(item => ui.uiAll || removed || ui.uiFiles.has(item.spec));
+    const removed = [...ui.uiFiles].some((file) => !existsSync(file));
+    const items = collectUI().filter((item) => ui.uiAll || removed || ui.uiFiles.has(item.spec));
     // A deleted spec has no current case. Any changed spec still present must collect.
     for (const file of ui.uiFiles) {
-      if (existsSync(file) && !items.some(entry => entry.spec === file))
+      if (existsSync(file) && !items.some((entry) => entry.spec === file))
         throw Error(`No UI tests collected for ${file}`);
     }
     if (items.length) groups.set('ui', items);
@@ -318,13 +494,16 @@ async function main() {
 
   // Checks and contracts run before integrations. All integrations share one build.
   for (const [group, items] of groups) {
-    if (!['native', 'test-platform', 'ui', 'browser', 'build'].includes(group))
+    if (!['check-fmt', 'native', 'test-platform', 'ui', 'browser', 'build'].includes(group))
       await execute(snapshot, group, items, platform, allNative);
   }
   if (!status) {
-    const needs = group => groups.has(group) &&
-      estimates(snapshot, group, groups.get(group), platform, {report: false}).pending.length > 0;
-    const native = needs('native'), browser = needs('ui') || needs('browser'), desktop = needs('test-platform');
+    const needs = (group) =>
+      groups.has(group) &&
+      estimates(snapshot, group, groups.get(group), platform, { report: false }).pending.length > 0;
+    const native = needs('native'),
+      browser = needs('ui') || needs('browser'),
+      desktop = needs('test-platform');
     if (native || browser || desktop || needs('build')) {
       const goals = ['make', 'build', 'test-deps'];
       if (native) goals.push('validation-examples');
@@ -332,8 +511,8 @@ async function main() {
       await run(goals);
       verify(snapshot);
       if (groups.has('build')) {
-        const {keys, pending} = estimates(snapshot, 'build', groups.get('build'), platform);
-        for (const {id} of pending) record(directory, id, keys.get(id), true, 0);
+        const { keys, pending } = estimates(snapshot, 'build', groups.get('build'), platform);
+        for (const { id } of pending) record(directory, id, keys.get(id), true, 0);
         totals.ran += pending.length;
       }
     }
@@ -344,16 +523,19 @@ async function main() {
     if (groups.has(group)) await execute(snapshot, group, groups.get(group), platform, allNative);
   }
   verify(snapshot);
-  console.log(`Validation: ${totals.reused} reused, ${totals.ran} passed, ${((performance.now() - start) / 1000).toFixed(1)} s`);
+  console.log(
+    `Validation: ${totals.reused} reused, ${totals.ran} passed, ${((performance.now() - start) / 1000).toFixed(1)} s`,
+  );
 }
 
 const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 for (const signal of signals) process.on(signal, () => stop(signal));
-try { await main(); }
-catch (error) {
+try {
+  await main();
+} catch (error) {
   console.error(error.message);
   process.exitCode = interrupted === 'SIGINT' ? 130 : interrupted === 'SIGTERM' ? 143 : 1;
 } finally {
-  if (work) rmSync(work, {recursive: true, force: true});
-  if (ownsLock) rmSync(lock, {recursive: true, force: true});
+  if (work) rmSync(work, { recursive: true, force: true });
+  if (ownsLock) rmSync(lock, { recursive: true, force: true });
 }

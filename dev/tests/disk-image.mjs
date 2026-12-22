@@ -1,10 +1,10 @@
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
-import {setTimeout} from 'node:timers/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout } from 'node:timers/promises';
 const exec = promisify(execFile);
 
 export async function attachImage(image, mount) {
-  const {stdout} = await exec('hdiutil', ['attach', '-nobrowse', '-mountpoint', mount, image]);
+  const { stdout } = await exec('hdiutil', ['attach', '-nobrowse', '-mountpoint', mount, image]);
   const device = stdout.match(/^(\/dev\/disk[0-9]+)\s/m)?.[1];
   if (!device) throw Error(`Missing image device in hdiutil attach output: ${stdout}`);
   return device;

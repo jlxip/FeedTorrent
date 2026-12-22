@@ -80,13 +80,13 @@ test-deps: $(NPM_READY)
 	@$(CHECK_ROOT)
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/test-deps.sh
 
-test: test-ports
+test: validation-preflight
 	@case " $(MAKECMDGOALS) $(.TARGETS) " in *" check "*) wasm=;; *) wasm=host-wasm;; esac; \
 	  $(MAKE) test-unit test-integration-body test-build test-platform $$wasm host-ui host-browser
-test-native: test-ports
+test-native: validation-preflight
 	$(MAKE) test-unit test-integration-body test-build test-platform
 # CI consumers receive the audited executable before compiling unit tests/examples.
-test-native-prebuilt: test-ports
+test-native-prebuilt: validation-preflight
 	node dev/ci/prebuilt.mjs verify
 	$(MAKE) test-unit
 	$(MAKE) test-integration-prebuilt
@@ -105,7 +105,7 @@ test-build: $(NPM_READY) root
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
 	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
-test-integration: test-ports
+test-integration: validation-preflight
 	@if $(VALIDATION_CHECKOUT); then \
 	  FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" FEEDTORRENT_VALIDATION_NATIVE_JOBS="$(NATIVE_TEST_JOBS)" node dev/scripts/validate.mjs --capture-native -- $(NATIVE_SUITES); \
 	else $(MAKE) test-integration-body; fi
@@ -122,12 +122,29 @@ test-ui:
 test-ui-raw: build test-deps web
 	$(UI_TEST) $(UI_ARGS)
 
-check: test-ports
-	$(MAKE) check-rust check-web host-wasm
-check-native: test-ports
-	$(MAKE) check-rust check-web
-check-rust: web-assets native-deps
-	cargo fmt --all -- --check
+.PHONY: fmt check-fmt check-rust-fmt check-web-fmt check-clippy validation-preflight
+fmt: $(NPM_READY) root
+	cargo fmt --all
+	node dev/scripts/format-web.mjs --write
+
+check-fmt: check-rust-fmt
+	$(MAKE) check-web-fmt
+check-rust-fmt: root
+	@cargo fmt --all -- --check || { echo 'Run make fmt to apply formatting.' >&2; exit 1; }
+check-web-fmt: $(NPM_READY) root
+	node dev/scripts/format-web.mjs --check
+
+# Share preparation when checks and native tests are requested in one parallel invocation.
+validation-preflight: test-ports
+	@case " $(MAKECMDGOALS) $(.TARGETS) " in *" check "*|*" check-native "*) $(MAKE) check-fmt;; esac
+
+check: validation-preflight
+	$(MAKE) check-clippy check-web host-wasm
+check-native: validation-preflight
+	$(MAKE) check-clippy check-web
+check-rust: check-rust-fmt
+	$(MAKE) check-clippy
+check-clippy: web-assets native-deps
 	sh dev/scripts/clippy.sh
 check-web: $(NPM_READY) root
 	node dev/node_modules/typescript/bin/tsc -p web/tsconfig.json --noEmit
