@@ -8,6 +8,7 @@ struct NativeDescription;
 struct NativeFile;
 struct NativeDhtRequest;
 struct BridgeRequest;
+struct BridgeWake;
 struct BridgeResult;
 struct NativePeerHints;
 struct NativeDhtEvent;
@@ -51,6 +52,7 @@ public:
   bool is_closed() const;
   void peer_discover(rust::Slice<const std::uint8_t> target, std::uint16_t port);
   rust::Vec<NativePeerHints> peer_hints();
+  void set_bridge_wake(rust::Box<BridgeWake> wake);
   void start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_publish);
   void stop_bridge();
   rust::Vec<BridgeRequest> bridge_requests_poll();

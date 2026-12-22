@@ -24,6 +24,7 @@
 #include <libtorrent/hasher.hpp>
 #include <libtorrent/hex.hpp>
 #include <libtorrent/load_torrent.hpp>
+#include <libtorrent/io_context.hpp>
 #include <libtorrent/ip_filter.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/peer_info.hpp>
@@ -438,6 +439,7 @@ struct Session::Impl {
   bool dht_alerts = false;
   lt::torrent_handle bridge_handle;
   std::shared_ptr<bridge_requests> bridge;
+  std::shared_ptr<bridge_notifier> bridge_signal;
   std::map<std::string, DhtSlot> dht_slots;
   std::map<std::uint64_t, NativeDhtEvent> dht_events;
   std::map<std::string, std::set<std::string>> peer_events;
@@ -1048,6 +1050,18 @@ rust::Vec<NativePeerHints> Session::peer_hints() {
   impl->peer_events.clear();
   return out;
 }
+void Session::set_bridge_wake(rust::Box<BridgeWake> wake) {
+  if (impl->stopped || impl->bridge_signal)
+    throw std::runtime_error("Cannot install bridge wake");
+  auto notifier = std::make_shared<bridge_notifier>(std::move(wake));
+  impl->session->add_extension(notifier);
+  if (impl->bridge) {
+    notifier->watch(impl->bridge);
+    std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+    impl->bridge->notifier = notifier;
+  }
+  impl->bridge_signal = std::move(notifier);
+}
 void Session::start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_publish) {
   if (impl->stopped) throw std::runtime_error("Backend closed");
   if (impl->bridge && impl->bridge->allow_publish.load() == allow_publish) return;
@@ -1064,6 +1078,8 @@ void Session::start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_
   params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd
     | lt::torrent_flags::disable_pex | lt::torrent_flags::upload_mode;
   auto state = std::make_shared<bridge_requests>();
+  state->notifier = impl->bridge_signal;
+  if (state->notifier) state->notifier->watch(state);
   state->allow_publish.store(allow_publish);
   params.extensions.push_back([state](lt::torrent_handle const&, lt::client_data_t) {
     return std::make_shared<bridge_torrent>(state);
@@ -1072,6 +1088,11 @@ void Session::start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_
   impl->bridge = std::move(state);
 }
 void Session::stop_bridge() {
+  if (impl->bridge) {
+    std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+    impl->bridge->pending.clear();
+    impl->bridge->notifier.reset();
+  }
   if (impl->bridge_handle.is_valid() && !impl->stopped)
     impl->session->remove_torrent(impl->bridge_handle);
   impl->bridge_handle = {};
@@ -1103,7 +1124,7 @@ rust::Vec<BridgeRequest> Session::bridge_requests_poll() {
 }
 void Session::bridge_reply(BridgeResult const& result) {
   if (!impl->bridge) return;
-  std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+  std::unique_lock<std::mutex> lock(impl->bridge->mutex);
   auto it = impl->bridge->pending.find(result.token);
   if (it == impl->bridge->pending.end() || !it->second.response.empty()) return;
   auto& query = it->second;
@@ -1124,6 +1145,22 @@ void Session::bridge_reply(BridgeResult const& result) {
   auto& payload = result.status == "record" ? query.observation : query.response;
   payload.clear();
   lt::bencode(std::back_inserter(payload), response);
+
+  // Wake the wire once per GET. Keep later observations coalesced until tick().
+  if (result.status != "record" || query.first_observation.expired()) return;
+  auto peer = std::move(query.first_observation);
+  lock.unlock();
+  try {
+    lt::post(impl->session->get_context(), [peer = std::move(peer), token = result.token] {
+      try {
+        if (auto plugin = peer.lock()) plugin->send_observation(token);
+      } catch (...) {
+        // A failed provisional send must not abort the session or finish the GET.
+      }
+    });
+  } catch (...) {
+    // The observation is still queued for the normal tick.
+  }
 }
 bool Session::dht_ready() const {
   return !impl->stopped && impl->session->is_dht_running();

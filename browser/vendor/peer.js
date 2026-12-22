@@ -77,6 +77,7 @@ class Peer extends Duplex {
     this.trickle = opts.trickle !== undefined ? opts.trickle : true
     this.allowHalfTrickle = opts.allowHalfTrickle !== undefined ? opts.allowHalfTrickle : false
     this.earlySignal = !!opts.earlySignal
+    this._holdOffer = !!opts.holdOffer
     this.iceCompleteTimeout = opts.iceCompleteTimeout || ICECOMPLETE_TIMEOUT
 
     this._destroying = false
@@ -503,7 +504,7 @@ class Peer extends Duplex {
       sent = true
       cleanup()
       this._earlyDescriptionSent = early && !this._iceComplete
-      if (this._earlyDescriptionSent) {
+      if (this._earlyDescriptionSent && !this._holdOffer) {
         this.emit('earlySignal')
       }
       send()
@@ -521,6 +522,17 @@ class Peer extends Duplex {
     candidate()
   }
 
+  // Publish only after a tracker has claimed the offer. Read the current
+  // local description so ICE candidates gathered while waiting are included.
+  releaseOffer () {
+    this._holdOffer = false
+    const send = this._heldOffer
+    this._heldOffer = null
+    if (!send || this.destroyed) return
+    if (this._earlyDescriptionSent && !this._iceComplete) this.emit('earlySignal')
+    send()
+  }
+
   _createOffer () {
     if (this.destroyed) return
 
@@ -532,6 +544,10 @@ class Peer extends Duplex {
 
         const sendOffer = () => {
           if (this.destroyed) return
+          if (this._holdOffer) {
+            this._heldOffer = sendOffer
+            return
+          }
           const signal = this._pc.localDescription || offer
           this._debug('signal')
           this.emit('signal', {

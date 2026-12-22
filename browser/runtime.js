@@ -38,7 +38,7 @@ export class BrowserApp {
    await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);this.verification=new PublicationVerification(this);
    this.reading=new PostReading(this.storage,this.network,()=>this.domain.settings);
    this.previews=new SourcePreviews(this.storage,()=>this.domain.settings,this.reading);
-   this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options),id=>this.reading.metainfo(id));this.following=new Following(this);this.restorations=new Restorations(this);
+   this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),catalogDone=>this.transferChanged(catalogDone),this.data.retained,options=>this.reserveSource(options),id=>this.reading.metainfo(id));this.following=new Following(this);this.restorations=new Restorations(this);
    await this.pruneSources();
    this.transfers.restore();
    if(!deferBackground)this.startBackground();
@@ -89,7 +89,26 @@ export class BrowserApp {
  warningOnce(error){this.lastWarning=String(error.message||error);for(const stream of this.streams)stream.onerror?.(new Event('error'));}
  async emit(){const snapshot=await this.snapshot();for(const stream of this.streams)stream.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));}
  events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);return target;}
- async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.verification.tick();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
+ transferChanged(catalogDone){
+  this.changed();
+  // A snapshot alone cannot make the catalog readable. Sync it with the post manager first.
+  if(!catalogDone||!this.timer||this.closed||this.catalogPending)return;
+  this.catalogPending=true;
+  if(!this.ticking)queueMicrotask(()=>void this.tick());
+ }
+ async tick(){
+  if(this.ticking||this.closed)return;
+  this.ticking=true;
+  this.catalogPending=false;
+  try{
+   await this.following.tick();await this.reconcile();await this.pumpPublications();
+   this.verification.tick();this.restorations.pump();await this.collect();await this.emit();
+  }catch(e){this.warning(e);}
+  finally{
+   this.ticking=false;
+   if(this.catalogPending)void this.tick();
+  }
+ }
  async snapshot(){await this.following.refreshAuthorizations();const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,publishing:{...domain.publishing,posts:domain.publishing.posts.map(post=>this.publicationStatus(post))},initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
  async resources(query){
   const data={},transfers=this.transferViews();

@@ -362,3 +362,42 @@ test('own reader derives exact IDs without writes, supports deep pages and never
   await expect(page.locator('#own-preview .reader-row')).toHaveCount(0);
  }finally{await cleanup(root,app);}
 });
+
+test('automatic first reading switches past a superseded pending catalog and pins the first readable version',async({page})=>{
+ const x=await followed(page);
+ let release!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ try {
+  const [first,second]=x.f.catalogs;
+  for(const catalog of [first,second]){catalog.ready=false;catalog.state='Waiting for metadata';}
+  x.snapshot.initial_post=x.f.id;
+  x.f.available=null;
+  let waiting=false;
+  await page.route('**/api/commands',async route=>{
+   const c=route.request().postDataJSON();
+   if(c.type==='take_initial_post'){
+    x.snapshot.initial_post=null;
+    return route.fulfill({json:{id:x.f.id}});
+   }
+   if(c.type==='catalog_page'&&c.catalog===first.id){
+    waiting=true;await gate;
+    return route.fulfill({status:503,json:{error:'Superseded catalog'}});
+   }
+   await route.fallback();
+  });
+  await page.goto(x.app.url);
+  await expect(page).toHaveURL(x.app.url+'/#/posts/'+x.f.id);
+  await expect.poll(()=>waiting).toBe(true);
+  x.f.head=second.id;x.f.sequence='43';await x.publish();
+  second.ready=true;second.state='Seeding';x.f.available=second.id;await x.publish();
+  const body=page.locator('#post-reader .reader-body');
+  await expect(body).toContainText('New text',{timeout:5000});
+  release();
+  first.ready=true;first.state='Seeding';
+  x.f.head=x.f.available=first.id;x.f.sequence='44';await x.publish();
+  await expect(page.locator('#post-new-version')).toContainText('New version available');
+  await expect(body).toContainText('New text');
+  await expect(page.locator('#post-error')).not.toContainText('Superseded catalog');
+  expect(x.commands.filter(c=>c.type==='read_catalog_body').map(c=>c.catalog)).toEqual([second.id]);
+ } finally {release();await cleanup(x.root,x.app);}
+});

@@ -98,7 +98,13 @@ export class Transfers {
    if(this.closed||!record.active||this.records[record.id]!==record)throw Error('Torrent is paused or stopped');
    const torrent=this.client.add(source,{announce:this.settings().webtorrent_trackers,store:this.Store,storeCacheSlots:4,skipVerify:false,destroyStoreOnDestroy:false,deselect:true});
    this.live.set(record.id,torrent);torrent.on('error',error=>{this.live.delete(record.id);this.failed(record,error);});torrent.on('warning',error=>{if(!/^Connection error:/.test(String(error.message||error)))record.warning=String(error.message||error);this.changed();});
-   torrent.on('wire',wire=>{wire.on('error',()=>{});this.changed();});torrent.on('done',()=>this.changed());torrent.on('download',()=>this.changed());torrent.on('upload',()=>this.changed());
+   torrent.on('wire',wire=>{wire.on('error',()=>{});this.changed();});
+   torrent.on('done',()=>{
+    if(this.closed||torrent.destroyed||this.records[record.id]!==record||this.live.get(record.id)!==torrent)return;
+    const catalogDone=torrent.ready&&torrent.done&&record.active&&record.payload_enabled&&record.meta?.catalog;
+    this.changed(catalogDone);
+   });
+   torrent.on('download',()=>this.changed());torrent.on('upload',()=>this.changed());
    // Metadata may arrive before the first ready event. Hold payload until inspection.
    torrent.on('metadata',()=>{if(torrent.private){record.active=false;record.error='Private torrents are not supported in the browser';torrent.emit('error',Error(record.error));torrent.destroy();void this.save();}});
    if(!torrent.ready)await once(torrent,'ready');

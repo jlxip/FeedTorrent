@@ -310,6 +310,20 @@ struct Job {
     command: Command,
     reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
 }
+// Keep the full job capacity. Jobs and bridge notifications can share a
+// single pending signal because the actor checks both queues on waking.
+#[derive(Clone)]
+struct EngineJobs {
+    queue: mpsc::SyncSender<Job>,
+    wake: mpsc::SyncSender<()>,
+}
+impl EngineJobs {
+    fn try_send(&self, job: Job) -> Result<(), ()> {
+        self.queue.try_send(job).map_err(|_| ())?;
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+}
 #[derive(Clone)]
 struct App {
     source_preview: source_preview::Service,
@@ -318,7 +332,7 @@ struct App {
     creation: Arc<creation::Service>,
     imports: Arc<file_imports::Service>,
     publishing: publishing::Client,
-    jobs: mpsc::SyncSender<Job>,
+    jobs: EngineJobs,
     view: watch::Receiver<Snapshot>,
     origin: String,
     host: String,
@@ -1718,14 +1732,22 @@ async fn main() -> Result<()> {
     let publication_view = publishing.view.clone();
     let publication_client = publishing.clone();
     let (views, view) = watch::channel(first);
-    let (jobs, receiver) = mpsc::sync_channel::<Job>(32);
+    let (queue, receiver) = mpsc::sync_channel::<Job>(32);
+    let (wake, ready) = mpsc::sync_channel(1);
+    let jobs = EngineJobs {
+        queue,
+        wake: wake.clone(),
+    };
     let (init_tx, init_rx) = oneshot::channel();
     let (stop, stopping) = mpsc::channel();
     let gateway = dht_gateway::Gateway::new(tokio::runtime::Handle::current());
     let post_read = Arc::new(post_read::Service::new(&dir)?);
     let engine_post_read = post_read.clone();
     let thread = std::thread::spawn(move || -> Result<()> {
-        let mut engine = match Engine::new(&args, dir, store, gateway) {
+        let mut engine = match Engine::new(&args, dir, store, gateway).and_then(|mut engine| {
+            engine.native.set_bridge_wake(wake)?;
+            Ok(engine)
+        }) {
             Ok(e) => e,
             Err(e) => {
                 let _ = init_tx.send(Err(format!("{e:#}")));
@@ -1741,12 +1763,22 @@ async fn main() -> Result<()> {
         let _ = init_tx.send(Ok(()));
         let mut checkpoint = Instant::now();
         let mut refresh = Instant::now();
+        let interval = Duration::from_millis(200);
+        let mut tick = Instant::now();
         loop {
             if stopping.try_recv().is_ok() {
                 break;
             }
-            match receiver.recv_timeout(Duration::from_millis(200)) {
+            let job = match receiver.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    let _ = ready.recv_timeout(interval.saturating_sub(tick.elapsed()));
+                    receiver.try_recv()
+                }
+                next => next,
+            };
+            match job {
                 Ok(job) => {
+                    let _ = ready.try_recv();
                     let read_only = matches!(
                         &job.command,
                         Command::ReadPeers { .. }
@@ -1804,8 +1836,13 @@ async fn main() -> Result<()> {
                     }
                     let _ = job.reply.send(result);
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) if tick.elapsed() < interval => {
+                    // Early bridge work must not postpone or multiply maintenance.
+                    engine.bridge_tick();
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
             if let Some(mut bridge) = engine.publication_native.take() {
                 bridge.tick(&mut engine);
@@ -1828,6 +1865,7 @@ async fn main() -> Result<()> {
                 }
                 checkpoint = Instant::now();
             }
+            tick = Instant::now();
         }
         engine.gateway.stop();
         engine.persist()?;

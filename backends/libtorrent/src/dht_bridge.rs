@@ -46,6 +46,15 @@ fn parse_operation(input: ffi::BridgeRequest) -> Option<DhtRequest> {
 }
 
 impl LibtorrentBackend {
+    /// Register the owning actor once for this session. Notifications
+    /// are advisory and coalesce on the actor's bounded wake channel.
+    pub fn set_bridge_wake(&mut self, wake: std::sync::mpsc::SyncSender<()>) -> Result<()> {
+        self.session
+            .pin_mut()
+            .set_bridge_wake(Box::new(super::bridge::BridgeWake(wake)))
+            .map_err(error)
+    }
+
     pub fn configure_bridge(&mut self, mode: Option<bool>) -> Result<()> {
         if self.bridge.mode == mode {
             return Ok(());

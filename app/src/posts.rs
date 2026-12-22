@@ -153,18 +153,24 @@ impl PostHost {
         self.manager.acknowledge_checkpoint();
         Ok(())
     }
-    pub fn tick(&mut self, e: &mut Engine) {
+    fn can_poll(&mut self, dir: &Path) -> bool {
         if self.disabled {
-            return;
+            return false;
         }
         // Apply backpressure before consuming more records or file data when
         // the previous checkpoint could not be stored.
-        if let Err(error) = self.persist(&e.dir) {
+        if let Err(error) = self.persist(dir) {
             self.error = format!("Post persistence: {error:#}");
-            return;
+            return false;
         }
         if self.error.starts_with("Post persistence:") {
             self.error.clear();
+        }
+        true
+    }
+    pub fn tick(&mut self, e: &mut Engine) {
+        if !self.can_poll(&e.dir) {
+            return;
         }
         let now = self.now();
         if let Some(udp) = &mut self.udp {
@@ -639,6 +645,15 @@ impl Engine {
             cached,
         )?;
         Ok(())
+    }
+    pub(super) fn bridge_tick(&mut self) {
+        if self
+            .posts
+            .as_mut()
+            .is_some_and(|host| host.can_poll(&self.dir))
+        {
+            self.native.poll_bridge();
+        }
     }
     pub(super) fn post_tick(&mut self) {
         if let Some(mut host) = self.posts.take() {

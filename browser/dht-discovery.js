@@ -1,4 +1,4 @@
-import WebTorrent from './webtorrent.js';
+import WebTorrent, {prepareOffers} from './webtorrent.js';
 import {attachDhtBridge} from './dht-bridge.js';
 
 const IDLE_TIMEOUT = 5 * 60_000;
@@ -72,6 +72,7 @@ export class DhtDiscovery {
         };
         client.on('error', fail);
         const torrent = client.add(metainfo, {announce, deselect: true, store: ControlStore});
+        this.cancelOffers = prepareOffers(client.tracker.rtcConfig, signal);
         torrent.on('error', fail);
         torrent.on('wire', wire => {
             let negotiated = false;
@@ -142,8 +143,16 @@ export class DhtDiscovery {
         });
     }
 
+    prepareCatalog(signal) {
+        if (!this.client || this.providers.size < 2) return;
+        this.cancelOffers?.();
+        this.cancelOffers = prepareOffers(this.client.tracker.rtcConfig, signal, true);
+    }
+
     reset() {
         clearTimeout(this.idle);
+        this.cancelOffers?.();
+        this.cancelOffers = null;
         const client = this.client;
         this.client = null;
         this.providers.clear();

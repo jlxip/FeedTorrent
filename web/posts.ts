@@ -1,3 +1,4 @@
+import {initialPostRoute} from './initial-post.js';
 import {publisher} from './publisher.js';
 import {capabilities} from './services.js';
 import {isPostReading} from './post-read.js';
@@ -62,6 +63,7 @@ export class PostsUI {
   private request = 0;
   private signature = '';
   private viewRoute = '';
+  private initialRoute = '';
   private readKey = '';
   private readPending = new Map<string,{post:string;catalog:string;sequence:string|null}>();
   private readSending = new Set<string>();
@@ -271,7 +273,13 @@ export class PostsUI {
       .finally(()=>{this.readSending.delete(key);});
     }
   }
+  openInitial(id:string) {
+    if(!initialPostRoute(id))return false;
+    this.initialRoute=location.hash;
+    return true;
+  }
   render(state: Snapshot|null, connected: boolean) {
+    if(location.hash!==this.initialRoute)this.initialRoute='';
     this.state=state;this.connected=connected;this.flushRead();
     const route=location.hash.split('/'),active=route[1]==='posts';
     const isLibrary=!active&&!isPostReading()&&route[1]!=='own'&&route[1]!=='new';
@@ -294,8 +302,15 @@ export class PostsUI {
     const f=this.post();
     if(!f){this.reader.dates(null);this.version.update(null,connected);this.content.leave();this.reader.content('unavailable',null);this.reader.breadcrumbs([]);this.reader.header.update({title:state?.ready?'Post unavailable':resolvingPost,resolving:!state?.ready,connected,noTorrent:true});this.reader.entries([],!!state);$('post-new-version').hidden=true;return;}
     const name=postTitle(f)||resolvingPost;
-    const target=route[3]||this.catalogId||this.position.saved()?.catalog||f.available||f.head||'';
-    if(target!==this.catalogId){this.catalogId=target;this.signature='';this.bodyLoaded=false;this.body=null;this.page=null;this.readKey='';}
+    // During automatic opening a provisional head can be superseded before
+    // it has any readable data. Pin the first available catalog, as on entry.
+    const pinned=this.initialRoute&&!this.bodyLoaded?'':this.catalogId||this.position.saved()?.catalog;
+    const target=route[3]||pinned||f.available||f.head||'';
+    if(f.available||this.bodyLoaded)this.initialRoute='';
+    if(target!==this.catalogId){
+      this.request++;this.loading=false;this.readError='';
+      this.catalogId=target;this.signature='';this.bodyLoaded=false;this.body=null;this.page=null;this.readKey='';
+    }
     this.version.update({post:f.id,catalog:target,sequence:route[4]&&route[4]!=='torrent'?route[4]:undefined},connected,target===f.head?f.sequence:undefined);
     const c=f.catalogs.find(c=>c.id===target);
     if(target&&(c||/^\d+$/.test(route[4]||'')))this.markRead(f.id,target,/^\d+$/.test(route[4]||'')?route[4]:null);

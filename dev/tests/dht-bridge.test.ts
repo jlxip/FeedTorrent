@@ -124,6 +124,7 @@ for (const mode of ['controlled', 'mainline'] as const) {
       const bootstrap = network ? `${network.bootstrap[0].host}:${network.bootstrap[0].port}` : '';
       provider = await native(join(root, 'provider'), bootstrap, tracker.env, mainline);
       reader = await native(join(root, 'reader'), bootstrap, tracker.env, mainline);
+      const observations: unknown[] = [];
       let expected, magnet: string;
       if (network) {
         const salt = '00ff03';
@@ -139,14 +140,24 @@ for (const mode of ['controlled', 'mainline'] as const) {
           sig: Buffer.from(expected.signature, 'hex'),
         }, (error, _, count) => error || !count ? fail(error || Error('No DHT stores')) : done()));
         magnet = `magnet:?xs=urn:btpk:${expected.key}&s=${salt}`;
-        // Delay responses to the mutable lookup, keeping real UDP and libtorrent
-        // in the path. Ignore routing queries and unrelated DHT traffic.
+        // Keep the first GET open until its provisional record reaches the browser.
+        // Leave the real UDP, signature verification and terminal result in the path.
+        const observed = Promise.withResolvers<void>();
+        let first = true;
+        await page.exposeFunction('bridgeObservation', (record: unknown) => {
+          observations.push(record);
+          observed.resolve();
+        });
         for (const node of network.nodes) {
           const rpc = node._rpc;
           const respond = rpc.response.bind(rpc);
           rpc.response = (peer, query, result, nodes) => {
             if (query.q?.toString() === 'get' && result.sig) {
-              setTimeout(() => { if (!node.destroyed) respond(peer, query, result, nodes); }, 450);
+              const ready = first ? Promise.resolve() : observed.promise;
+              first = false;
+              void ready.then(() => {
+                setTimeout(() => { if (!node.destroyed) respond(peer, query, result, nodes); }, 450);
+              });
             } else respond(peer, query, result, nodes);
           };
         }
@@ -227,7 +238,8 @@ for (const mode of ['controlled', 'mainline'] as const) {
                 done(null, {cancelled: await cancelled, unrelated: await unrelated});
                 return;
               }
-              const record = await bridge.read({ key: unhex(key), salt: unhex(salt) });
+              const record = await bridge.read({ key: unhex(key), salt: unhex(salt) },
+                { onRecord: (window as any).bridgeObservation });
               const lookupMs = performance.now() - started;
               if (!record) throw Error('Record absent');
               const verification = new TextEncoder().encode(JSON.stringify({ op: 'verify', record, magnet }));
@@ -237,7 +249,7 @@ for (const mode of ['controlled', 'mainline'] as const) {
               const output = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, out, wasm.ft_len())));
               if (!output.ok) throw Error(output.error);
               done(null, { ...output.value, bytes: wire.downloaded + wire.uploaded,
-                transport: wire.type, replica: 'ft_replica' in wire.peerExtendedMapping, lookupMs });
+                transport: wire.type, replica: 'ft_replica' in wire.peerExtendedMapping, lookupMs, record });
             } catch (error) {
               done(error);
             }
@@ -251,9 +263,12 @@ for (const mode of ['controlled', 'mainline'] as const) {
       await wait(() => tracker.announces.some(message => message.event === 'started'),
         'provider joined the control swarm before the browser');
       expect(tracker.announces.find(message => message.event === 'started')?.hash).toBe(controlHash);
-      const firstResult = await query() as typeof observation & { lookupMs: number };
+      const firstResult = await query() as typeof observation & { lookupMs: number; record: unknown };
       expect(firstResult).toMatchObject(observation);
-      if (!mainline) expect(firstResult.lookupMs).toBeGreaterThanOrEqual(400);
+      if (!mainline) {
+        expect(firstResult.lookupMs).toBeGreaterThanOrEqual(400);
+        expect(observations).toEqual([firstResult.record]);
+      }
       console.log(mode, 'verified first lookup (ms)', Math.round(firstResult.lookupMs));
       await provider.call('disable_bridge');
       const prior = tracker.announces.length;

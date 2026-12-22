@@ -557,3 +557,64 @@ test('Web My profile publishes without a salt and recovers the signed pointer af
   expect(pointer).toEqual(published);
  }finally{await f.close();}
 });
+
+test('Web syncs a verified catalog after a busy tick without waiting for the next interval',async({browser})=>{
+ const f=await fixture(browser),{page,base}=f;
+ try{
+  const body=Buffer.from('Verified catalog');
+  const digest=createHash('sha1').update(body).digest();
+  const info={name:'Catalog','piece length':16384,pieces:digest,bep49:{},
+   files:[{path:['metadata','body.md'],length:body.length,sha1:digest}]};
+  const id=createHash('sha1').update(bencode.encode(info)).digest('hex');
+  f.setPointer(signedRecord(id,1));
+  await page.goto(base+'/empty');
+  const post=await page.evaluate(async({base,identity,metainfo})=>{
+   const {BrowserApp}=await import('./browser/runtime.js' as string);
+   const app=(window as any).testApp=new BrowserApp();
+   await app.start({deferBackground:true});
+   await app.command({type:'configure',settings:{...app.domain.settings,
+    browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}});
+   const add=app.transfers.add.bind(app.transfers);
+   app.transfers.add=(_:unknown,options:unknown)=>add(new Uint8Array(metainfo),options);
+   const followed=await app.command({type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,
+    config:{name:'Catalog',mode:'current_catalog',automatic_limit:8*1048576}});
+   app.startBackground();
+   clearInterval(app.timer); // Only the completion event can trigger the next pass.
+   return followed.id;
+  },{base,identity,metainfo:Array.from(bencode.encode({info}))});
+  await expect.poll(()=>page.evaluate(id=>{
+   const app=(window as any).testApp;
+   return app.data.transfers[id]?.payload_enabled;
+  },id)).toBe(true);
+  const before=await page.evaluate(async({id,post,data})=>{
+   const app=(window as any).testApp,torrent=app.transfers.live.get(id);
+   const sample=app.following.tick.bind(app.following);
+   let ready;
+   app.following.tick=async()=>{
+    app.following.tick=sample;
+    // The byte count includes the last block even while its hash is pending.
+    Object.defineProperty(torrent,'downloaded',{value:data.length,configurable:true});
+    try{await sample();}finally{delete torrent.downloaded;}
+    ready=(await app.command({type:'catalog_page',post,catalog:id,offset:0})).catalog.ready;
+    // Make the verified piece arrive after sampling, while the cycle is still busy.
+    await app.storage.call({op:'put',hash:id,index:0,data:new Uint8Array(data)});
+    await new Promise<void>((ok,fail)=>torrent.rescanFiles((err:Error|null)=>err?fail(err):ok()));
+   };
+   await app.tick();
+   return {ready,done:torrent.done};
+  },{id,post,data:Array.from(body)});
+  expect(before).toEqual({ready:false,done:true});
+  await expect.poll(()=>page.evaluate(async post=>{
+   const s=await (window as any).testApp.snapshot();
+   return s.posts.find((p:any)=>p.id===post).available;
+  },post)).toBe(id);
+  const content=await page.evaluate(async({id,post})=>{
+   const app=(window as any).testApp;
+   return app.command({type:'read_catalog_body',post,catalog:id});
+  },{id,post});
+  expect(content.body).toMatchObject({kind:'document',children:[{kind:'p',children:[{kind:'text',text:body.toString()}]}]});
+ }finally{
+  try{await page.evaluate(()=>(window as any).testApp?.close());}
+  finally{await f.close();}
+ }
+});

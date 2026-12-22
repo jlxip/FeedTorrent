@@ -1,3 +1,11 @@
+pub(crate) struct BridgeWake(pub(crate) std::sync::mpsc::SyncSender<()>);
+
+impl BridgeWake {
+    fn notify(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "ft")]
 pub mod ffi {
@@ -99,6 +107,10 @@ pub mod ffi {
         target: Vec<u8>,
         peers: Vec<String>,
     }
+    extern "Rust" {
+        type BridgeWake;
+        fn notify(self: &BridgeWake);
+    }
     unsafe extern "C++" {
         include!("src/native/engine.h");
         type Session;
@@ -152,6 +164,7 @@ pub mod ffi {
         fn peer_discover(self: Pin<&mut Session>, target: &[u8], port: u16) -> Result<()>;
         fn peer_hints(self: Pin<&mut Session>) -> Result<Vec<NativePeerHints>>;
         fn is_closed(self: &Session) -> bool;
+        fn set_bridge_wake(self: Pin<&mut Session>, wake: Box<BridgeWake>) -> Result<()>;
         fn start_bridge(
             self: Pin<&mut Session>,
             metainfo: &[u8],

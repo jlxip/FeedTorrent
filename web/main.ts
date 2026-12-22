@@ -2,7 +2,6 @@ import {PostReading, postReadingRoute} from './post-read.js';
 import {initPublisherDialog,profileMagnet,setPublisherView} from './publisher.js';
 import {execute, events, capabilities,services} from './services.js';
 import {renderCapabilities} from './capabilities.js';
-import {initialPostRoute} from './initial-post.js';
 import {SourcePreview} from './source-preview.js';
 import {isMagnetURL,magnetFromURL,navigateFromMagnet,dismissMagnetURL} from './magnet-url.js';
 import {UpdatesUI} from "./updates.js";
@@ -742,7 +741,7 @@ async function openInitialPost() {
   initialPostTaken = true;
   try {
     const {id} = await execute<{id:string|null}>({kind:'command',command:{type:'take_initial_post'}});
-    if (id && initialPostRoute(id)) render();
+    if (id && postUI.openInitial(id)) render();
   } catch (error) {
     initialPostTaken = false;
     notice(String(error));

@@ -107,7 +107,7 @@ export class Network {
     }
 
     async resolve({key, salt, magnet}, signal, {onRecord, exclude = new Set(), only, one = false,
-        waitForProvider = true} = {}) {
+        waitForProvider = true, prepareCatalog = false} = {}) {
         const identity = {key: unhex(key), salt: unhex(salt)};
         let found = null, available = false, failure, conflict;
         let selection = Promise.resolve();
@@ -161,12 +161,17 @@ export class Network {
                     const first = providers[0];
                     const second = providers[1];
                     const initial = get(first);
-                    if (second) await Promise.all([initial, get(second)]);
+                    const join = peer => {
+                        const pending = get(peer);
+                        if (prepareCatalog && !found) this.discovery.prepareCatalog(signal);
+                        return pending;
+                    };
+                    if (second) await Promise.all([initial, join(second)]);
                     else {
                         // Allow another peer that is already connecting to join
                         // without delaying a usable result delivered via onRecord.
                         const additional = this.discovery.wait(p => p.id !== first.id && allowed(p), signal, 2000)
-                            .then(peers => get(peers[0]), () => {});
+                            .then(peers => join(peers[0]), () => {});
                         await Promise.all([initial, additional]);
                     }
                 }

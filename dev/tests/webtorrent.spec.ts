@@ -155,3 +155,58 @@ test('WebRTC settings validate, autosave, retain explicit empty values and fit m
     await app.stop();app=await startApp(root);await page.goto(app.url);await page.locator('#settings-open').click();await expect(trackers).toHaveValue('');await expect(stun).toHaveValue('');
   } finally {await cleanup(root,app);}
 });
+
+test('prepared WebRTC offers wait for demand and only keep claimed connections',async({page})=>{
+  const root=await temporary();let tr:any;
+  try {
+    tr=await signaling(join(root,'tls'));
+    // Only the two explicit announces should request connections during this test.
+    tr.tracker.intervalMs=600_000;
+    // Use the application transport on the isolated memory-store origin.
+    await page.route(tr.page+'/webtorrent.js',route=>route.fulfill({path:'dist/browser/browser/webtorrent.js',contentType:'text/javascript'}));
+    await page.addInitScript(()=>{
+      const stats=(window as any).rtc={created:0,open:0,peak:0};
+      window.RTCPeerConnection=class extends RTCPeerConnection {
+        closed=false;
+        constructor(config?:RTCConfiguration) {
+          super(config);stats.created++;stats.peak=Math.max(stats.peak,++stats.open);
+        }
+        close(){if(!this.closed)stats.open--;this.closed=true;super.close();}
+      };
+    });
+    await page.goto(tr.page);
+    const open=()=>page.evaluate(()=>(window as any).rtc.open);
+    const initial=await page.evaluate(async()=>{
+      const w=window as any;
+      const {default:Client,prepareOffers}=await import('/webtorrent.js' as string);
+      const rtcConfig={iceServers:[{urls:'stun:127.0.0.1:41226'}]};
+      w.prepare=(catalog=false)=>{
+        w.abort=new AbortController();
+        prepareOffers(rtcConfig,w.abort.signal,catalog);
+      };
+      w.clients=[];
+      w.request=(url:string,id:string,numwant:number)=>{
+        w.prepare(w.clients.length>0);
+        const client=new Client({dht:false,lsd:false,webSeeds:false,tracker:{rtcConfig,getAnnounceOpts:()=>({numwant})}});
+        w.clients.push(client);
+        client.add('magnet:?xt=urn:btih:'+id.repeat(40),{announce:[url],deselect:true});
+      };
+      w.prepare();return w.rtc.open;
+    });
+    expect(initial).toBe(3);
+    await page.evaluate(()=>(window as any).abort.abort());
+    await expect.poll(open).toBe(0);
+    expect(await page.evaluate(()=>{const w=window as any;w.prepare();return w.rtc.open;})).toBe(3);
+    await expect.poll(open).toBe(0);
+    expect(tr.announces).toHaveLength(0);
+    for(const [id,count,live] of [['1',2,2],['2',5,7]] as const) {
+      await page.evaluate(args=>(window as any).request(...args),[tr.url,id,count]);
+      await expect.poll(()=>tr.announces.find((a:any)=>a.hash===id.repeat(40))?.offers).toBe(count);
+      await page.evaluate(()=>(window as any).abort.abort());
+      await expect.poll(open).toBe(live);
+    }
+    expect(await page.evaluate(()=>(window as any).rtc)).toEqual({created:17,open:7,peak:10});
+    await page.evaluate(()=>Promise.all((window as any).clients.map((client:any)=>new Promise<void>(r=>client.destroy(r)))));
+    await expect.poll(open).toBe(0);
+  } finally {await cleanup(root,tr);}
+});

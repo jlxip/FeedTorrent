@@ -1,6 +1,6 @@
 const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
 export class Following {
- constructor(app){this.app=app;this.pumping=false;this.again=false;this.stopped=false;}
+ constructor(app){this.app=app;this.initialPost=app.data.initial_post;this.pumping=false;this.again=false;this.stopped=false;}
  async call(value){return this.app.storage.wasm({...value,now:Math.floor(performance.now())});}
  async refreshAuthorizations(){this.app.transfers.authorizations=await this.call({op:'download_authorizations',ids:Object.keys(this.app.data.transfers)});}
  async flush(){if(await this.call({op:'dirty'})||!this.app.data.checkpoint){this.app.data.checkpoint=await this.call({op:'checkpoint'});await this.app.save();}return this.app.data.checkpoint;}
@@ -10,7 +10,10 @@ export class Following {
  }
  async perform(a){const {storage,transfers,network}=this.app;
   try{switch(a.type){
-   case 'lookup':{const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet},undefined,a.renewal?undefined:{onRecord:async record=>{
+   case 'lookup':{
+    const prepareCatalog=!!this.initialPost&&a.post===this.initialPost;
+    if(prepareCatalog)this.initialPost=null;
+    const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet},undefined,a.renewal?undefined:{prepareCatalog,onRecord:async record=>{
      if(this.stopped)return;
      await this.call({op:'lookup_observation',work:a.work,record});
      await this.pump();
@@ -37,5 +40,15 @@ export class Following {
   }}catch(error){if(a.type==='stage'){const record=this.app.data.transfers[a.id];if(record?.active)transfers.failed(record,error);}await this.call({op:'fail',work:a.work,error:String(error.message||error)});}
   if(!this.stopped){await this.pump();this.app.changed();}
  }
- async tick(){if(this.stopped)return;await this.refreshAuthorizations();for(const record of Object.values(this.app.data.transfers)){const view=this.app.transfers.view(record);await this.call({op:'transfer',id:record.id,state:view.state,ready:view.progress===1});}await this.call({op:'tick',wall:Date.now()});await this.pump();}
+ async tick(){
+  if(this.stopped)return;
+  await this.refreshAuthorizations();
+  for(const record of Object.values(this.app.data.transfers)){
+   const view=this.app.transfers.view(record),torrent=this.app.transfers.live.get(record.id);
+   // WebTorrent counts in-flight blocks in downloaded before verification and storage.
+   const ready=view.progress===1&&(!torrent||torrent.done);
+   await this.call({op:'transfer',id:record.id,state:view.state,ready});
+  }
+  await this.call({op:'tick',wall:Date.now()});await this.pump();
+ }
 }

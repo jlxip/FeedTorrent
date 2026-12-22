@@ -1,5 +1,6 @@
 #pragma once
 #include "feedtorrent-libtorrent/src/bridge.rs.h"
+#include <libtorrent/alert_types.hpp>
 #include <libtorrent/aux_/peer_connection.hpp>
 #include <libtorrent/bdecode.hpp>
 #include <libtorrent/bencode.hpp>
@@ -8,10 +9,15 @@
 #include <chrono>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace ft {
 namespace lt = libtorrent;
+
+class bridge_peer;
+struct bridge_notifier;
 
 struct bridge_requests {
   static constexpr std::size_t limit = 8;
@@ -22,15 +28,55 @@ struct bridge_requests {
     bool publish;
     bool dispatched = false;
     std::vector<char> observation, response;
+    std::weak_ptr<bridge_peer> first_observation;
   };
   std::atomic<bool> allow_publish{false};
   std::mutex mutex;
   std::uint64_t next_connection = 0;
   inline static std::atomic<std::uint64_t> next_query{0};
   std::map<std::uint64_t, query> pending;
+  std::shared_ptr<bridge_notifier> notifier;
 };
 
-class bridge_peer final : public lt::peer_plugin {
+// One plugin per session, including across mode changes. libtorrent calls
+// on_alert under its alert mutex. Never wait for the owner, drain alerts or
+// call back into the session here. Contention falls back to the normal poll.
+struct bridge_notifier final : lt::plugin {
+  explicit bridge_notifier(rust::Box<BridgeWake> wake) : wake(std::move(wake)) {}
+  lt::feature_flags_t implemented_features() override { return alert_feature; }
+
+  void watch(std::shared_ptr<bridge_requests> const& state) {
+    std::lock_guard<std::mutex> guard(mutex);
+    current = state;
+  }
+
+  void on_alert(lt::alert const* alert) override {
+    auto item = lt::alert_cast<lt::dht_mutable_item_alert>(alert);
+    if (!item || item->item.type() == lt::entry::undefined_t) return;
+    std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
+    if (!guard) return;
+    auto state = current.lock();
+    guard.unlock();
+    if (!state) return;
+    std::unique_lock<std::mutex> lock(state->mutex, std::try_to_lock);
+    if (!lock) return;
+    auto key = std::string_view(item->key.data(), item->key.size());
+    for (auto const& [token, q] : state->pending) {
+      if (!q.dispatched || q.publish || q.first_observation.expired() ||
+          !q.response.empty() || q.key != key || q.salt != item->salt) continue;
+      lock.unlock();
+      wake->notify();
+      return;
+    }
+  }
+
+  rust::Box<BridgeWake> wake;
+private:
+  std::mutex mutex;
+  std::weak_ptr<bridge_requests> current;
+};
+
+class bridge_peer final : public lt::peer_plugin, public std::enable_shared_from_this<bridge_peer> {
 public:
   bridge_peer(lt::peer_connection_handle peer, std::shared_ptr<bridge_requests> state)
     : peer(std::move(peer)), state(std::move(state)) {
@@ -116,7 +162,7 @@ public:
       value = std::string(payload.string_value());
     }
     {
-      std::lock_guard<std::mutex> lock(state->mutex);
+      std::unique_lock<std::mutex> lock(state->mutex);
       unsigned active = 0;
       for (auto const& [token, pending] : state->pending) {
         if (pending.connection != connection) continue;
@@ -126,7 +172,11 @@ public:
       if (state->pending.size() < bridge_requests::limit && active < 2) {
         state->pending.emplace(++state->next_query, bridge_requests::query{
           connection, id, std::string(key.string_value()), std::string(salt.string_value()),
-          std::move(sequence), std::move(signature), std::move(value), publish, false, {}, {}});
+          std::move(sequence), std::move(signature), std::move(value), publish, false, {}, {},
+          weak_from_this()});
+        auto notifier = state->notifier;
+        lock.unlock();
+        if (!publish && notifier) notifier->wake->notify();
         return true;
       }
     }
@@ -137,6 +187,22 @@ public:
   void on_disconnect(lt::error_code const&) override { release(); }
   bool on_request(lt::peer_request const&) override { return true; }
   bool on_piece(lt::peer_request const&, lt::span<char const>) override { return true; }
+
+  // Only the session thread may touch the wire. A cancel, tick or terminal
+  // reply can supersede the observation between posting and running this job.
+  void send_observation(std::uint64_t token) {
+    auto handle = peer.native_handle();
+    if (!handle || !remote_id || peer.is_disconnecting()) return;
+    std::vector<char> payload;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      auto it = state->pending.find(token);
+      if (it == state->pending.end() || it->second.connection != connection
+          || !it->second.response.empty()) return;
+      payload.swap(it->second.observation);
+    }
+    if (!payload.empty()) send(payload);
+  }
 
   void tick() override {
     std::vector<std::vector<char>> ready;

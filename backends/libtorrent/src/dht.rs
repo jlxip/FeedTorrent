@@ -291,12 +291,21 @@ impl DhtBackend for LibtorrentBackend {
         Ok(DhtRequestId(next))
     }
     fn poll_dht(&mut self) -> Vec<DhtEvent> {
+        self.poll_bridge();
+        std::mem::take(&mut self.dht.events)
+    }
+}
+
+impl LibtorrentBackend {
+    /// Service the bridge between actor ticks. Other consumers retain all
+    /// their queued completions until the next regular poll_dht.
+    pub fn poll_bridge(&mut self) {
         self.start_bridge_operations();
         self.pump_dht();
         let mut events = std::mem::take(&mut self.dht.events);
         events.retain(|event| !self.finish_bridge_operation(event.id, &event.result));
         self.observe_bridge_reads();
-        events
+        self.dht.events = events;
     }
 }
 
