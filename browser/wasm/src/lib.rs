@@ -505,6 +505,7 @@ pub fn dispatch(v: Value) -> Result<Value> {
             "unfollow"=>p.unfollow(s(&v,"id")?)?,
             "refresh"=>p.refresh(s(&v,"id")?,now)?,
             "tick"=>{p.tick(now);p.observe_news(v["wall"].as_u64().unwrap_or(0))?;},
+            "lookup_observation"=>p.lookup_observation(work, record(&v["record"])?, now),
             "lookup"=>{let result=if v["error"].is_string(){Err(feedtorrent_posts::Error(s(&v,"error")?.into()))}else if v["record"].is_null(){Ok(None)}else{Ok(Some(record(&v["record"])?))};if v["renewal"].as_bool()==Some(true){p.renewal_lookup_result(work,result.map_err(|e|RenewalError::Failed(e.to_string())),now);}else{p.lookup_result(work,result,now);}},
             "renewed"=>{let result=if v["error"].is_string(){Err(RenewalError::Failed(s(&v,"error")?.into()))}else{Ok(RenewalConfirmation{target:unhex(s(&v,"target")?)?.try_into().map_err(|_|anyhow!("Invalid target"))?,acknowledged_nodes:n(&v,"acks")? as u32})};p.renewal_result(work,result,now);},
             "metadata"=>{let bytes=data(&v,"data")?;let description=describe(&bytes).context("Invalid public torrent metadata")?;let bep49::ItemContent::Torrent(item)=bep49::inspect_item(&bytes)else{bail!("Invalid torrent")};p.metadata(work,description,item.info().to_vec(),v["payload_enabled"].as_bool().unwrap_or(false))?;},

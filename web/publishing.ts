@@ -18,6 +18,7 @@ export interface OwnPost {
   sequence: string | null;
   profile_conflict?: boolean;
   published_sequence: string | null;
+  verification?: 'pending' | 'conflict';
   pending_sequence: string | null;
   state: string;
   error: string;
@@ -840,15 +841,16 @@ export class PublishingUI {
     } else if(f?.state === "Restored; publishing disabled" && f.sequence!==null && f.revision===f.published_revision && !dirty){
       label="Restored; publishing disabled";
     } else if (f && f.published_revision > 0 && f.published_revision === f.revision && !dirty) {
-      color = "published";
-      label = "Published";
+      color = f.verification === 'conflict' ? 'error' : f.verification === 'pending' ? 'pending' : 'published';
+      label = f.verification === 'conflict' ? 'Publication verification conflict'
+        : f.verification === 'pending' ? 'Pending verification' : 'Published';
     } else if (f && (f.published_revision > 0 || dirty)) {
       label = "Unpublished changes";
     }
     if(f?.pending_sequence!=null)details.push(`Publishing Version ${f.pending_sequence}`);
     else if(f?.operation==null&&f?.sequence!=null&&f.sequence!==f.published_sequence)
       details.push(`Signed Version ${f.sequence}`);
-    if(f?.published_sequence!=null)details.push(`Published Version ${f.published_sequence}`);
+    if(f?.published_sequence!=null)details.push(`${f.verification ? "Awaiting verification for version" : "Published Version"} ${f.published_sequence}`);
     else if(f?.published_revision)details.push('Published Version unknown');
     if(f?.availability){details.push(f.availability.announced?'DHT announcement acknowledged':'DHT announcement not acknowledged',f.availability.local_seed?'Sharing from this browser':'Not sharing from this browser',f.availability.replicas===null?'Remote replicas unknown':`${f.availability.replicas} remote replicas`);}
     if (f?.next_retry_at != null) details.push(`Next retry: ${new Date(f.next_retry_at).toLocaleTimeString()}`);

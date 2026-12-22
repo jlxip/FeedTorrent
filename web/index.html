@@ -262,6 +262,13 @@
         <header><h2 id="settings-title">Settings</h2></header>
         <section id="application-version" aria-label="Application updates"><p id="application-version-current"></p><p id="application-version-status" role="status"></p><button type="button" class="btn" data-variant="outline" id="application-update-check">Check now</button></section>
       <form id="settings-form">
+        <div class="field" hidden>
+          <label for="browser-dht-mode" class="label">DHT access</label>
+          <select id="browser-dht-mode" class="select">
+            <option value="automatic">Automatic</option>
+            <option value="manual">Manual gateways</option>
+          </select>
+        </div>
         <div class="field" id="browser-gateway-field" hidden><label class="label" for="browser-gateways">DHT gateways</label><textarea class="textarea" id="browser-gateways" rows="2" spellcheck="false" autocomplete="off" aria-describedby="browser-gateways-error"></textarea><p id="browser-gateways-error" class="transfer-error" role="alert"></p></div>
         <p id="browser-storage" class="muted" role="status" hidden></p>
         <p id="browser-limits" class="muted" hidden>Keep this page open to share files. Export your keys before clearing site data.</p>
@@ -298,6 +305,14 @@
           </div>
           <input class="input" id="webtorrent-stun-server" type="text" autocomplete="off" spellcheck="false" aria-describedby="webtorrent-stun-server-help webtorrent-stun-server-error" />
           <p id="webtorrent-stun-server-error" class="transfer-error" role="alert"></p>
+        </div>
+        <div class="field" hidden>
+          <label for="dht-bridge" class="label">Offer DHT access over WebRTC</label>
+          <select id="dht-bridge" class="select">
+            <option value="disabled">Disabled</option>
+            <option value="read_only">Read only</option>
+            <option value="read_write">Read and publish</option>
+          </select>
         </div>
         <div class="field" data-orientation="horizontal"><input class="input" id="dht-gateway-publish" type="checkbox" /><label for="dht-gateway-publish" class="label">Allow signed DHT publications</label></div>
         <div class="field" data-orientation="horizontal"><input class="input" id="dht-gateway-enabled" type="checkbox" /><label for="dht-gateway-enabled" class="label">DHT gateway</label></div>

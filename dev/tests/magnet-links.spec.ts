@@ -184,9 +184,21 @@ test('Publisher opens an unsalted profile and retains the unsaved local alias', 
   await publisher.click();
   const alias=page.locator('#publisher-name');
   await alias.fill('An unsaved alias');
-  await page.getByRole('button',{name:'Open profile',exact:true}).click();
   const magnet=x.origin.magnet.replace(/&s=.*$/,'');
-  await page.locator('#post-reading').getByRole('button',{name:'Follow',exact:true}).click();
+  const reader=page.locator('#post-reading');
+  const follow=reader.getByRole('button',{name:'Follow',exact:true});
+  const {promise,resolve}=Promise.withResolvers<void>();
+  await page.route('**/api/post-read',async route=>{
+   await promise;
+   await route.continue();
+  },{times:1});
+  try {
+   await page.getByRole('button',{name:'Open profile',exact:true}).click();
+   await follow.hover();
+   await page.mouse.down();
+  } finally { resolve(); }
+  await expect(reader.getByRole('button',{name:'Retry',exact:true})).toBeVisible();
+  await page.mouse.up();
   await expect(page.locator('#post-magnet')).toHaveValue(magnet);
   expect(x.mutations()).toEqual([]);
   await page.locator('#post-dialog [data-close]').click();

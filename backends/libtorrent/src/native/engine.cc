@@ -1,4 +1,5 @@
 #include "src/native/engine.h"
+#include "src/native/dht_bridge.h"
 #include "src/native/ice_ports.h"
 #include "src/native/metadata_gate.h"
 #include "src/native/replica_identity.h"
@@ -435,6 +436,8 @@ struct Session::Impl {
   int node_metric = -1;
   bool stopped = false;
   bool dht_alerts = false;
+  lt::torrent_handle bridge_handle;
+  std::shared_ptr<bridge_requests> bridge;
   std::map<std::string, DhtSlot> dht_slots;
   std::map<std::uint64_t, NativeDhtEvent> dht_events;
   std::map<std::string, std::set<std::string>> peer_events;
@@ -442,6 +445,7 @@ struct Session::Impl {
   void alerts() {
     std::vector<lt::alert *> alerts;
     session->pop_alerts(&alerts);
+
     for (auto *a : alerts) {
       if (auto *p = lt::alert_cast<lt::dht_get_peers_reply_alert>(a)) {
         const auto key = dht_key(p->info_hash);
@@ -802,6 +806,12 @@ void Session::configure_webtorrent(rust::Slice<const rust::String> trackers, rus
   impl->webtorrent_trackers = std::move(urls);
   impl->update_announce_policy();
   for (auto const& [key, handle] : impl->handles) impl->update_trackers(key);
+  if (impl->bridge_handle.is_valid()) {
+    std::vector<lt::announce_entry> entries;
+    for (auto const& url : impl->webtorrent_trackers) entries.emplace_back(url);
+    impl->bridge_handle.replace_trackers(entries);
+    impl->bridge_handle.force_reannounce();
+  }
 }
 void Session::pause(rust::Str id) { impl->handle(id).pause(); }
 void Session::resume(rust::Str id) {
@@ -1037,6 +1047,83 @@ rust::Vec<NativePeerHints> Session::peer_hints() {
   }
   impl->peer_events.clear();
   return out;
+}
+void Session::start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_publish) {
+  if (impl->stopped) throw std::runtime_error("Backend closed");
+  if (impl->bridge && impl->bridge->allow_publish.load() == allow_publish) return;
+  stop_bridge();
+  auto source = lt::span<char const>(reinterpret_cast<char const*>(metainfo.data()),
+                                    static_cast<int>(metainfo.size()));
+  auto params = lt::load_torrent_buffer(source);
+  params.save_path = impl->dir.string();
+  params.trackers = impl->webtorrent_trackers;
+  params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
+  params.flags |= lt::torrent_flags::duplicate_is_error;
+  // Upload mode blocks piece requests without making the torrent finished.
+  // An all-deselected torrent announces "paused", which disables incoming WSS offers.
+  params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd
+    | lt::torrent_flags::disable_pex | lt::torrent_flags::upload_mode;
+  auto state = std::make_shared<bridge_requests>();
+  state->allow_publish.store(allow_publish);
+  params.extensions.push_back([state](lt::torrent_handle const&, lt::client_data_t) {
+    return std::make_shared<bridge_torrent>(state);
+  });
+  impl->bridge_handle = impl->session->add_torrent(std::move(params));
+  impl->bridge = std::move(state);
+}
+void Session::stop_bridge() {
+  if (impl->bridge_handle.is_valid() && !impl->stopped)
+    impl->session->remove_torrent(impl->bridge_handle);
+  impl->bridge_handle = {};
+  impl->bridge.reset();
+}
+bool Session::bridge_pending(std::uint64_t token) const {
+  if (!impl->bridge) return false;
+  std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+  return impl->bridge->pending.count(token) != 0;
+}
+rust::Vec<BridgeRequest> Session::bridge_requests_poll() {
+  rust::Vec<BridgeRequest> out;
+  if (!impl->bridge) return out;
+  std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+  for (auto& [token, query] : impl->bridge->pending) {
+    if (query.dispatched) continue;
+    BridgeRequest read;
+    read.token = token;
+    read.key = binary(query.key);
+    read.salt = binary(query.salt);
+    read.publish = query.publish;
+    read.sequence = binary(query.sequence);
+    read.signature = binary(query.signature);
+    read.value = binary(query.value);
+    out.push_back(std::move(read));
+    query.dispatched = true;
+  }
+  return out;
+}
+void Session::bridge_reply(BridgeResult const& result) {
+  if (!impl->bridge) return;
+  std::lock_guard<std::mutex> lock(impl->bridge->mutex);
+  auto it = impl->bridge->pending.find(result.token);
+  if (it == impl->bridge->pending.end() || !it->second.response.empty()) return;
+  auto& query = it->second;
+  lt::entry response;
+  response["id"] = query.request;
+  response["status"] = std::string(result.status);
+  if (result.status == "ok" || result.status == "record") {
+    response["key"] = query.key;
+    response["salt"] = query.salt;
+    response["seq"] = std::to_string(result.sequence);
+    response["sig"] = std::string(result.signature.begin(), result.signature.end());
+    response["value"] = std::string(result.value.begin(), result.value.end());
+  }
+  if (result.status == "stored") {
+    response["target"] = std::string(result.target.begin(), result.target.end());
+    response["acks"] = result.acknowledgements;
+  }
+  auto& payload = result.status == "record" ? query.observation : query.response;
+  payload.clear();
+  lt::bencode(std::back_inserter(payload), response);
 }
 bool Session::dht_ready() const {
   return !impl->stopped && impl->session->is_dht_running();

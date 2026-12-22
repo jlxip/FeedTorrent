@@ -6,6 +6,7 @@ use feedtorrent_core::{
     application::{ContextData, Effect, Request, State},
     capabilities::Capabilities,
     creation, publishing, retention,
+    settings::WebDhtMode,
 };
 use feedtorrent_posts::{hex, publishing::Draft, PostManager};
 use serde_json::{json, Value};
@@ -62,9 +63,18 @@ fn pubcmd(state: &mut State, command: Value, caps: &Capabilities, entropy: u8) -
         entropy,
     )
 }
+fn restore(state: &mut State, now: u64, caps: &Capabilities) {
+    state.restore(now, caps).unwrap();
+    assert_eq!(
+        state.settings.browser_dht_mode.take(),
+        caps.gateway_client.then_some(WebDhtMode::Automatic)
+    );
+}
 fn run(caps: Capabilities) -> Value {
     let mut state = State::web();
     state.settings.browser_gateways.clear();
+    state.settings.browser_dht_mode = None;
+    state.validate(&caps).unwrap();
     let mut trace = Vec::new();
     trace.push(pubcmd(
         &mut state,
@@ -72,6 +82,11 @@ fn run(caps: Capabilities) -> Value {
         &caps,
         7,
     ));
+    assert!(
+        trace[0].get("error").is_none(),
+        "create_key: {}",
+        trace[0]["error"]
+    );
     let mut ids = Vec::new();
     for i in 1..=3 {
         let result = pubcmd(
@@ -79,6 +94,11 @@ fn run(caps: Capabilities) -> Value {
             json!({"action":"create_post","title":format!("Post {i}")}),
             &caps,
             i,
+        );
+        assert!(
+            result.get("error").is_none(),
+            "create_post: {}",
+            result["error"]
         );
         ids.push(result["reply"]["id"].as_str().unwrap().to_owned());
         trace.push(result);
@@ -167,7 +187,7 @@ fn run(caps: Capabilities) -> Value {
     trace.push(request(&mut state,json!({"kind":"event","event":{"type":"finished","id":a,"operation":operation,"error":"Gateway unavailable","transient":true}}),&caps,0));
     let immutable =
         serde_json::to_string(&state.library.posts[&a].pending.as_ref().unwrap().signed).unwrap();
-    state.restore(1_800_000_001_000, &caps).unwrap();
+    restore(&mut state, 1_800_000_001_000, &caps);
     assert_eq!(
         immutable,
         serde_json::to_string(&state.library.posts[&a].pending.as_ref().unwrap().signed).unwrap()
@@ -315,7 +335,14 @@ fn run(caps: Capabilities) -> Value {
         &caps,
         0,
     ));
-    state.restore(1_800_000_000_000, &caps).unwrap();
+    let renewal = 1_800_000_000_000 + publishing::RENEW_AFTER_MS;
+    assert_eq!(state.renewals.get(&a), Some(&renewal));
+    restore(&mut state, 1_800_000_000_000, &caps);
+    assert_eq!(
+        state.renewals.remove(&a),
+        caps.gateway_client.then_some(renewal)
+    );
+    assert!(state.renewals.is_empty());
     assert!(state.library.posts[&c].pending.is_none());
     assert_eq!(state.library.posts[&c].draft, Draft::new("Post 3".into()));
     assert!(feedtorrent_core::images::relative("../image.png").is_err());

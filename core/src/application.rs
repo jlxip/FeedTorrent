@@ -67,8 +67,18 @@ impl State {
     }
     pub fn restore(&mut self, now: u64, caps: &Capabilities) -> Result<()> {
         self.validate(caps)?;
+        if caps.gateway_client {
+            self.settings.migrate_browser_dht();
+            // Web persists wall-clock deadlines. Reloading a freshly confirmed
+            // post must not queue another PUT before its scheduled renewal.
+            self.renewals.retain(|id, at| {
+                self.library.posts.contains_key(id)
+                    && *at <= now.saturating_add(publishing::RENEW_AFTER_MS)
+            });
+        } else {
+            self.renewals.clear();
+        }
         self.recovery = self.retention.jobs.keys().copied().collect();
-        self.renewals.clear();
         self.library.recoveries.append(&mut self.restorations);
         let mut jobs = std::mem::take(&mut self.library.recoveries);
         crate::restoration::discover(&self.library, &mut jobs);
@@ -520,6 +530,7 @@ impl State {
                     id,
                     operation,
                     acknowledgements,
+                    observed,
                     error,
                     transient,
                     credentials,
@@ -529,7 +540,20 @@ impl State {
                         Err(publishing::Failure { message, transient })
                     } else {
                         if acknowledgements == 0 {
-                            bail!("No DHT nodes acknowledged publication");
+                            let record = parse_record(
+                                observed.context("No DHT nodes acknowledged publication")?,
+                            )?;
+                            let post =
+                                state.library.posts.get(&id).context("Own post not found")?;
+                            let signed = post
+                                .pending
+                                .as_ref()
+                                .and_then(|pending| pending.signed.as_ref())
+                                .context("Publication has no signed record")?;
+                            let key = feedtorrent_bep::bep46::parse_magnet(&post.magnet)?;
+                            if signed.verify(&key)? != record.verify(&key)? {
+                                bail!("Observed record differs from signed publication");
+                            }
                         }
                         Ok(acknowledgements)
                     };
@@ -705,6 +729,8 @@ pub enum Event {
         operation: u64,
         #[serde(default)]
         acknowledgements: u32,
+        #[serde(default)]
+        observed: Option<Value>,
         error: Option<String>,
         #[serde(default)]
         transient: bool,

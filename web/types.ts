@@ -3,6 +3,8 @@ export interface OrganizationNode {key:string;parent:string|null;archived:boolea
 export interface ImagePreferences {automatic:boolean;posts:Record<string,'always'|'ask'>;}
 export interface Settings {
   browser_gateways?:string[];
+  browser_dht_mode?:'automatic'|'manual';
+  dht_bridge?:'disabled'|'read_only'|'read_write';
   dht_gateway: {enabled:boolean;listen:string;allow_publish:boolean};
   download_dir: string;
   peer_port: number;

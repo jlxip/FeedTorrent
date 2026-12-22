@@ -198,6 +198,9 @@ pub fn web_legacy(value: &Value, now: u64) -> Result<State> {
         settings["download_dir"] = json!("Browser storage");
         settings["peer_port"] = json!(0);
         settings["seed_by_default"] = json!(true);
+        if let Some(fields) = settings.as_object_mut() {
+            fields.remove("dht_bridge");
+        }
         settings["dht_gateway"] = serde_json::to_value(crate::settings::Gateway::default())?;
         if settings["browser_gateways"].is_null() {
             settings["browser_gateways"] = json!(Settings::web().browser_gateways);

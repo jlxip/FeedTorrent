@@ -541,6 +541,16 @@ impl PostManager {
             Err(e) => self.notice(id, format!("Unsupported post update: {e}")),
         }
     }
+    pub fn lookup_observation(&mut self, work: WorkId, record: MutableRecord, now: u64) {
+        let Some(Work::Lookup(id)) = self.pending.get(&work) else {
+            return;
+        };
+        let id = id.clone();
+        if let Err(error) = self.receive_record(&id, record, now) {
+            self.notice(&id, error.to_string());
+        }
+    }
+
     pub fn lookup_result(&mut self, work: WorkId, result: Result<Option<MutableRecord>>, now: u64) {
         let Some(Work::Lookup(id)) = self.pending.remove(&work) else {
             return;

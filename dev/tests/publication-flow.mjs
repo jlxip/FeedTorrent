@@ -22,6 +22,10 @@ export async function publicationFlow({synchronizationOnly=false}={}){
   }
   for(const a of nodes)for(const b of nodes)if(a!==b)a.addNode({host:'127.0.0.1',port:b.address().port});
   await wait(()=>nodes.every(n=>n.nodes.toArray().length>=5),'publication flow routing');
+  const fixtureNode=({id})=>nodes.some(peer=>peer.nodeId.equals(id));
+  for(const n of nodes)n.on('node',peer=>{
+   if(!fixtureNode(peer))n.removeNode(peer.id);
+  });
   const args=['--dht-bootstrap',`127.0.0.1:${nodes[0].address().port}`];
   app=await startApp(join(root,'publisher'),args);const pub=body=>app.api('/api/publishing',body);
   const verifySynchronization=async()=>{
@@ -45,6 +49,11 @@ export async function publicationFlow({synchronizationOnly=false}={}){
     const draft=await reader.api('/api/publishing',{action:'get_post',id:synchronized});
     return draft.draft.pages[0].body==='Original publication'&&draft;
    },'restore second publisher',90000);
+   for(const n of nodes){
+    const routes=n.nodes.toArray();
+    assert.equal(routes.length,nodes.length-1,'publication DHT route count');
+    assert(routes.every(fixtureNode),'unexpected publication DHT route');
+   }
    other.draft.pages[0].body='Updated elsewhere';
    const updated=await reader.api('/api/publishing',{action:'save_draft',id:synchronized,revision:other.revision,draft:other.draft});
    await reader.api('/api/publishing',{action:'publish',id:synchronized,revision:updated.revision,password});
@@ -142,6 +151,7 @@ export async function publicationFlow({synchronizationOnly=false}={}){
  }catch(error){
   report.status='fail';report.error=String(error.stack||error);
   report.snapshot=await app?.api().catch(e=>String(e));report.logs=app?.logs;
+  if(reader)report.reader=await reader.api().then(s=>s.publishing).catch(e=>String(e));
   report.persisted=await readFile(join(root,'publisher/state/publishing.json'),'utf8').then(JSON.parse).catch(e=>String(e));
   throw error;
  }finally{

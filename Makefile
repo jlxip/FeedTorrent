@@ -31,6 +31,14 @@ webrun: runweb
 test-browser: web build test-deps
 	$(BROWSER_TEST)
 
+DHT_BRIDGE_TEST_ARGS ?= --project chrome
+.PHONY: test-dht-bridge
+test-dht-bridge: web-assets native-deps test-deps
+	node dev/scripts/browser.mjs --assets-prepared
+	cargo build --locked --release -p feedtorrent-libtorrent --example bep44-peer
+	node --test dev/tests/dht-verification.test.mjs
+	node dev/node_modules/playwright/cli.js test --config dev/dht-bridge.playwright.config.ts $(DHT_BRIDGE_TEST_ARGS)
+
 .PHONY: all root build deps native-deps web native licenses run test test-native-prebuilt test-integration-prebuilt test-native test-unit test-integration test-integration-body test-build test-platform test-ui test-ports check check-native check-rust check-web check-wasm test-safari test-deps verify-source clean host-wasm host-ui host-browser
 # GNU Make and BSD make expose requested goals under different names. Keep
 # preparation in a child graph so the preflight finishes before parallel work.

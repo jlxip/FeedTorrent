@@ -188,6 +188,13 @@ impl LibtorrentBackend {
             }
         }
     }
+    pub(super) fn discard_bridge_operation(&mut self, id: u64) {
+        if let Some(pending) = self.dht.requests.get_mut(&id) {
+            // The traversal still owns the native key until the terminal alert.
+            pending.reported = true;
+        }
+        self.dht.events.retain(|event| event.id.0 != id);
+    }
     pub(super) fn close_dht(&mut self) {
         if self.dht.closed {
             return;
@@ -284,8 +291,12 @@ impl DhtBackend for LibtorrentBackend {
         Ok(DhtRequestId(next))
     }
     fn poll_dht(&mut self) -> Vec<DhtEvent> {
+        self.start_bridge_operations();
         self.pump_dht();
-        std::mem::take(&mut self.dht.events)
+        let mut events = std::mem::take(&mut self.dht.events);
+        events.retain(|event| !self.finish_bridge_operation(event.id, &event.result));
+        self.observe_bridge_reads();
+        events
     }
 }
 

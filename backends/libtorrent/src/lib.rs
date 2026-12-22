@@ -2,6 +2,7 @@
 mod bridge;
 pub mod creation;
 mod dht;
+mod dht_bridge;
 use bridge::ffi;
 use feedtorrent_bep::{
     AddTransfer, BackendError, BackendFile, BackendSnapshot, BackendTransfer, Result,
@@ -19,6 +20,7 @@ use feedtorrent_bep::{
 pub struct LibtorrentBackend {
     session: cxx::UniquePtr<ffi::Session>,
     dht: dht::DhtState,
+    bridge: dht_bridge::Bridge,
     isolated: bool,
     private_ids: std::collections::HashSet<String>,
 }
@@ -118,6 +120,7 @@ impl LibtorrentBackend {
             session: ffi::new_session(state_dir, port, bootstrap, isolated, ipv6_only)
                 .map_err(error)?,
             dht: dht::DhtState::default(),
+            bridge: Default::default(),
             isolated,
             private_ids: Default::default(),
         })
@@ -183,6 +186,7 @@ impl TorrentBackend for LibtorrentBackend {
         self.session.pin_mut().checkpoint().map_err(error)
     }
     fn shutdown(&mut self) -> Result<()> {
+        self.stop_bridge();
         self.close_dht();
         self.session.pin_mut().shutdown().map_err(error)
     }

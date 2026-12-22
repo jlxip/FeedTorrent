@@ -102,10 +102,41 @@ pub fn validate(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DhtBridge {
+    #[default]
+    Disabled,
+    ReadOnly,
+    ReadWrite,
+}
+impl DhtBridge {
+    pub fn is_disabled(&self) -> bool {
+        *self == Self::Disabled
+    }
+
+    pub fn publication_permission(self) -> Option<bool> {
+        match self {
+            Self::Disabled => None,
+            Self::ReadOnly => Some(false),
+            Self::ReadWrite => Some(true),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDhtMode {
+    Automatic,
+    Manual,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub dht_gateway: Gateway,
+    #[serde(default, skip_serializing_if = "DhtBridge::is_disabled")]
+    pub dht_bridge: DhtBridge,
     pub download_dir: String,
     pub peer_port: u16,
     #[serde(default = "default_seed")]
@@ -116,6 +147,8 @@ pub struct Settings {
     pub webtorrent_stun_server: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browser_gateways: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_dht_mode: Option<WebDhtMode>,
 }
 fn default_seed() -> bool {
     true
@@ -124,12 +157,14 @@ impl Settings {
     pub fn web() -> Self {
         Self {
             dht_gateway: Gateway::default(),
+            dht_bridge: DhtBridge::Disabled,
             download_dir: "Browser storage".into(),
             peer_port: 0,
             seed_by_default: true,
             webtorrent_trackers: default_trackers(),
             webtorrent_stun_server: default_stun(),
-            browser_gateways: vec!["https://piensa.jlxip.net:8445".into()],
+            browser_gateways: Vec::new(),
+            browser_dht_mode: Some(WebDhtMode::Automatic),
         }
     }
     pub fn validate(&mut self, caps: &crate::capabilities::Capabilities) -> Result<()> {
@@ -150,8 +185,13 @@ impl Settings {
         if !caps.download_directory && self.download_dir != "Browser storage" {
             bail!("Files are stored in browser storage");
         }
-        if !caps.gateway_client && !self.browser_gateways.is_empty() {
+        if !caps.gateway_client
+            && (!self.browser_gateways.is_empty() || self.browser_dht_mode.is_some())
+        {
             bail!("Remote DHT gateways are not used by this backend");
+        }
+        if !caps.gateway_server && !self.dht_bridge.is_disabled() {
+            bail!("This backend cannot offer DHT access over WebRTC");
         }
         if self.browser_gateways.len() > 16 {
             bail!("Enter up to 16 DHT gateways");
@@ -178,6 +218,62 @@ impl Settings {
             }
         }
         self.browser_gateways = normalized;
+        if caps.gateway_client {
+            self.migrate_browser_dht();
+        }
         Ok(())
+    }
+
+    pub fn migrate_browser_dht(&mut self) {
+        if self.browser_dht_mode.is_some() {
+            return;
+        }
+        let inherited = self.browser_gateways.is_empty()
+            || matches!(self.browser_gateways.as_slice(), [url]
+                if url.trim_end_matches('/') == "https://piensa.jlxip.net:8445");
+        if inherited {
+            self.browser_gateways.clear();
+        }
+        self.browser_dht_mode = Some(if inherited {
+            WebDhtMode::Automatic
+        } else {
+            WebDhtMode::Manual
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, WebDhtMode};
+    use crate::capabilities::Capabilities;
+
+    #[test]
+    fn legacy_defaults_move_to_automatic_and_explicit_gateways_survive() {
+        let pensa = "https://piensa.jlxip.net:8445";
+        for urls in [vec![], vec![pensa.into()]] {
+            let mut settings = Settings::web();
+            settings.browser_dht_mode = None;
+            settings.browser_gateways = urls;
+            settings.validate(&Capabilities::web()).unwrap();
+            assert_eq!(settings.browser_dht_mode, Some(WebDhtMode::Automatic));
+            assert!(settings.browser_gateways.is_empty());
+        }
+
+        let mut settings = Settings::web();
+        settings.browser_dht_mode = None;
+        settings.browser_gateways = vec![pensa.into(), "https://example.test/dht".into()];
+        settings.validate(&Capabilities::web()).unwrap();
+        assert_eq!(settings.browser_dht_mode, Some(WebDhtMode::Manual));
+        assert_eq!(
+            settings.browser_gateways,
+            [pensa, "https://example.test/dht"]
+        );
+
+        settings.browser_gateways = vec![pensa.into()];
+        let mut decoded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        decoded.validate(&Capabilities::web()).unwrap();
+        assert_eq!(decoded.browser_dht_mode, Some(WebDhtMode::Manual));
+        assert_eq!(decoded.browser_gateways, [pensa]);
     }
 }

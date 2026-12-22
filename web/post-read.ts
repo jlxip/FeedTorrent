@@ -58,10 +58,10 @@ export class PostReading {
     this.reader.toolbar.append(button);
     return button;
   }
+  private retry = this.button('Retry',()=>void this.load(this.retryRefresh));
   private copy = this.button('Copy post magnet',()=>void this.copyMagnet(),'magnet');
   private refresh = this.button('Refresh',()=>void this.load(true),'refresh-cw');
   private follow = this.button('Follow',()=>this.host.follow(this.uri,currentRoute().remote,this.rootTitle || this.pendingTitle));
-  private retry = this.button('Retry',()=>void this.load(this.retryRefresh));
   private rootTitle?:string;
   private pendingTitle?:Promise<string | undefined>;
   private approval = document.createElement('div');

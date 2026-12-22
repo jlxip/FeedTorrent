@@ -55,6 +55,24 @@ pub mod ffi {
         listen_port: u16,
         warning: String,
     }
+    struct BridgeRequest {
+        token: u64,
+        key: Vec<u8>,
+        salt: Vec<u8>,
+        publish: bool,
+        sequence: Vec<u8>,
+        signature: Vec<u8>,
+        value: Vec<u8>,
+    }
+    struct BridgeResult {
+        token: u64,
+        status: String,
+        target: Vec<u8>,
+        acknowledgements: u32,
+        sequence: i64,
+        signature: Vec<u8>,
+        value: Vec<u8>,
+    }
     struct NativeDhtRequest {
         id: u64,
         kind: u8,
@@ -134,6 +152,15 @@ pub mod ffi {
         fn peer_discover(self: Pin<&mut Session>, target: &[u8], port: u16) -> Result<()>;
         fn peer_hints(self: Pin<&mut Session>) -> Result<Vec<NativePeerHints>>;
         fn is_closed(self: &Session) -> bool;
+        fn start_bridge(
+            self: Pin<&mut Session>,
+            metainfo: &[u8],
+            allow_publish: bool,
+        ) -> Result<()>;
+        fn stop_bridge(self: Pin<&mut Session>);
+        fn bridge_requests_poll(self: Pin<&mut Session>) -> Vec<BridgeRequest>;
+        fn bridge_pending(self: &Session, token: u64) -> bool;
+        fn bridge_reply(self: Pin<&mut Session>, result: &BridgeResult);
         fn dht_ready(self: &Session) -> bool;
         fn dht_start(self: Pin<&mut Session>, request: &NativeDhtRequest) -> Result<()>;
         fn dht_poll(self: Pin<&mut Session>) -> Result<Vec<NativeDhtEvent>>;

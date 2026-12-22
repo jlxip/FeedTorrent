@@ -567,8 +567,13 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   if(!gatewayValid){settingsStatus('');return Promise.resolve(false);}
   const version = settingsEditVersion;
   const automatic=$<HTMLInputElement>('#external-images-automatic').checked,imageVersion=imageSettingsVersion;
+  const bridgeMode=$<HTMLSelectElement>('#dht-bridge').value;
   const settings: Settings = {
-    ...(capabilities()?.gateway_client?{browser_gateways:$<HTMLTextAreaElement>("#browser-gateways").value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)}:{}),
+    ...(capabilities()?.gateway_server && (bridgeMode==='read_only' || bridgeMode==='read_write')
+      ? {dht_bridge:bridgeMode} : {}),
+    ...(capabilities()?.gateway_client?{
+      browser_dht_mode:$<HTMLSelectElement>('#browser-dht-mode').value==='manual'?'manual':'automatic',
+      browser_gateways:$<HTMLTextAreaElement>("#browser-gateways").value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)}:{}),
     dht_gateway: {enabled:$<HTMLInputElement>("#dht-gateway-enabled").checked,listen,allow_publish:$<HTMLInputElement>("#dht-gateway-publish").checked},
     download_dir: folder.value,
     peer_port: Number(port.value),
@@ -614,11 +619,19 @@ async function closeSettings() {
   if (await saveSettings()) $<HTMLDialogElement>("#settings-dialog").close();
 }
 $("#dht-gateway-retry").onclick=()=>{void saveSettings(true);};
+function renderDhtMode() {
+  $("#browser-gateway-field").hidden = !capabilities()?.gateway_client
+    || $<HTMLSelectElement>('#browser-dht-mode').value !== 'manual';
+}
+$<HTMLSelectElement>('#browser-dht-mode').addEventListener('change', renderDhtMode);
 $("#settings-open").onclick = () => {
   if (!state) return;
   $<HTMLTextAreaElement>('#browser-gateways').value=(state.settings.browser_gateways||[]).join('\n');
+  $<HTMLSelectElement>('#browser-dht-mode').value=state.settings.browser_dht_mode ?? 'automatic';
+  renderDhtMode();
   void services().storage().then(info=>{if(info)$('#browser-storage').textContent=`Browser storage · ${Math.round((info.usage||0)/1024/1024)} MiB used · ${Math.round((info.quota||0)/1024/1024)} MiB quota`;});
   savedImageSettingsVersion=imageSettingsVersion;
+  $<HTMLSelectElement>('#dht-bridge').value=state.settings.dht_bridge ?? 'disabled';
   const gateway=state.settings.dht_gateway || {enabled:false,listen:'127.0.0.1:8793'};
   $<HTMLInputElement>('#dht-gateway-enabled').checked=gateway.enabled;
   $<HTMLInputElement>('#dht-gateway-publish').checked=!!gateway.allow_publish;
@@ -634,12 +647,12 @@ $("#settings-open").onclick = () => {
   $('#webtorrent-stun-server-error').textContent='';
   $<HTMLInputElement>("#external-images-automatic").checked = !!state.image_preferences?.automatic;
   $("#settings-error").textContent = "";
-  for (const input of document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>("#settings-form input, #settings-form textarea"))
+  for (const input of document.querySelectorAll<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>("#settings-form input, #settings-form select, #settings-form textarea"))
     input.removeAttribute("aria-invalid");
   settingsStatus("");
   $<HTMLDialogElement>("#settings-dialog").showModal();
 };
-for (const input of document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>("#settings-form input, #settings-form textarea")) {
+for (const input of document.querySelectorAll<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>("#settings-form input, #settings-form select, #settings-form textarea")) {
   input.addEventListener("input", () => {
     settingsEditVersion++;
     if(input.id==='external-images-automatic')++imageSettingsVersion;

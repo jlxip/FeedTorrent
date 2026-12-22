@@ -18,6 +18,7 @@ const RECONNECT_MAXIMUM = 60 * 60 * 1000
 const RECONNECT_VARIANCE = 5 * 60 * 1000
 const OFFER_TIMEOUT = 50 * 1000
 const DISCOVERY_FANOUT = 3
+const DHT_CONTROL_OFFER_TIMEOUT = 10 * 1000
 const MAX_RTC_PEERS = 12
 // RTC sockets belong to the whole page, not to an individual torrent. WebKit
 // evicts established sockets at 256; several torrents must not multiply budgets.
@@ -63,8 +64,10 @@ class WebSocketTracker extends Tracker {
       return
     }
 
+    const { dhtControl, dhtSearching, ...announceOpts } = opts
+    this._dhtControl = dhtControl === true
     this._lastAnnounceLeft = opts.left
-    const params = Object.assign({}, opts, {
+    const params = Object.assign({}, announceOpts, {
       action: 'announce',
       info_hash: this.client._infoHashBinary,
       peer_id: this.client._peerIdBinary
@@ -77,9 +80,11 @@ class WebSocketTracker extends Tracker {
     } else {
       // Once connected, keep looking for additional peers without filling
       // the page with unanswered offers to peers we already have.
-      const limit = this._discovery.connected.size
-        ? (Object.keys(this.peers).length ? 0 : 1)
-        : 5
+      const outstanding = Object.keys(this.peers).length
+      // DHT verification needs a second provider even after one wire works.
+      const limit = this._dhtControl
+        ? (dhtSearching ? Math.max(0, DISCOVERY_FANOUT - outstanding) : 0)
+        : this._discovery.connected.size ? (outstanding ? 0 : 1) : 5
       const numwant = Math.min(opts.numwant, limit)
 
       this._generateOffers(numwant, (offers, capacityBlocked) => {
@@ -477,7 +482,7 @@ class WebSocketTracker extends Tracker {
         if (this.peers?.[offerId] === peer) delete this.peers[offerId]
         peer.trackerTimeout = null
         peer.destroy()
-      }, OFFER_TIMEOUT)
+      }, this._dhtControl ? DHT_CONTROL_OFFER_TIMEOUT : OFFER_TIMEOUT)
       peer.trackerTimeout.unref?.()
     }
     generating = false
@@ -642,7 +647,8 @@ class WebSocketTracker extends Tracker {
       // Once a route works, unanswered outgoing offers only hold sockets and
       // delay other components. Keep identified negotiations and incoming offers.
       for (const pending of [...pool.pending]) {
-        if (pending.initiator && !pending.id) pending.destroy()
+        if (pending.initiator && !pending.id && (!self._dhtControl || pool.connected.size >= 2))
+          pending.destroy()
       }
       pool.failed.delete(peer.id)
       for (const tracker of pool.trackers) {

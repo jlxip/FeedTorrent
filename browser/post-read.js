@@ -216,7 +216,7 @@ export class PostReading {
     const record = await this.network.lookup({
       key: magnet.searchParams.get('xs').slice('urn:btpk:'.length),
       salt: magnet.searchParams.get('s') || '', magnet: uri,
-    }, signal);
+    }, signal, {first: true});
     signal.throwIfAborted();
     const target = await this.wasm({op: 'source_preview_target', uri, record});
     signal.throwIfAborted();

@@ -268,6 +268,16 @@ fn run(b: &mut LibtorrentBackend, q: &Value) -> Result<Value> {
             )?;
             Ok(json!({"request":id.0}))
         }
+        "enable_bridge" => {
+            let tracker = q["tracker"].as_str().ok_or("Missing WSS tracker")?;
+            b.configure_webtorrent(&[tracker.into()], "")?;
+            b.configure_bridge(Some(q["write"].as_bool().unwrap_or(false)))?;
+            Ok(json!(true))
+        }
+        "disable_bridge" => {
+            b.configure_bridge(None)?;
+            Ok(json!(true))
+        }
         "checkpoint" => {
             b.checkpoint()?;
             Ok(json!(true))
@@ -323,7 +333,12 @@ fn main() -> Result<()> {
     let mut backend = if args.get(4).is_some_and(|s| s == "ipv6") {
         LibtorrentBackend::new_isolated_ipv6(state, port, bootstrap)?
     } else {
-        LibtorrentBackend::new(state, port, bootstrap, true)?
+        LibtorrentBackend::new(
+            state,
+            port,
+            bootstrap,
+            args.get(4).is_none_or(|s| s != "mainline"),
+        )?
     };
     let mut pubsub = UdpPubSub::bind(
         Bind {

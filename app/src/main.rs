@@ -352,7 +352,9 @@ fn default_store() -> Store {
         version: 4,
         settings: Settings {
             browser_gateways: vec![],
+            browser_dht_mode: None,
             dht_gateway: dht_gateway::Config::default(),
+            dht_bridge: Default::default(),
             download_dir: "user/downloads".into(),
             peer_port: 6881,
             seed_by_default: true,
@@ -453,6 +455,7 @@ impl Engine {
             &store.settings.webtorrent_trackers,
             &store.settings.webtorrent_stun_server,
         )?;
+        native.configure_bridge(store.settings.dht_bridge.publication_permission())?;
         let view = Snapshot {
             initial_post: post_state::load(&dir)?.initial_post,
             application_version: env!("CARGO_PKG_VERSION"),
@@ -906,6 +909,18 @@ impl Engine {
                     &settings.webtorrent_trackers,
                     &settings.webtorrent_stun_server,
                 )?;
+                if let Err(error) = self
+                    .native
+                    .configure_bridge(settings.dht_bridge.publication_permission())
+                {
+                    self.native.configure_webtorrent(
+                        &previous.webtorrent_trackers,
+                        &previous.webtorrent_stun_server,
+                    )?;
+                    self.native
+                        .configure_bridge(previous.dht_bridge.publication_permission())?;
+                    return Err(error.into());
+                }
                 self.store.settings = settings;
                 // Settings do not change transfer manifests. Commit their one
                 // registry before replacing the live gateway listener.
@@ -914,6 +929,9 @@ impl Engine {
                     self.native.configure_webtorrent(
                         &self.store.settings.webtorrent_trackers,
                         &self.store.settings.webtorrent_stun_server,
+                    )?;
+                    self.native.configure_bridge(
+                        self.store.settings.dht_bridge.publication_permission(),
                     )?;
                     return Err(error);
                 }

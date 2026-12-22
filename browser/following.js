@@ -10,7 +10,12 @@ export class Following {
  }
  async perform(a){const {storage,transfers,network}=this.app;
   try{switch(a.type){
-   case 'lookup':{const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet});}catch(e){error=String(e.message||e);}
+   case 'lookup':{const magnet='magnet:?xs=urn:btpk:'+a.key+(a.salt?'&s='+a.salt:'');let record=null,error;try{record=await network.lookup({...a,magnet},undefined,a.renewal?undefined:{onRecord:async record=>{
+     if(this.stopped)return;
+     await this.call({op:'lookup_observation',work:a.work,record});
+     await this.pump();
+     this.app.changed();
+    }});}catch(e){error=String(e.message||e);}
     await this.call({op:'lookup',work:a.work,renewal:a.renewal||false,record,error});break;}
    case 'renew':{try{const magnet='magnet:?xs=urn:btpk:'+hex(a.record.key)+(a.record.salt.length?'&s='+hex(a.record.salt):'');const result=await network.put(a.record,magnet);await this.call({op:'renewed',work:a.work,target:result.target,acks:result.acknowledged_nodes});}catch(error){await this.call({op:'renewed',work:a.work,error:String(error.message||error)});}break;}
    case 'stage':{

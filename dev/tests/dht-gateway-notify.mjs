@@ -36,9 +36,8 @@ try {
     // behind that renewal; its completed lookup is the barrier before seq 2
     // exists. No refresh is issued during the live-update measurement below.
     for(const app of [gateway,receiver]){
-        // The snapshot endpoint is cached. This read command publishes the
-        // engine's current view, including the renewal lookup preceding its PUT.
-        await app.command({type:'news_page',offset:0,hide_read:false});
+        const snapshotTime=(await app.api()).post_time_ms;
+        await wait(async()=>(await app.api()).post_time_ms>snapshotTime,'fresh snapshot after the renewal PUT');
         const before=(await post(app)).last_checked_ms;
         await app.command({type:'refresh_post',id:fx.postId});
         await wait(async()=>{const p=await post(app);return p?.last_checked_ms>before&&p.sequence==='1'&&!p.error;},'setup lookup completes after the initial renewal');

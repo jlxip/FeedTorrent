@@ -170,7 +170,7 @@ test('Web reset removes owned data, preserves neighbors, rejects another owner a
   await page.goto(base+'/sub/?old=1#/library');await ready(page);
   await page.evaluate(async({preferences,base})=>{
    const service=(window as any).feedtorrentServices,exec=(kind:string,command:any)=>service.execute({kind,command});
-   const state=await exec('snapshot',undefined);await exec('command',{type:'configure',settings:{...state.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}});
+   const state=await exec('snapshot',undefined);await exec('command',{type:'configure',settings:{...state.settings,browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}});
    const password='reset test password';await exec('publishing',{action:'create_key',password,confirmation:password});await exec('publishing',{action:'create_post',title:'Erase this post'});
    const {id}=await exec('creation',{action:'create_draft'}),draft=await exec('creation',{action:'get_draft',id});
    const task=await service.execute({kind:'import_start',owner:{kind:'creation',id},page:draft.draft.root,revision:draft.revision,files:[{path:['erase.bin'],size:3}]});
@@ -222,7 +222,7 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
   await page.goto(base+'/sub/empty');
   await page.evaluate(async base=>{
    const {BrowserApp}=await import('./browser/runtime.js' as string),{registerFullReset}=await import('./browser/reset.js' as string);const app=(window as any).testApp=new BrowserApp();registerFullReset(app,(e:any)=>{(window as any).resetError=String(e);});await app.start();
-   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
+   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
    const password='active reset password';await app.execute({kind:'publishing',command:{action:'create_key',password,confirmation:password}});const post=await app.execute({kind:'publishing',command:{action:'create_post',title:'Active publication'}});(window as any).resetPost=post.id;
    const draft=await app.execute({kind:'publishing',command:{action:'get_post',id:post.id}});draft.draft.pages[0].body='# Active publication';const saved=await app.execute({kind:'publishing',command:{action:'save_draft',id:post.id,revision:draft.revision,draft:draft.draft}});(window as any).resetRevision=saved.revision;
    const {id}=await app.execute({kind:'creation',command:{action:'create_draft'}}),d=await app.execute({kind:'creation',command:{action:'get_draft',id}}),task=await app.execute({kind:'import_start',owner:{kind:'creation',id},page:d.draft.root,revision:d.revision,files:[{path:['active.bin'],size:3*1024*1024}]});

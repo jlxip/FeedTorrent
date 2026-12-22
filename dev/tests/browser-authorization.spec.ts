@@ -1,15 +1,14 @@
-import {test,expect,chromium,firefox,webkit} from '@playwright/test';
+import {test,expect,webkit,type Browser,type BrowserContext} from '@playwright/test';
 import {createServer} from 'node:http';
 import {readFile,rm} from 'node:fs/promises';
 import {join,resolve,extname,sep} from 'node:path';
 import {temporary} from './helpers.mjs';
-import {firefoxOptions} from './firefox.mjs';
 import {identity,signedRecord} from './client-fixture.mjs';
 import {checkSignature} from './dht-gateway-fixture.mjs';
 import {createHash} from 'node:crypto';
 import bencode from 'bencode';
 const hash='42'.repeat(20),pointer=signedRecord(hash,1);
-async function fixture(browserName:string){
+async function fixture(browser:Browser){
  const root=await temporary(),assets=resolve('dist/browser'),sockets=new Set<any>();let currentPointer=pointer;
  const server=createServer(async(req,res)=>{try{
   const path=new URL(req.url!,'http://localhost').pathname;
@@ -19,15 +18,31 @@ async function fixture(browserName:string){
   res.setHeader('Content-Type',({'.html':'text/html','.js':'text/javascript','.wasm':'application/wasm','.css':'text/css'} as any)[extname(file)]||'application/octet-stream');res.end(await readFile(file));
  }catch{res.writeHead(404);res.end();}});
  server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+(server.address() as any).port;
- let context:any;
- try{context=await ({chromium,firefox,webkit} as any)[browserName].launchPersistentContext(join(root,'profile'),{headless:true,...(browserName==='chromium'?{channel:'chrome'}:browserName==='firefox'?firefoxOptions():{})});}
- catch(error){for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});throw error;}
- await context.route('**/*',async(route:any)=>{if(!route.request().url().startsWith(base+'/')&&!route.request().url().startsWith('blob:'))await route.abort();else await route.continue();});
- return {base,context,page:context.pages()[0],setPointer(value:any){currentPointer=value;},async close(){await context.close();for(const s of sockets)s.destroy();await new Promise<void>(r=>server.close(()=>r()));await rm(root,{recursive:true,force:true});}};
+ let context:BrowserContext|undefined;
+ async function close(){
+  try{await context?.close();}
+  finally{
+   for(const socket of sockets)socket.destroy();
+   await new Promise<void>(r=>server.close(()=>r()));
+   await rm(root,{recursive:true,force:true});
+  }
+ }
+ try{
+  context=browser.browserType()===webkit
+   ?await webkit.launchPersistentContext(join(root,'profile'),{headless:true})
+   :await browser.newContext();
+  await context.route('**/*',async route=>{
+   const url=route.request().url();
+   if(url.startsWith(base+'/')||url.startsWith('blob:'))await route.continue();
+   else await route.abort();
+  });
+  const page=context.pages()[0]??await context.newPage();
+  return {base,context,page,setPointer(value:any){currentPointer=value;},close};
+ }catch(error){await close();throw error;}
 }
 
-test('Web Open, pending approval, Download once and Follow reuse verified metadata',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web Open, pending approval, Download once and Follow reuse verified metadata',async({browser})=>{
+ const f=await fixture(browser);
  try{
   const info={name:'Large catalog',files:[{path:['model.bin'],length:9*1048576,sha1:Buffer.alloc(20,1)}],
     'piece length':1048576,pieces:Buffer.alloc(9*20,2),bep49:{}};
@@ -42,7 +57,8 @@ test('Web Open, pending approval, Download once and Follow reuse verified metada
    const sources:string[]=[],phases:string[]=[];
    try{
     await app.start({deferBackground:true});
-    app.domain.settings={...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''};
+    await app.command({type:'configure',settings:{...app.domain.settings,
+     browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}});
     let lookups=0;
     const lookup=app.network.lookup.bind(app.network);
     app.network.lookup=(...args:any[])=>{if(args[0].key!==identity.key)return null;lookups++;return lookup(...args);};
@@ -103,8 +119,8 @@ test('Web Open, pending approval, Download once and Follow reuse verified metada
  }finally{await f.close();}
 });
 
-test('Web recovery lets other posts progress while peers or metadata are missing',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web recovery lets other posts progress while peers or metadata are missing',async({browser})=>{
+ const f=await fixture(browser);
  try{
   await f.page.goto(f.base+'/empty');
   const result=await f.page.evaluate(async()=>{
@@ -143,8 +159,8 @@ test('Web recovery lets other posts progress while peers or metadata are missing
  }finally{await f.close();}
 });
 
-test('Web transfer permission and payload release are independent of metadata',async({browserName})=>{
- const f=await fixture(browserName);try{await f.page.goto(f.base+'/empty');const result=await f.page.evaluate(async()=>{
+test('Web transfer permission and payload release are independent of metadata',async({browser})=>{
+ const f=await fixture(browser);try{await f.page.goto(f.base+'/empty');const result=await f.page.evaluate(async()=>{
   const {Transfers}=await import('./browser/transfers.js' as string),engine:any=Object.create(Transfers.prototype);engine.live=new Map();engine.pendingPaused=new Map();engine.authorizations={};engine.closed=false;
   const record:any={id:'a'.repeat(40),active:true,payload_enabled:false,permission:'policy',owners:[],warning:'Tracker unavailable'};
   const before=engine.view(record);engine.authorizations[record.id]='not_requested';const unsolicited=engine.view(record);engine.authorizations[record.id]='required';const unknown=engine.view(record);
@@ -163,8 +179,8 @@ test('Web transfer permission and payload release are independent of metadata',a
  }finally{await f.close();}
 });
 
-test('Web approval commits and selects once, deletion never checks the discarded pieces',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web approval commits and selects once, deletion never checks the discarded pieces',async({browser})=>{
+ const f=await fixture(browser);
  try{
   await f.page.goto(f.base+'/empty');
   const result=await f.page.evaluate(async()=>{
@@ -188,8 +204,8 @@ test('Web approval commits and selects once, deletion never checks the discarded
  }finally{await f.close();}
 });
 
-test('Web cached reads reuse the file layout, verify pieces again and omit derived records on disk',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web cached reads reuse the file layout, verify pieces again and omit derived records on disk',async({browser})=>{
+ const f=await fixture(browser);
  try{
   const payload=Buffer.from('cached file');
   const info={name:'tiny.bin',length:payload.length,'piece length':16384,pieces:createHash('sha1').update(payload).digest()};
@@ -231,8 +247,8 @@ test('Web cached reads reuse the file layout, verify pieces again and omit deriv
  }finally{await f.close();}
 });
 
-test('Web metadata reads use bytes directly and verify every intersecting piece of a paused file',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web metadata reads use bytes directly and verify every intersecting piece of a paused file',async({browser})=>{
+ const f=await fixture(browser);
  try{
   const piece=16384,start=13,length=2*piece+37;
   const payload=Buffer.from(Array.from({length:start+length+11},(_,i)=>(i*31+17)&255));
@@ -278,10 +294,10 @@ test('Web metadata reads use bytes directly and verify every intersecting piece 
  }finally{await f.close();}
 });
 
-test('Web signed post waits for metadata without requesting approval, including after reload',async({browserName})=>{
- const f=await fixture(browserName),{page,base}=f;try{
+test('Web signed post waits for metadata without requesting approval, including after reload',async({browser})=>{
+ const f=await fixture(browser),{page,base}=f;try{
   await page.goto(base);await expect(page.locator('#open-button')).toBeEnabled();
-  const id=await page.evaluate(async({base,identity})=>{const service=(window as any).feedtorrentServices,s=await service.execute({kind:'snapshot'});await service.execute({kind:'command',command:{type:'configure',settings:{...s.settings,browser_gateways:[base],webtorrent_trackers:[base.replace('http:','ws:')+'/unavailable'],webtorrent_stun_server:''}}});return (await service.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Genesis fixture',mode:'current_catalog',automatic_limit:8*1048576}}})).id;},{base,identity});
+  const id=await page.evaluate(async({base,identity})=>{const service=(window as any).feedtorrentServices,s=await service.execute({kind:'snapshot'});await service.execute({kind:'command',command:{type:'configure',settings:{...s.settings,browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[base.replace('http:','ws:')+'/unavailable'],webtorrent_stun_server:''}}});return (await service.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Genesis fixture',mode:'current_catalog',automatic_limit:8*1048576}}})).id;},{base,identity});
   const count=page.locator('#new-count'),row=page.locator(`#news-list [data-post="${id}"]`);
   await expect(count).toHaveText('1');
   await page.locator('#new-nav').click();
@@ -307,8 +323,8 @@ test('Web signed post waits for metadata without requesting approval, including 
  }finally{await f.close();}
 });
 
-test('Web v2 permission migration commits atomically and preserves namespace, bytes, keys and drafts',async({browserName})=>{
- const f=await fixture(browserName),{page,context,base}=f;try{
+test('Web v2 permission migration commits atomically and preserves namespace, bytes, keys and drafts',async({browser})=>{
+ const f=await fixture(browser),{page,context,base}=f;try{
   await page.goto(base+'/empty');
   const original=await page.evaluate(async()=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=new BrowserApp();await app.start();
    const password='authorization migration';await app.execute({kind:'publishing',command:{action:'create_key',password,confirmation:password}});await app.execute({kind:'publishing',command:{action:'create_post',title:'Keep this draft'}});await app.close();
@@ -326,12 +342,12 @@ test('Web v2 permission migration commits atomically and preserves namespace, by
 });
 
 
-test('Web invalid post metadata reports Error without releasing its payload',async({browserName})=>{
- const f=await fixture(browserName);try{
+test('Web invalid post metadata reports Error without releasing its payload',async({browser})=>{
+ const f=await fixture(browser);try{
   const info={length:3,name:'invalid-post','piece length':16384,pieces:createHash('sha1').update('abc').digest()},metainfo=Array.from(bencode.encode({info})),id=createHash('sha1').update(bencode.encode(info)).digest('hex');f.setPointer(signedRecord(id,1));
   await f.page.goto(f.base+'/empty');
   await f.page.evaluate(async({base,identity,metainfo})=>{const {BrowserApp}=await import('./browser/runtime.js' as string),app=(window as any).testApp=new BrowserApp();await app.start();
-   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
+   await app.execute({kind:'command',command:{type:'configure',settings:{...app.domain.settings,browser_dht_mode:'manual',browser_gateways:[base],webtorrent_trackers:[],webtorrent_stun_server:''}}});
    // Supply the exact received metainfo at the transport boundary; validation stays real.
    const add=app.transfers.add.bind(app.transfers);app.transfers.add=(_input:any,options:any)=>add(new Uint8Array(metainfo),options);
    await app.execute({kind:'command',command:{type:'follow_post',uri:'magnet:?xs=urn:btpk:'+identity.key+'&s='+identity.salt,config:{name:'Invalid post fixture',mode:'current_catalog',automatic_limit:8*1048576}}});
@@ -343,8 +359,8 @@ test('Web invalid post metadata reports Error without releasing its payload',asy
  }finally{await f.close();}
 });
 
-test('Web moves v3 metainfo to OPFS atomically and reads only on use', async ({browserName}) => {
- const f=await fixture(browserName),{page,context,base}=f;
+test('Web moves v3 metainfo to OPFS atomically and reads only on use', async ({browser}) => {
+ const f=await fixture(browser),{page,context,base}=f;
  const info={length:1,name:'x','piece length':16384,pieces:Buffer.alloc(20,7)};
  const bytes=Array.from(bencode.encode({info}));
  const infohash=createHash('sha1').update(bencode.encode(info)).digest('hex');
@@ -431,8 +447,8 @@ test('Web moves v3 metainfo to OPFS atomically and reads only on use', async ({b
 });
 
 
-test('Web colors local catalog references from WASM and Library state', async ({browserName}) => {
-  const f = await fixture(browserName);
+test('Web colors local catalog references from WASM and Library state', async ({browser}) => {
+  const f = await fixture(browser);
   try {
     const sha = (bytes: Uint8Array) => createHash('sha1').update(bytes).digest();
     const childData = Buffer.from('Model payload');
@@ -482,8 +498,8 @@ test('Web colors local catalog references from WASM and Library state', async ({
   }
 });
 
-test('Web My profile publishes without a salt and recovers the signed pointer after local deletion',async({browserName})=>{
- const f=await fixture(browserName);
+test('Web My profile publishes without a salt and recovers the signed pointer after local deletion',async({browser})=>{
+ const f=await fixture(browser);
  const password='Web profile fixture password';
  try{
   await f.page.goto(f.base+'/#/library');
@@ -491,7 +507,7 @@ test('Web My profile publishes without a salt and recovers the signed pointer af
   const call=(kind:string,command?:object)=>f.page.evaluate(({kind,command})=>
     (window as any).feedtorrentServices.execute({kind,command}),{kind,command});
   const snapshot=await call('snapshot');
-  await call('command',{type:'configure',settings:{...snapshot.settings,browser_gateways:[f.base],webtorrent_trackers:[]}});
+  await call('command',{type:'configure',settings:{...snapshot.settings,browser_dht_mode:'manual',browser_gateways:[f.base],webtorrent_trackers:[]}});
   await call('publishing',{action:'create_key',password,confirmation:password});
   const key=(await call('snapshot')).publishing.public_key;
   const id=createHash('sha1').update(Buffer.from(key,'hex')).digest('hex');

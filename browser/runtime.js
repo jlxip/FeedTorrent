@@ -4,6 +4,7 @@ import {Transfers} from './transfers.js';
 import {Restorations} from './restoration.js';
 import {Following} from './following.js';
 import {Network} from './network.js';
+import {PublicationVerification} from './publication-verification.js';
 import {PostReading} from './post-read.js';
 import {SourcePreviews} from './source-preview.js';
 import {backup,readBackup} from './backup.js';
@@ -30,11 +31,11 @@ export class BrowserApp {
    const loaded=await this.storage.wasm({op:'app_load',checkpoint:this.data.application||null,legacy:saved?.version===1?saved:null,transfers,now:Date.now(),elapsed:Math.floor(performance.now())});
    const dirty=!this.data.checkpoint||await this.storage.wasm({op:'dirty'});
    const checkpoint=dirty?await this.storage.wasm({op:'checkpoint'}):this.data.checkpoint;
-   const next={version:4,application:loaded.checkpoint??this.data.application,checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,initial_post:this.data.initial_post||null};
+   const next={version:4,application:loaded.checkpoint??this.data.application,checkpoint,transfers:this.data.transfers,retained:this.data.retained,storage_namespace:this.data.storage_namespace,publication_checks:this.data.publication_checks||{},initial_post:this.data.initial_post||null};
    if(compact||saved?.version!==4||!saved.storage_namespace||!saved.retained||loaded.checkpoint!==null||checkpoint!==saved.checkpoint)
     await this.storage.call({op:'save',state:next});
    this.data=next;
-   await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);
+   await this.refreshDomain();this.network=new Network(this.storage,()=>this.domain.settings);this.verification=new PublicationVerification(this);
    this.reading=new PostReading(this.storage,this.network,()=>this.domain.settings);
    this.previews=new SourcePreviews(this.storage,()=>this.domain.settings,this.reading);
    this.transfers=new Transfers(this.storage,this.data.transfers,()=>this.domain.settings,()=>this.save(),()=>this.changed(),this.data.retained,options=>this.reserveSource(options),id=>this.reading.metainfo(id));this.following=new Following(this);this.restorations=new Restorations(this);
@@ -46,24 +47,28 @@ export class BrowserApp {
  startBackground(){
    if(this.closed||this.timer)return;
    this.transfers.openActive();
-   this.recover=()=>{if(document.visibilityState==='visible'){this.transfers.openActive();void this.tick();}};
+   this.recover=()=>{if(document.visibilityState==='visible'){this.transfers.openActive();this.verification.recover();void this.tick();}};
    addEventListener('online',this.recover);addEventListener('pageshow',this.recover);document.addEventListener('visibilitychange',this.recover);this.timer=setInterval(()=>void this.tick(),1000);
    this.restorations.pump();void this.following.pump();void this.pumpPublications().catch(error=>this.warning(error));void this.collect();
  }
  transferViews(){return this.transfers?Object.values(this.data.transfers).map(r=>this.transfers.view(r)):[];}
  async refreshDomain(){this.domain=await this.storage.wasm({op:'app_view',transfers:this.transferViews()});return this.domain;}
  serializeCore(work){const result=this.coreCommands.catch(()=>{}).then(work);this.coreCommands=result.then(()=>{},()=>{});return result;}
- async persistCandidate(candidate){let committed;
-  this.saving=this.saving.catch(()=>{}).then(async()=>{await this.storage.call({op:'save',state:{...this.data,application:candidate.checkpoint}});this.data.application=candidate.checkpoint;committed=await this.storage.wasm({op:'app_commit',token:candidate.token});});
+ async persistCandidate(candidate,accept){let committed;
+  this.saving=this.saving.catch(()=>{}).then(async()=>{const previous=accept?structuredClone(this.data.publication_checks):null;
+   accept?.();
+   try{await this.storage.call({op:'save',state:{...this.data,application:candidate.checkpoint}});}
+   catch(error){if(previous)this.data.publication_checks=previous;throw error;}
+   this.data.application=candidate.checkpoint;committed=await this.storage.wasm({op:'app_commit',token:candidate.token});});
   try{await this.saving;}catch(error){await this.storage.wasm({op:'app_rollback',token:candidate.token});this.warning(error);throw error;}
   await this.refreshDomain();return committed.effects;
  }
- async transition(request,extra={}){const previous=this.domain?.settings;const candidate=await this.storage.wasm({op:'app_prepare',request,...extra,now:Date.now(),running:[...this.jobs.keys()],creating:this.creating.size});if(candidate.read_only)return candidate.reply;const effects=await this.persistCandidate(candidate);
+ async transition(request,{accept,...extra}={}){const previous=this.domain?.settings;const candidate=await this.storage.wasm({op:'app_prepare',request,...extra,now:Date.now(),running:[...this.jobs.keys()],creating:this.creating.size});if(candidate.read_only)return candidate.reply;const effects=await this.persistCandidate(candidate,accept);
   for(const effect of effects){switch(effect.type){
    case 'create_torrent':{const d=effect.draft,task={operation:d.operation,canceled:false};this.creating.set(d.id,task);task.promise=this.createTorrent(d,task);break;}
    case 'cancel_creation':{const task=this.creating.get(effect.id);if(task)task.canceled=true;break;}
    case 'unfollow':{const state=await this.storage.wasm({op:'state'});if(state.posts.some(p=>p.id===effect.id))await this.following.call({op:'unfollow',id:effect.id});await this.following.flush();break;}
-   case 'configure':await this.transfers.configure(previous);break;
+   case 'configure':this.network.configure(previous);await this.transfers.configure(previous);break;
   }}this.changed();return candidate.reply;
  }
  core(request,extra){return this.serializeCore(()=>this.transition(request,extra));}
@@ -84,8 +89,8 @@ export class BrowserApp {
  warningOnce(error){this.lastWarning=String(error.message||error);for(const stream of this.streams)stream.onerror?.(new Event('error'));}
  async emit(){const snapshot=await this.snapshot();for(const stream of this.streams)stream.dispatchEvent(new MessageEvent('snapshot',{data:JSON.stringify(snapshot)}));}
  events(){if(this.closed)throw Error('FeedTorrent is closed');const target=new EventTarget();target.onerror=null;target.close=()=>this.streams.delete(target);this.streams.add(target);return target;}
- async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
- async snapshot(){await this.following.refreshAuthorizations();const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
+ async tick(){if(this.ticking||this.closed)return;this.ticking=true;try{await this.following.tick();await this.reconcile();await this.pumpPublications();this.verification.tick();this.restorations.pump();await this.collect();await this.emit();}catch(e){this.warning(e);}finally{this.ticking=false;}}
+ async snapshot(){await this.following.refreshAuthorizations();const posts=await this.storage.wasm({op:'state'}),domain=await this.refreshDomain();return {...posts,...domain,publishing:{...domain.publishing,posts:domain.publishing.posts.map(post=>this.publicationStatus(post))},initial_post:this.data.initial_post||null,engine:'WebTorrent / Rust WASM',dht_gateway:{running:false,listen:'',error:''},dht_nodes:0,listen_port:0,warning:this.lastWarning,ready:!this.closed,post_error:'',post_time_ms:Math.floor(performance.now())};}
  async resources(query){
   const data={},transfers=this.transferViews();
   let candidate;
@@ -184,8 +189,12 @@ export class BrowserApp {
   default:throw Error('Unsupported browser command: '+c.type);
   }await f.pump();await this.save();await this.reconcile();return {ok:true};
  }
+ publicationStatus(post){
+  const verification=post&&this.verification.status(post);
+  return verification?{...post,verification}:post;
+ }
  async publishing(command){switch(command.action){
-  case 'get_post':return (await this.resources({type:'own_post',id:command.id})).post;
+  case 'get_post':return this.publicationStatus((await this.resources({type:'own_post',id:command.id})).post);
   case 'inspect_entry':{
    const {draft}=await this.storage.wasm({op:'app_draft',owner_kind:'own',id:command.id});
    const entry=draft.pages.find(p=>p.id===command.page)?.entries.find(e=>e.kind==='stored_torrent'&&e.data.infohash===command.infohash&&(!command.sha256||e.data.sha256===command.sha256));
@@ -229,14 +238,23 @@ export class BrowserApp {
    }else if(job.recovery_assets){for(const pack of [...job.recovery_assets.linked,...job.recovery_assets.catalogs])await this.transfers.seed(pack,'own:'+id,operation);}
    if(job.signed){for(const page of Object.values(job.pages)){const record=this.transfers.record(page.hash);if(!record.metainfo||(await this.transfers.cached(record)).some(file=>!file.ready))throw Error('Published files are not downloaded and verified');}}
    // A paused or evicted published package must not be announced as locally available.
-   await this.publicationEvent('phase',id,operation,{phase:'Publishing'});if(this.closed)return;const fresh=await this.network.lookup({key,salt,magnet:job.magnet});external=fresh;await this.storage.wasm({op:'app_job',id,operation,remote:fresh});
-   if(this.closed)return;const acknowledgement=await this.network.put(record,job.magnet);if(this.closed)return;await this.publicationEvent('finished',id,operation,{acknowledgements:acknowledgement.acknowledged_nodes,error:null});
+   await this.publicationEvent('phase',id,operation,{phase:'Publishing'});
+   if(this.closed)return;
+   const fresh=await this.verification.freshLookup(id,record,job.magnet);
+   external=fresh;
+   await this.storage.wasm({op:'app_job',id,operation,remote:fresh});
+   if(this.closed)return;
+   const receipt=await this.verification.publish(id,record,job.magnet,operation,fresh);
+   if(this.closed)return;
+   await this.core({kind:'event',event:{type:'finished',id,operation,acknowledgements:receipt.acknowledged_nodes,
+    observed:receipt.observed,error:null}}, {accept:()=>this.verification.accept(id,receipt)});
+   this.verification.tick();
   }catch(error){
    if(this.closed)return;
    try{
     const credentials=await this.storage.wasm({op:'app_has_credentials',operation});
     const message=String(error.message||error);
-    const revision=message.startsWith('External revision differs')?external:null;
+    const revision=message.startsWith('External revision differs')?(error.external||external):null;
     await this.publicationEvent('finished',id,operation,{error:message,transient:!!error.transient,credentials,external:revision});
    }catch{/* A superseded operation cannot commit a late result. */}
   }
@@ -298,11 +316,11 @@ export class BrowserApp {
  async storageStatus(){return navigator.storage.estimate();}
  close({retainOwner=false}={}){this.retainOwner||=retainOwner;if(this.closing)return this.closing;this.closed=true;
   // Fence the Worker before awaiting any producer. Its close message drains prior I/O.
-  const storage=this.storage.close();storage.catch(()=>{});this.network?.close();this.previews?.close();this.reading?.close();if(this.following)this.following.stopped=true;
+  const storage=this.storage.close();storage.catch(()=>{});this.verification?.close();this.network?.close();this.previews?.close();this.reading?.close();if(this.following)this.following.stopped=true;
   this.closing=(async()=>{try{
    await this.starting?.catch(()=>{});
    clearInterval(this.timer);clearTimeout(this.emitTimer);removeEventListener('online',this.recover);removeEventListener('pageshow',this.recover);document.removeEventListener('visibilitychange',this.recover);this.streams.clear();
-   if(this.following)this.following.stopped=true;this.network?.close();for(const task of this.imports.values())task.cancelled=true;this.imports.clear();for(const task of this.creating.values())task.canceled=true;
+   if(this.following)this.following.stopped=true;this.verification?.close();this.network?.close();for(const task of this.imports.values())task.cancelled=true;this.imports.clear();for(const task of this.creating.values())task.canceled=true;
    await Promise.all([this.previews?.close(),this.transfers?.close(),this.reading?.close()]);
    await Promise.allSettled([...this.creating.values()].map(task=>task.promise));await Promise.allSettled([...this.jobs.values(),...this.restorations?.running.values()||[]]);
    await this.commands.catch(()=>{});await this.coreCommands.catch(()=>{});await this.saving.catch(()=>{});await storage;

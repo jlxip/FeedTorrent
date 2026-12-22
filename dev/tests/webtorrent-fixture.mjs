@@ -48,7 +48,7 @@ export function completeNodeIce(peer){
   return peer;
 }
 
-export async function signaling(root,{ipv4Only=false,candidateAddress}={}) {
+export async function signaling(root,{ipv4Only=false,candidateAddress,appOrigin=false}={}) {
   if(candidateAddress!==undefined&&isIP(candidateAddress)!==4)throw Error('Candidate address must be IPv4');
   await mkdir(root,{recursive:true});
   const ca=join(root,'ca.pem'),key=join(root,'server.key'),cert=join(root,'server.pem');
@@ -63,7 +63,7 @@ export async function signaling(root,{ipv4Only=false,candidateAddress}={}) {
   const bundle=await readFile('dev/node_modules/webtorrent/dist/webtorrent.min.js');
   const server=createServer({key:await readFile(key),cert:await readFile(cert)},(req,res)=>{
     res.setHeader('Content-Type',req.url==='/webtorrent.js'?'text/javascript':'text/html');
-    res.end(req.url==='/webtorrent.js'?bundle:'<!doctype html><title>WebRTC interoperability fixture</title><script>Object.defineProperty(Object.getPrototypeOf(navigator.storage),"getDirectory",{value:undefined});</script><script type="module">import WebTorrent from "/webtorrent.js";window.WebTorrent=WebTorrent;</script>');
+    res.end(req.url==='/webtorrent.js'?bundle:appOrigin?'<!doctype html>':'<!doctype html><title>WebRTC interoperability fixture</title><script>Object.defineProperty(Object.getPrototypeOf(navigator.storage),"getDirectory",{value:undefined});</script><script type="module">import WebTorrent from "/webtorrent.js";window.WebTorrent=WebTorrent;</script>');
   });
   const sockets=new Set(),announces=[],deliveries=[],tlsErrors=[];
   server.on('tlsClientError',error=>tlsErrors.push(error.message));
