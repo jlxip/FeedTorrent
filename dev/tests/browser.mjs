@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { keysWithoutPosts } from './ownership-fixture.mjs';
+import { keysWithoutPosts, legacyKeys } from './ownership-fixture.mjs';
 import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
 import { localIceAddress } from './ice-address.mjs';
@@ -360,7 +360,7 @@ async function open(context) {
   await page.locator('#open-button:enabled').waitFor();
   return page;
 }
-async function configure(page) {
+async function configure(page, trackers = [signal]) {
   const s = await snapshot(page);
   await call(page, 'commands', {
     type: 'configure',
@@ -368,7 +368,7 @@ async function configure(page) {
       ...s.settings,
       browser_dht_mode: 'manual',
       browser_gateways: [base],
-      webtorrent_trackers: [signal],
+      webtorrent_trackers: trackers,
       webtorrent_stun_server: stunServer,
     },
   });
@@ -730,6 +730,12 @@ try {
       assert.equal(await page.locator('#post-mode').isVisible(), false);
       await page.locator('#settings-open').click();
       assert.equal(await page.locator('#download-dir').isVisible(), false);
+      assert.equal(await page.locator('#storage-settings').isVisible(), false);
+      assert.equal(await page.locator('#own-export-full').evaluate((node) => node.hidden), true);
+      assert.equal(
+        await page.locator('#own-import-password').evaluate((node) => node.required),
+        true,
+      );
       await page.locator('#browser-dht-mode').selectOption('manual');
       assert.equal(await page.locator('#browser-gateways').isVisible(), true);
       await page.locator('#browser-gateways').fill(base);
@@ -991,6 +997,7 @@ try {
         const r = await window.browserTestRequest('./api/publishing/backup?full=false');
         return Array.from(new Uint8Array(await r.arrayBuffer()));
       });
+      assert.deepEqual(pack.slice(0, 4), [0x50, 0x4b, 3, 4]);
       if (process.env.FEEDTORRENT_BROWSER_EXTENDED === '1') {
         const loaded = await call(page, 'publishing', { action: 'get_post', id: post.id });
         loaded.draft.pages[0].body += '\n\nUpdated version';
@@ -1149,6 +1156,11 @@ try {
           const omitted = await open(omittedContext);
           await configure(omitted);
           await restoreTo(omitted, Array.from(keysWithoutPosts(pack)), password);
+          assert.equal(
+            (await snapshot(omitted)).publishing.public_key,
+            before.publishing.public_key,
+          );
+          await restoreTo(omitted, Array.from(legacyKeys(pack)), password);
           assert.equal((await snapshot(omitted)).publishing.posts.length, 0);
           await call(omitted, 'commands', {
             type: 'follow_post',
@@ -1468,41 +1480,56 @@ try {
             Boolean,
             'native tracker disconnected',
           );
-          const announceStart = tls.announces.length;
-          await call(other, 'commands', { type: 'add_torrent', data: metainfo });
-          await until(
-            () =>
-              tls.announces
-                .slice(announceStart)
-                .some(
-                  (a) =>
-                    a.hash === common.id && a.peer.startsWith('2d5757') && a.event === 'started',
-                ),
-            Boolean,
-            'fresh browser receiver registered',
-          );
-          native = await startApp(join(run, 'native'), [], { env: tls.env });
-          await complete(native, common.id);
-          const roundTrip = await until(
-            () => snapshot(other),
-            (v) => v.transfers.some((t) => t.id === common.id && t.progress === 1),
-            'native to browser',
-          );
-          const index = roundTrip.transfers
-              .find((t) => t.id === common.id)
-              .files.findIndex((f) => f.name.endsWith('common.bin')),
-            retrieved = other.waitForEvent('download');
-          await call(other, 'commands', { type: 'reveal', id: common.id, file: index });
-          assert.deepEqual(
-            new Uint8Array(await readFile(await (await retrieved).path())),
-            new Uint8Array(payload),
-          );
+          // The restored catalogs in the existing pages share their RTC slots with
+          // this torrent. Use an empty store so only the restarted seed can supply it.
+          const sinkContext = await browser.newContext({
+            acceptDownloads: true,
+            ignoreHTTPSErrors: true,
+          });
+          try {
+            const sink = await open(sinkContext);
+            await configure(sink, [tls.url]);
+            const announceStart = tls.announces.length;
+            await call(sink, 'commands', { type: 'add_torrent', data: metainfo });
+            await until(
+              () =>
+                tls.announces
+                  .slice(announceStart)
+                  .some(
+                    (a) =>
+                      a.hash === common.id &&
+                      a.peer.startsWith('2d5757') &&
+                      !browserPeers.has(a.peer) &&
+                      a.event === 'started',
+                  ),
+              Boolean,
+              'fresh browser receiver registered',
+            );
+            native = await startApp(join(run, 'native'), [], { env: tls.env });
+            await complete(native, common.id);
+            const roundTrip = await until(
+              () => snapshot(sink),
+              (v) => v.transfers.some((t) => t.id === common.id && t.progress === 1),
+              'native to browser',
+            );
+            const index = roundTrip.transfers
+                .find((t) => t.id === common.id)
+                .files.findIndex((f) => f.name.endsWith('common.bin')),
+              retrieved = sink.waitForEvent('download');
+            await call(sink, 'commands', { type: 'reveal', id: common.id, file: index });
+            assert.deepEqual(
+              new Uint8Array(await readFile(await (await retrieved).path())),
+              new Uint8Array(payload),
+            );
+          } finally {
+            await sinkContext.close();
+          }
           const imported = await fetch(native.url + '/api/publishing/import', {
             method: 'POST',
             headers: {
               Cookie: native.cookie,
               Origin: native.url,
-              'Content-Type': 'application/x-tar',
+              'Content-Type': 'application/zip',
               'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
             },
             body: new Uint8Array(pack),
@@ -1699,20 +1726,19 @@ try {
               async ({ pack, password, sequence, hash }) => {
                 const { Storage } = await import('./browser/rpc.js'),
                   { readBackup } = await import('./browser/backup.js');
-                const library = JSON.parse(
-                    await readBackup(new Blob([new Uint8Array(pack)])),
-                  ).library,
-                  storage = new Storage();
+                const storage = new Storage();
                 try {
                   await storage.call({ op: 'init' });
+                  const library = JSON.parse(
+                    await readBackup(new Blob([new Uint8Array(pack)]), storage),
+                  );
                   return await storage.wasm({
                     op: 'sign',
                     vault: library.vault,
                     password,
                     sequence,
                     hash,
-                    salt:
-                      new URL(Object.values(library.posts)[0].magnet).searchParams.get('s') || '',
+                    salt: new URL(library.posts[0].magnet).searchParams.get('s') || '',
                   });
                 } finally {
                   await storage.close();
@@ -2169,7 +2195,7 @@ try {
       if (process.env.FEEDTORRENT_BROWSER_EXTENDED === '1')
         await resetDuringDownload(browser, name);
       // Stop publisher before restoring the same identity into a separate origin store.
-      const exportPath = join(run, name + '-keys.tar');
+      const exportPath = join(run, name + '-keys.zip');
       await writeFile(exportPath, new Uint8Array(pack));
       await page.evaluate((id) => (location.hash = '#/own/' + id + '/read/1'), post.id);
       await page.locator('#own-preview').waitFor({ state: 'visible' });

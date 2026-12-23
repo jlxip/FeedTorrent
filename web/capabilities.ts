@@ -7,7 +7,7 @@ export function renderCapabilities(caps: Capabilities | undefined | null) {
       ?.closest<HTMLElement>('.field')
       ?.toggleAttribute('hidden', !visible);
   };
-  field('download-dir', caps.download_directory);
+  document.getElementById('storage-settings')!.hidden = !caps.download_directory;
   field('peer-port', caps.peer_port);
   field('seed-by-default', caps.seed_setting);
   for (const id of [
@@ -29,7 +29,9 @@ export function renderCapabilities(caps: Capabilities | undefined | null) {
   }
   for (const id of ['application-version', 'application-update'])
     if (!caps.application_update) document.getElementById(id)!.hidden = true;
-  document.getElementById('own-export-full')!.hidden = !caps.full_backup;
+  for (const id of ['own-export-full', 'own-author-help', 'own-import-hint'])
+    document.getElementById(id)!.hidden = !caps.full_backup;
+  (document.getElementById('own-import-password') as HTMLInputElement).required = !caps.full_backup;
   field('browser-dht-mode', caps.gateway_client);
   for (const id of ['browser-storage', 'browser-limits'])
     document.getElementById(id)!.hidden = !caps.gateway_client;

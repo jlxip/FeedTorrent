@@ -1,8 +1,16 @@
 import { evidencePath } from './runtime.mjs';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, readFile, appendFile, cp, rm, stat, readdir } from 'node:fs/promises';
+import {
+  mkdir,
+  writeFile,
+  readFile,
+  appendFile,
+  cp,
+  rename,
+  stat,
+  readdir,
+} from 'node:fs/promises';
 import { join, resolve, relative } from 'node:path';
-import { homedir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { temporary, startApp, cleanup, wait } from './helpers.mjs';
@@ -88,20 +96,38 @@ try {
       defaultData: true,
       env: { ...process.env, HOME: portableHome },
     });
-    assert.equal((await app.api()).settings.download_dir, 'user/downloads');
+    assert.equal((await app.api()).settings.download_dir, 'torrents');
+    await app.command({ type: 'add_magnet', uri: id });
+    await app.command({ type: 'pause', id });
     await app.stop();
     app = undefined;
     await stat(join(portable, 'user/transfers.json'));
-    await stat(join(portable, 'user/downloads'));
-    assert.deepEqual(await readdir(portable), ['user']);
+    await stat(join(portable, 'torrents', id));
+    assert.deepEqual((await readdir(portable)).sort(), ['torrents', 'user']);
+    const relocated = join(root, 'relocated');
+    await rename(portable, relocated);
+    app = await startApp(root, [], {
+      cwd: relocated,
+      defaultDownloads: true,
+      defaultData: true,
+      env: { ...process.env, HOME: portableHome },
+    });
+    const moved = await app.api();
+    assert.equal(moved.settings.download_dir, 'torrents');
+    assert.equal(moved.transfers.length, 1);
+    assert.equal(moved.transfers[0].save_path, join(relocated, 'torrents', id));
+    assert.equal(moved.transfers[0].active, false);
+    assert.equal(moved.transfers[0].pinned, true);
+    await app.stop();
+    app = undefined;
     assert.equal(await readFile(oldState, 'utf8'), 'old-state-must-stay-untouched');
-    pass('portable defaults write only under ./user and ignore old home state');
+    pass('portable user and torrents siblings move together and ignore old home state');
     const a = join(root, 'working a'),
       b = join(root, 'working b');
     await mkdir(a);
     await mkdir(b);
-    app = await startApp(root, [], { cwd: a, defaultDownloads: true });
-    assert.equal((await app.api()).settings.download_dir, 'user/downloads');
+    app = await startApp(root, ['--download-dir', 'torrents'], { cwd: a });
+    assert.equal((await app.api()).settings.download_dir, 'torrents');
     for (const uri of [
       id.toUpperCase(),
       base32.toLowerCase(),
@@ -128,7 +154,7 @@ try {
     assert.equal((await app.api()).transfers.length, 1);
     assert.equal((await app.api()).transfers[0].pinned, true);
     assert.equal(
-      await readFile(join(a, 'user/downloads', id + '.source'), 'utf8'),
+      await readFile(join(a, 'torrents', id + '.source'), 'utf8'),
       `magnet:?xt=urn:btih:${id}`,
     );
     await app.command({ type: 'pause', id });
@@ -141,19 +167,20 @@ try {
     await app.stop();
     app = await startApp(root, [], { cwd: b, defaultDownloads: true });
     let s = await app.api();
-    assert.equal(s.settings.download_dir, 'user/downloads');
-    assert.equal(s.transfers[0].save_path, join(a, 'user/downloads', id));
+    assert.equal(s.settings.download_dir, 'torrents');
+    assert.equal(s.transfers[0].save_path, join(a, 'torrents', id));
     assert.equal(s.transfers[0].active, false);
     assert.notEqual(s.transfers[0].state, 'Error');
     const second = '1'.repeat(40);
     await app.command({ type: 'add_magnet', uri: second });
     assert.equal(
       (await app.api()).transfers.find((t) => t.id === second).save_path,
-      join(b, 'user/downloads', second),
+      join(b, 'torrents', second),
     );
     await app.command({
       type: 'configure',
       settings: { download_dir: 'custom', peer_port: 0 },
+      move_existing: false,
     });
     assert.equal((await app.api()).settings.download_dir, 'custom');
     await app.stop();
@@ -167,28 +194,30 @@ try {
     pass(
       'raw hashes, Base32 duplicates, canonical persistence, two CWDs and relative CLI/settings',
     );
-    const legacy = join(root, 'legacy');
+    const legacy = join(root, 'legacy'),
+      legacyEnv = { ...process.env, HOME: portableHome };
     await mkdir(join(legacy, 'state'), { recursive: true });
     const original = {
       version: 1,
       settings: {
-        download_dir: join(homedir(), 'Downloads/FeedTorrent'),
+        download_dir: join(portableHome, 'Downloads/FeedTorrent'),
         peer_port: 0,
       },
       records: [],
     };
     await writeFile(join(legacy, 'state/transfers.json'), JSON.stringify(original));
-    app = await startApp(legacy, [], { cwd: a, defaultDownloads: true });
-    assert.equal((await app.api()).settings.download_dir, 'user/downloads');
-    assert.equal((await readJson(join(legacy, 'state/transfers.json'))).version, 4);
+    app = await startApp(legacy, [], { cwd: a, defaultDownloads: true, env: legacyEnv });
+    assert.equal((await app.api()).settings.download_dir, join(legacy, 'torrents'));
+    assert.equal((await readJson(join(legacy, 'state/transfers.json'))).version, 5);
     await app.stop();
     app = undefined;
-    const custom = join(root, 'absolute-custom');
-    let registry = await readJson(join(legacy, 'state/transfers.json'));
-    registry.version = 1;
-    registry.settings.download_dir = custom;
-    await writeFile(join(legacy, 'state/transfers.json'), JSON.stringify(registry));
-    app = await startApp(legacy, [], { cwd: b, defaultDownloads: true });
+    const custom = join(root, 'absolute-custom'),
+      customProfile = join(root, 'legacy-custom');
+    await mkdir(custom);
+    await mkdir(join(customProfile, 'state'), { recursive: true });
+    original.settings.download_dir = custom;
+    await writeFile(join(customProfile, 'state/transfers.json'), JSON.stringify(original));
+    app = await startApp(customProfile, [], { cwd: b, defaultDownloads: true, env: legacyEnv });
     assert.equal((await app.api()).settings.download_dir, custom);
     await app.stop();
     app = undefined;
@@ -197,11 +226,19 @@ try {
     await mkdir(sandbox);
     await cp(join(repo, '.gitignore'), join(sandbox, '.gitignore'));
     execFileSync('git', ['init', '--quiet'], { cwd: sandbox });
-    execFileSync(
-      'git',
-      ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '--quiet', '--no-index', 'user/probe'],
-      { cwd: sandbox },
-    );
+    for (const dir of ['user', 'torrents', 'downloads'])
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'core.excludesFile=/dev/null',
+          'check-ignore',
+          '--quiet',
+          '--no-index',
+          dir + '/probe',
+        ],
+        { cwd: sandbox },
+      );
     await cp(join(repo, 'Makefile'), join(sandbox, 'Makefile'));
     await mkdir(join(sandbox, 'app'));
     await mkdir(join(sandbox, 'web'));
@@ -210,6 +247,7 @@ try {
     await writeFile(join(sandbox, 'app/Cargo.toml'), '[package]\nname = "feedtorrent"\n');
     for (const p of [
       'downloads',
+      'torrents',
       'user',
       'web/dist',
       'dist/pkg',
@@ -224,6 +262,7 @@ try {
     execFileSync('make', ['clean'], { cwd: sandbox });
     for (const p of [
       'downloads',
+      'torrents',
       'user',
       'dist/pkg',
       '.tools/native',
@@ -233,7 +272,7 @@ try {
       assert.equal(await readFile(join(sandbox, p, 'keep'), 'utf8'), 'fixture');
     for (const p of ['target', 'web/dist'])
       await assert.rejects(() => stat(join(sandbox, p)), { code: 'ENOENT' });
-    pass('gitignore and clean preserve downloads, state, dependencies and historical assets');
+    pass('gitignore and clean preserve torrents, state, dependencies and historical assets');
   }
   // Exercise the real run recipe with a prebuilt private executable. Building
   // is validated separately; launching must not rebuild a shared executable.

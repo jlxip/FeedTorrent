@@ -462,10 +462,10 @@ export class BrowserApp {
         case 'import_cancel':
           return this.fileImport([operation.id], { method: 'DELETE' });
         case 'backup_prepare': {
-          const manifest = await this.storage.wasm({ op: 'app_backup', full: operation.full });
+          const archive = await this.storage.wasm({ op: 'app_backup', full: operation.full });
           this.exports ||= new Map();
           const token = uuid();
-          this.exports.set(token, backup(manifest));
+          this.exports.set(token, backup(archive));
           return { token };
         }
         case 'backup_import':
@@ -1105,7 +1105,7 @@ export class BrowserApp {
     if (this.jobs.size || this.imports.size || this.creating.size)
       throw Error('Wait for active operations before importing keys');
     try {
-      const manifest = await readBackup(file);
+      const manifest = await readBackup(file, this.storage);
       const result = await this.core(null, { manifest, password });
       await this.reconcile();
       this.restorations.pump();

@@ -1,7 +1,8 @@
 // Real isolated native transfers and durable retention; never uses the user's data.
 import assert from 'node:assert/strict';
-import { readFile, writeFile, chmod, stat, access } from 'node:fs/promises';
+import { readFile, chmod, stat, access, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readAuthor } from './author-fixture.mjs';
 import { temporary, startApp, cleanup, seed, tracker, wait, hash } from './helpers.mjs';
 const root = await temporary();
 let app, tr, ref, other;
@@ -49,7 +50,7 @@ try {
     }
   };
   await pub({ action: 'create_key', password, confirmation: password });
-  const vault = JSON.parse(await readFile(join(appRoot, 'state/publishing.json'), 'utf8')).vault;
+  const vault = (await readAuthor(join(appRoot, 'state'))).vault;
   const a = await create('A'),
     b = await create('B');
   await attach(a);
@@ -215,12 +216,7 @@ try {
     (await snapshot()).publishing.posts.some((p) => p.id === canceled),
     false,
   );
-  const packages = await (
-    await import('node:fs/promises')
-  )
-    .readdir(join(appRoot, 'state/published'))
-    .catch(() => []);
-  assert.equal(packages.length, 0);
+  assert.deepEqual(await readdir(join(appRoot, 'downloads')), []);
   console.log(
     'PASS removal fences in-flight publication; restart resumes retired-post cleanup without restoring its post',
   );
@@ -241,10 +237,7 @@ try {
   assert.equal(restarted.transfers.find((t) => t.id === ref.id).pinned, false);
   assert.equal(restarted.transfers.find((t) => t.id === other.id).pinned, true);
   assert.equal(restarted.cleanup.length, 0);
-  assert.deepEqual(
-    JSON.parse(await readFile(join(appRoot, 'state/publishing.json'), 'utf8')).vault,
-    vault,
-  );
+  assert.deepEqual((await readAuthor(join(appRoot, 'state'))).vault, vault);
   assert.equal(
     hash(await readFile(join(root, 'source-a/source/file-0.bin'))),
     hash(ref.originals[0]),

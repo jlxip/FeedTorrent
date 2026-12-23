@@ -147,6 +147,7 @@ try {
     'held restore failure',
   );
   assert(failed.held);
+  assert.match(failed.error, /Restore: Invalid torrent directory/);
   await rm(t.save_path);
   // Let background staging win the race with Resume.
   await app.command({ type: 'open_catalog', post: fx.postId, id: t.id });

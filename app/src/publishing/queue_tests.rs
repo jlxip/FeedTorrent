@@ -78,6 +78,7 @@ fn manager(dir: &Path, lib: Library) -> Manager {
         recovering: BTreeMap::new(),
         handles: vec![],
         renewals: BTreeMap::new(),
+        cleanup: BTreeSet::new(),
         retry_delay: Duration::from_secs(30),
         stopping: false,
         update_waiting: false,
@@ -132,7 +133,8 @@ fn reactivation_of_error_durably_retries_the_signed_record_without_publishing_th
     f.state = "Error".into();
     f.error = "Catalog restoration failed".into();
     let before = serde_json::to_value(&*f).unwrap();
-    let mut m = manager(&dir, lib);
+    persist(&dir, &lib).unwrap();
+    let mut m = manager(&dir, load(&dir).unwrap());
     // A renewal timer from the previous success must not delay explicit recovery.
     m.renewals
         .insert(id.clone(), Instant::now() + Duration::from_secs(900));
@@ -200,7 +202,7 @@ fn reactivation_without_a_signed_record_requires_publish_and_disabling_preserves
     f.error = "Incorrect password".into();
     persist(&dir, &lib).unwrap();
     let mut m = manager(&dir, lib);
-    let before = fs::read(dir.join("publishing.json")).unwrap();
+    let before = fs::read(dir.join("author.json")).unwrap();
     let error = m
         .command(Command::SetActive {
             id: id.clone(),
@@ -208,7 +210,7 @@ fn reactivation_without_a_signed_record_requires_publish_and_disabling_preserves
         })
         .unwrap_err();
     assert!(error.to_string().contains("Publish the draft"));
-    assert_eq!(fs::read(dir.join("publishing.json")).unwrap(), before);
+    assert_eq!(fs::read(dir.join("author.json")).unwrap(), before);
     assert!(!m.lib.posts[id].active);
     m.command(Command::SetActive {
         id: id.clone(),
@@ -231,7 +233,10 @@ fn reactivation_failed_persistence_keeps_the_error_and_operation_counter() {
     persist(&dir, &lib).unwrap();
     let mut m = manager(&dir, lib);
     let before = serde_json::to_vec(&m.lib).unwrap();
-    let path = dir.join("publishing.json");
+    let path = dir.join("author.json");
+    let index = fs::read(&path).unwrap();
+    let post = dir.join("posts").join(id).join("post.json");
+    let post_bytes = fs::read(&post).unwrap();
     fs::rename(&path, path.with_extension("saved")).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(m
@@ -241,7 +246,12 @@ fn reactivation_failed_persistence_keeps_the_error_and_operation_counter() {
         })
         .is_err());
     assert_eq!(serde_json::to_vec(&m.lib).unwrap(), before);
-    assert_eq!(fs::read(path.with_extension("saved")).unwrap(), before);
+    assert_eq!(fs::read(path.with_extension("saved")).unwrap(), index);
+    assert_eq!(fs::read(&post).unwrap(), post_bytes);
+    fs::remove_dir(&path).unwrap();
+    fs::rename(path.with_extension("saved"), &path).unwrap();
+    author::recover(&dir).unwrap();
+    assert_eq!(serde_json::to_vec(&load(&dir).unwrap()).unwrap(), before);
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
@@ -271,7 +281,7 @@ fn snapshots_are_durable_duplicate_guarded_and_secrets_are_not_serialized() {
             password: Password(PASSWORD.into())
         })
         .is_err());
-    let json = fs::read_to_string(m.dir.join("publishing.json")).unwrap();
+    let json = fs::read_to_string(m.dir.join("author.json")).unwrap();
     assert!(!json.contains(PASSWORD));
     assert!(!json.contains("password"));
     assert!(!json.contains("seed"));
@@ -387,6 +397,96 @@ fn old_record_is_not_a_signed_retry_for_a_new_snapshot() {
     fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn legacy_profile_migrates_signatures_managed_sources_and_interrupted_edits() {
+    use feedtorrent_posts::publishing::{Entry, SourceFile};
+    let (parent, template, ids) = fixture(3);
+    for version in [1, 2] {
+        let home = parent.join(format!("legacy-{version}"));
+        let dir = home.join("user");
+        let assets = dir.join("publishing-assets");
+        fs::create_dir_all(&assets).unwrap();
+        let image = assets.join("old-image");
+        fs::write(&image, b"example").unwrap();
+        let mut lib = template.clone();
+        lib.version = 1;
+        let post = lib.posts.get_mut(&ids[0]).unwrap();
+        install_record(post, 10);
+        post.draft.pages[0].entries.push(Entry::Files {
+            name: "test.txt".into(),
+            files: vec![SourceFile {
+                path: vec!["test.txt".into()],
+                source: image.to_str().unwrap().into(),
+                length: 7,
+                modified: crate::creation::stamp(&image).unwrap(),
+            }],
+            linked: false,
+            copy: false,
+        });
+        post.synchronization = serde_json::from_value(serde_json::json!({
+            "baseline": post.draft.fingerprint(),
+        }))
+        .unwrap();
+        let pending = lib.posts.get_mut(&ids[1]).unwrap();
+        install_record(pending, 17);
+        pending.revision = 2;
+        pending.active = true;
+        pending.state = "Publication pending".into();
+        pending.draft.pages[0].body = "Unsent edit".into();
+        let signed = pending.record.clone().unwrap();
+        if version == 2 {
+            recover(&mut lib).unwrap();
+        }
+        let interrupted = lib.posts.get_mut(&ids[2]).unwrap();
+        interrupted.state = "Preparing".into();
+        interrupted.active = true;
+        let mut old = serde_json::to_value(&lib).unwrap();
+        if version == 2 {
+            old["posts"][&ids[1]]["pending"]
+                .as_object_mut()
+                .unwrap()
+                .remove("snapshot");
+        }
+        let original = serde_json::to_vec(&old).unwrap();
+        save(&dir.join("publishing.json"), &original).unwrap();
+        let args = crate::Args::parse_from([
+            "feedtorrent",
+            "--isolated",
+            "--data-dir",
+            dir.to_str().unwrap(),
+        ]);
+        for _ in 0..2 {
+            crate::migration::open(&dir, &args, &home).unwrap();
+            let restored = author::load(&dir).unwrap();
+            let clean = &restored.posts[&ids[0]];
+            assert_eq!(
+                serde_json::to_value(&clean.synchronization).unwrap()["baseline"],
+                clean.draft.fingerprint()
+            );
+            let Entry::Files { files, copy, .. } = &clean.draft.pages[0].entries[0] else {
+                panic!()
+            };
+            assert!(copy);
+            assert!(files[0].source.starts_with("files/"));
+            let managed = author::files(&dir, &ids[0], true).join(&files[0].modified);
+            assert_eq!(fs::read(managed).unwrap(), b"example");
+            assert_eq!(fs::read(&image).unwrap(), b"example");
+            let active = &restored.posts[&ids[1]];
+            let job = active.pending.as_ref().unwrap();
+            assert_eq!(job.signed.as_ref().unwrap().signature, signed.signature);
+            assert_eq!(job.revision, 1);
+            assert_eq!(active.draft.pages[0].body, "Unsent edit");
+            assert_eq!(active.revision, 2);
+            assert_eq!(restored.posts[&ids[2]].state, "Canceled");
+            assert_eq!(
+                fs::read(dir.join("previous/publishing.json")).unwrap(),
+                original
+            );
+        }
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn migration_resumes_only_the_matching_signed_revision() {
     let (dir, mut lib, ids) = fixture(2);
     lib.version = 1;
@@ -432,8 +532,8 @@ fn signed_recovery_and_failed_phase_commit_preserve_public_state() {
     let signed = record(&m.lib.posts[id], 2, 3);
     m.signed(id, op, signed.clone(), BTreeMap::new(), vec![])
         .unwrap();
-    let original = fs::read(m.dir.join("publishing.json")).unwrap();
-    let path = m.dir.join("publishing.json");
+    let original = fs::read(m.dir.join("author.json")).unwrap();
+    let path = m.dir.join("author.json");
     fs::rename(&path, path.with_extension("saved")).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(m.phase(id, op, "Publishing".into()).is_err());
@@ -761,7 +861,7 @@ fn failed_removal_preserves_persistent_draft_and_live_credentials() {
     let op = enqueue(&mut m, id);
     running(&mut m, id, op);
     let cancel = m.running[id].cancel.clone();
-    let path = m.dir.join("publishing.json");
+    let path = m.dir.join("author.json");
     let before = fs::read(&path).unwrap();
     fs::rename(&path, path.with_extension("saved")).unwrap();
     fs::create_dir(&path).unwrap();

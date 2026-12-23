@@ -19,8 +19,9 @@ fn source(path: &Path, length: u64, modified: Option<&str>) -> Result<Value> {
     }
     Ok(json!({"state":"ready","path":path,"length":length,"modified":stamp}))
 }
-pub(crate) fn draft_source(draft: &Draft, page: u64, path: &str) -> Result<Value> {
-    let file = feedtorrent_core::images::draft_source(draft, page, path)?;
+pub(crate) fn draft_source(folder: &Path, draft: &Draft, page: u64, path: &str) -> Result<Value> {
+    let mut file = feedtorrent_core::images::draft_source(draft, page, path)?.clone();
+    author::resolve(folder, &mut file)?;
     source(Path::new(&file.source), file.length, Some(&file.modified))
 }
 impl Engine {

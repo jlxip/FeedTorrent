@@ -140,45 +140,21 @@ impl Service {
         {
             return Ok(());
         }
+        if !app.publishing.view.borrow().error.is_empty() {
+            return Ok(());
+        }
         let mut references = BTreeSet::new();
-        fn collect(value: &Value, refs: &mut BTreeSet<String>) {
-            match value {
-                Value::String(s) => {
-                    refs.insert(s.clone());
-                }
-                Value::Array(a) => {
-                    for v in a {
-                        collect(v, refs);
-                    }
-                }
-                Value::Object(o) => {
-                    for v in o.values() {
-                        collect(v, refs);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for name in ["creation.json", "publishing.json"] {
-            let path = app.creation.directory().join(name);
-            if path.exists() {
-                collect(&serde_json::from_slice(&fs::read(path)?)?, &mut references);
-            }
-        }
-        // Retained/pinned publications may outlive the draft that created their
-        // external mapping. Those persisted mappings are references too.
+        // Pre-migration external mappings may still point at an import.
         use std::io::BufRead;
-        let roots = [
-            app.creation.directory().join("published"),
-            PathBuf::from(&app.view.borrow().settings.download_dir),
-        ];
-        for root in roots {
-            if !root.exists() {
-                continue;
+        for root in storage::locations(app.creation.directory())? {
+            if !root.is_dir() {
+                return Ok(());
             }
             for entry in fs::read_dir(root)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|x| x == "external") {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().is_some_and(|x| x == "external") && entry.file_type()?.is_file()
+                {
                     for line in BufReader::new(File::open(path)?).lines() {
                         if let Some((_, source)) = line?.split_once('\t') {
                             references.insert(source.to_owned());
@@ -186,6 +162,9 @@ impl Service {
                     }
                 }
             }
+        }
+        if app.creation.directory().join("previous").is_dir() {
+            references.extend(crate::migration::retained_assets(app.creation.directory())?);
         }
         self.collect_confirmed(&references)
     }
@@ -382,8 +361,11 @@ pub async fn upload(
     )
 }
 /// Conversion happens on a cloned draft; invalid metainfo cannot partially save.
-pub(crate) fn post_entries(draft: &mut Draft) -> Result<()> {
-    feedtorrent_core::imports::post_entries(draft, |file| {
+pub(crate) fn post_entries(draft: &mut Draft, folder: &Path) -> Result<()> {
+    feedtorrent_core::imports::post_entries(draft, |input| {
+        let mut resolved = input.clone();
+        author::resolve(folder, &mut resolved)?;
+        let file = &resolved;
         creation::verify_source(file)?;
         let mut data = Vec::new();
         File::open(&file.source)?
@@ -421,7 +403,10 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
             }
             feedtorrent_core::imports::append(&mut d, m.page, selected)?;
             if post {
-                post_entries(&mut d)?;
+                post_entries(
+                    &mut d,
+                    &author::files(app.creation.directory(), &m.owner.id, m.owner.kind == "own"),
+                )?;
             }
             d.validate()?;
             if job.cancel.load(Ordering::Acquire) {
@@ -438,19 +423,16 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
             } else {
                 app.publishing
                     .call(publishing::Command::SaveDraft {
-                        id: m.owner.id,
+                        id: m.owner.id.clone(),
                         revision: m.revision,
-                        draft: d.clone(),
+                        draft: d,
                     })
                     .await
                     .map_err(anyhow::Error::msg)
-                    .map(|mut v| {
-                        v["draft"] = json!(d);
-                        v
-                    })
             };
             match saved {
                 Ok(v) => {
+                    let _ = fs::remove_dir_all(&batch.path);
                     app.imports
                         .jobs
                         .lock()

@@ -148,7 +148,7 @@ try {
   const pending = (await app.api()).cleanup.find((j) => j.target.kind === 'mirror');
   await app.stop();
   await chmod(blockedPath, blockedMode);
-  const pubPath = join(appRoot, 'state/publishing.json');
+  const pubPath = join(appRoot, 'state/author.json');
   const originalPublishing = await readFile(pubPath).catch((e) => {
     if (e.code === 'ENOENT') return null;
     throw e;

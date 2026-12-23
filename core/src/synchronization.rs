@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub struct State {
     #[serde(default)]
     pub(crate) baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) uncertain_revision: Option<u64>,
     #[serde(default)]
     pub(crate) target: Option<SignedRecord>,
     #[serde(default)]
@@ -23,16 +25,44 @@ pub struct State {
 }
 
 impl State {
+    pub fn rebase(&mut self, before: &str, after: String) {
+        if self.baseline.as_deref() == Some(before) {
+            self.baseline = Some(after);
+        }
+    }
+
+    pub fn forget_baseline(&mut self) {
+        self.baseline = None;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.baseline.is_none()
+            && self.uncertain_revision.is_none()
             && self.target.is_none()
             && self.adopted_from.is_none()
             && !self.externally_adopted
     }
 }
 
+// Legacy renewals could copy a later edit into the acknowledged fingerprint.
+pub fn discard_uncertain_baselines(library: &mut Library) {
+    for (id, post) in &mut library.posts {
+        if post.revision != post.published_revision && post.synchronization.baseline.is_some() {
+            post.synchronization.forget_baseline();
+            if library
+                .recoveries
+                .get(id)
+                .is_some_and(|job| job.is_synchronization() && !job.can_finish(post))
+            {
+                library.recoveries.remove(id);
+            }
+        }
+    }
+}
+
 pub(crate) fn clean(post: &Owned) -> bool {
     publishing::confirmed(post).is_some()
+        && post.synchronization.uncertain_revision != Some(post.revision)
         && (post.revision == post.published_revision
             || post
                 .synchronization

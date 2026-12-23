@@ -1,39 +1,32 @@
-const enc = new TextEncoder(),
-  dec = new TextDecoder();
-const octal = (value, size) => value.toString(8).padStart(size - 1, '0') + '\0';
-export function backup(manifest) {
-  const bytes = enc.encode(manifest),
-    header = new Uint8Array(512),
-    put = (start, text) => header.set(enc.encode(text), start);
-  put(0, 'manifest.json');
-  put(100, octal(0o600, 8));
-  put(108, octal(0, 8));
-  put(116, octal(0, 8));
-  put(124, octal(bytes.length, 12));
-  put(136, octal(0, 12));
-  header.fill(32, 148, 156);
-  put(156, '0');
-  put(257, 'ustar\0');
-  put(263, '00');
-  put(
-    148,
-    octal(
-      header.reduce((n, b) => n + b, 0),
-      7,
-    ) + ' ',
-  );
-  return new Blob([header, bytes, new Uint8Array(((512 - (bytes.length % 512)) % 512) + 1024)], {
-    type: 'application/x-tar',
-  });
+const dec = new TextDecoder('utf-8', { fatal: true });
+export function backup(archive) {
+  const bytes = new Uint8Array(archive.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(archive.slice(i * 2, i * 2 + 2), 16);
+  return new Blob([bytes], { type: 'application/zip' });
 }
-export async function readBackup(file) {
+export async function readBackup(file, storage) {
   if (file.size > 32 * 1024 * 1024)
     throw Error('Use a keys-only FeedTorrent backup (maximum 32 MiB)');
   const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += 65536)
+      parts.push(
+        Array.from(bytes.subarray(i, i + 65536), (b) => b.toString(16).padStart(2, '0')).join(''),
+      );
+    return storage.wasm({ op: 'app_read_backup', archive: parts.join('') });
+  }
+  return readLegacyTar(bytes);
+}
+function readLegacyTar(bytes) {
+  if (bytes.length % 512 !== 0 || bytes.length < 1024) throw Error('Invalid keys backup');
   let manifest;
   for (let offset = 0; offset + 512 <= bytes.length;) {
     const h = bytes.subarray(offset, offset + 512);
-    if (h.every((b) => b === 0)) break;
+    if (h.every((b) => b === 0)) {
+      if (bytes.subarray(offset).some((b) => b !== 0)) throw Error('Invalid keys backup');
+      break;
+    }
     const text = (start, size) =>
       dec
         .decode(h.subarray(start, start + size))
@@ -45,6 +38,7 @@ export async function readBackup(file) {
     let checksum = 0;
     for (let i = 0; i < 512; i++) checksum += i >= 148 && i < 156 ? 32 : h[i];
     if (
+      text(345, 155) ||
       !Number.isSafeInteger(size) ||
       size < 0 ||
       offset + 512 + size > bytes.length ||
@@ -53,7 +47,7 @@ export async function readBackup(file) {
     )
       throw Error('Invalid keys backup');
     if (name === 'manifest.json') {
-      if (manifest) throw Error('Duplicate backup manifest');
+      if (manifest !== undefined) throw Error('Duplicate backup manifest');
       const json = dec.decode(bytes.subarray(offset + 512, offset + 512 + size));
       manifest = json;
     } else throw Error('Use a keys-only FeedTorrent backup');

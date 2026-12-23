@@ -367,10 +367,15 @@ test('recognized followed post offers Edit and unifies navigation when its draft
     f.state.editable_posts = [f.id];
     await page.goto(f.app.url + '/#/posts/' + f.id);
     const edit = page.locator('#post-edit');
+    const toolbar = page.locator('#post-reader .reader-actions');
     await expect(edit).toBeVisible();
     for (const width of [1280, 320]) {
       await page.setViewportSize({ width, height: 740 });
       await expect(edit).toBeVisible();
+      // The icon widths animate at the breakpoint and can wrap Edit onto a new row.
+      await toolbar.evaluate(async (element) => {
+        await Promise.all(element.getAnimations({ subtree: true }).map((a) => a.finished));
+      });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
       );

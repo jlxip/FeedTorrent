@@ -1,18 +1,9 @@
+import { managedPath, readPost } from './author-fixture.mjs';
 import { checkFileImports } from './file-import-fixtures.mjs';
 import { sourceEntries } from './helpers.mjs';
 import { verify, createPublicKey } from 'node:crypto';
 import assert from 'node:assert/strict';
-import {
-  mkdir,
-  writeFile,
-  readFile,
-  open,
-  stat,
-  symlink,
-  utimes,
-  readdir,
-  rename,
-} from 'node:fs/promises';
+import { mkdir, writeFile, open, stat, symlink, utimes, readdir, rename } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
@@ -228,11 +219,16 @@ try {
       (t) => t.total >= 270 * 1024 * 1024 && t.kind === 'owned_catalog' && t.progress === 1,
     ),
   );
-  const archive = join(root, 'large.tar');
+  const author = await readPost(join(root, 'app/state'), bound.id);
+  const linkedId = author.history.find((id) => id !== author.published.root);
+  assert(linkedId);
+  assert.notEqual(linkedId, copied.id);
+  const archive = join(root, 'large.zip');
   const backup = await fetch(app.url + '/api/publishing/backup?full=true', {
     headers: { Cookie: app.cookie },
   });
   assert(backup.ok);
+  assert.equal(backup.headers.get('content-type'), 'application/zip');
   await pipeline(Readable.fromWeb(backup.body), createWriteStream(archive));
   assert((await stat(archive)).size > 256 * 1024 * 1024);
   restored = await startApp(join(root, 'restored'), flags);
@@ -241,7 +237,7 @@ try {
     headers: {
       Cookie: restored.cookie,
       Origin: restored.url,
-      'Content-Type': 'application/x-tar',
+      'Content-Type': 'application/zip',
       'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
     },
     body: createReadStream(archive),
@@ -257,15 +253,39 @@ try {
       ),
     'large restored catalog',
   );
-  const restoredState = JSON.parse(
-    await readFile(join(root, 'restored', 'state', 'publishing.json')),
+  const restoredState = join(root, 'restored/state'),
+    restoredPost = await readPost(restoredState, bound.id),
+    draftDir = join(restoredState, 'posts', bound.id, 'draft');
+  assert.deepEqual(restoredPost.history, author.history);
+  assert.equal(restoredPost.active, false);
+  const entries = restoredPost.draft.pages[0].entries.filter((e) => e.kind === 'files');
+  assert.equal(entries.length, 2);
+  for (const entry of entries) {
+    assert.equal(entry.copy, true);
+    for (const file of entry.files) {
+      const expected = await digest(join(sources, ...file.path));
+      assert.equal(await digest(managedPath(draftDir, file.source)), expected);
+    }
+  }
+  const transferRoot = join(root, 'restored/downloads');
+  const linkedTransfer = await wait(
+    async () => (await restored.api()).transfers.find((t) => t.id === linkedId && t.progress === 1),
+    'restored linked torrent',
   );
-  const file = restoredState.posts[bound.id].draft.pages[0].entries.find((e) => e.kind === 'files')
-    .files[0];
-  assert(file.source.startsWith(join(root, 'restored', 'state', 'publishing-assets')));
-  assert.equal(await digest(file.source), await digest(large));
+  assert.equal(linkedTransfer.files.length, 2);
+  for (const file of linkedTransfer.files) {
+    const [, ...parts] = file.name.split('/');
+    assert.equal(
+      await digest(join(transferRoot, linkedId, file.name)),
+      await digest(join(sources, ...parts)),
+    );
+  }
+  for (const unrelated of [largeCommon.result, copied.id]) {
+    await assert.rejects(() => stat(join(transferRoot, unrelated)), { code: 'ENOENT' });
+    await assert.rejects(() => stat(join(transferRoot, unrelated + '.source')), { code: 'ENOENT' });
+  }
   console.log(
-    'PASS 270 MiB copy, embedded and linked post sources, streamed full backup and self-contained restore',
+    'PASS streamed 270 MiB author ZIP restores embedded and linked files, excluding unrelated transfers',
   );
   const canceled = await create('Canceled large copy', [large]);
   await app.api('/api/creation', {

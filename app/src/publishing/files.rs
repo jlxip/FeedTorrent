@@ -8,7 +8,7 @@ pub(super) struct Package {
 }
 pub(super) fn paths(dir: &Path, hash: &str) -> Result<Package> {
     let root = package_path(dir, hash)?;
-    let catalog_dir = dir.join("published");
+    let catalog_dir = storage::root_for(dir, hash)?;
     let mut metainfo = read(&catalog_dir.join(format!("{hash}.source")))?;
     if metainfo.starts_with(b"magnet:") {
         let info = read_limited(&catalog_dir.join(format!("{hash}.info")))?;
@@ -169,6 +169,7 @@ pub(super) fn store(dir: &Path, c: &StreamCatalog, work: &queue::Work) -> Result
             StreamData::File { file, copy } => {
                 crate::creation::verify_source(file)?;
                 if *copy
+                    || Path::new(&file.source).starts_with(fs::canonicalize(dir)?.join("posts"))
                     || Path::new(&file.source)
                         .starts_with(fs::canonicalize(dir)?.join("publishing-assets"))
                 {
@@ -181,12 +182,12 @@ pub(super) fn store(dir: &Path, c: &StreamCatalog, work: &queue::Work) -> Result
     }
     if !external.is_empty() {
         save(
-            &dir.join("published").join(format!("{id}.external")),
+            &storage::root_for(dir, &id)?.join(format!("{id}.external")),
             external.as_bytes(),
         )?;
     }
     save(
-        &dir.join("published").join(format!("{id}.source")),
+        &storage::root_for(dir, &id)?.join(format!("{id}.source")),
         &c.metainfo,
     )?;
     verify(&paths(dir, &id)?)?;
@@ -210,7 +211,11 @@ pub(super) fn build(
     previous_root: Option<[u8; 20]>,
     native: &mpsc::SyncSender<NativeTask>,
     work: &queue::Work,
-) -> Result<feedtorrent_posts::publishing::StreamPublication> {
+) -> Result<(
+    feedtorrent_posts::publishing::StreamPublication,
+    Vec<String>,
+)> {
+    let mut children = Vec::new();
     let mut links = BTreeMap::new();
     for page in &pending.draft.pages {
         for (index, entry) in page.entries.iter().enumerate() {
@@ -246,13 +251,13 @@ pub(super) fn build(
                     result: None,
                 };
                 let mut p = crate::creation::prepare_common(
-                    &dir.join("published"),
+                    &storage::current_root(dir)?,
                     dir,
                     &d,
                     &work.cancel,
                     |_, _, _| work.check(),
                 )?;
-                let prior = dir.join("published").join(format!("{}.source", p.id));
+                let prior = storage::root_for(dir, &p.id)?.join(format!("{}.source", p.id));
                 if prior.exists() {
                     let bytes = read(&prior)?;
                     if LibtorrentBackend::describe_torrent(&bytes)?.id != p.id {
@@ -271,8 +276,7 @@ pub(super) fn build(
                     )?;
                     let target = package_path(dir, &p.id)?;
                     let fresh = fs::read_dir(&target)?.next().is_none()
-                        && !dir
-                            .join("published")
+                        && !storage::root_for(dir, &p.id)?
                             .join(format!("{}.external", p.id))
                             .exists();
                     if fresh {
@@ -284,7 +288,7 @@ pub(super) fn build(
                     }
                     if fresh && !p.external.is_empty() {
                         save(
-                            &dir.join("published").join(format!("{}.external", p.id)),
+                            &storage::root_for(dir, &p.id)?.join(format!("{}.external", p.id)),
                             p.external.as_bytes(),
                         )?;
                     }
@@ -302,27 +306,26 @@ pub(super) fn build(
                     let _ = fs::remove_dir_all(&p.stage);
                 }
                 outcome?;
+                children.push(p.id);
                 links.insert((page.id, index), p.metainfo);
             }
         }
     }
-    pending
-        .draft
-        .build_streaming(
-            key,
-            previous,
-            previous_root,
-            pending
-                .prepared_at
-                .context("Publication has no preparation time")?,
-            &links,
-            |file: &SourceFile| {
-                crate::creation::verify_source(file).map_err(std::io::Error::other)?;
-                Ok(CheckedFile {
-                    file: File::open(&file.source)?,
-                    work,
-                })
-            },
-        )
-        .map_err(Into::into)
+    let publication = pending.draft.build_streaming(
+        key,
+        previous,
+        previous_root,
+        pending
+            .prepared_at
+            .context("Publication has no preparation time")?,
+        &links,
+        |file: &SourceFile| {
+            crate::creation::verify_source(file).map_err(std::io::Error::other)?;
+            Ok(CheckedFile {
+                file: File::open(&file.source)?,
+                work,
+            })
+        },
+    )?;
+    Ok((publication, children))
 }

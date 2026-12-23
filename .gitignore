@@ -6,7 +6,10 @@ test-results/
 playwright-report/
 .runtime/
 /downloads/
+/torrents/
 /user/
 
 /web/dist/
 .DS_Store
+.obsidian/
+

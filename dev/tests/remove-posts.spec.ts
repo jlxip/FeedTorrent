@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { generateKeyPairSync } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readAuthor, snapshotPost } from './author-fixture.mjs';
 import { cleanup, startApp, temporary, wait } from './helpers.mjs';
 test.use({ actionTimeout: 15000 });
 async function fixture(page) {
@@ -60,8 +61,11 @@ test('own removal confirms, preserves Library and key, survives reload/restart a
   const x = await fixture(page);
   let restarted;
   try {
-    const file = join(x.root, 'app/state/publishing.json'),
-      before = JSON.parse(await readFile(file, 'utf8'));
+    const stateDir = join(x.root, 'app/state'),
+      before = await readAuthor(stateDir),
+      child = await snapshotPost(stateDir, x.child);
+    expect(before.posts).toContain(x.own);
+    expect(before.posts).toContain(x.child);
     await page.goto(x.app.url + '/#/own/' + x.own + '/read');
     await expect(page.locator('#own-preview')).toBeVisible();
     await x.open('own:' + x.own);
@@ -81,10 +85,14 @@ test('own removal confirms, preserves Library and key, survives reload/restart a
     expect(state.transfers).toHaveLength(1);
     expect(state.transfers[0].id).toBe(x.torrent);
     expect(state.transfers[0].active).toBe(false);
-    const after = JSON.parse(await readFile(file, 'utf8'));
+    const after = await readAuthor(stateDir);
     expect(after.vault).toEqual(before.vault);
-    expect(after.posts[x.child]).toEqual(before.posts[x.child]);
-    expect(after.posts[x.own]).toBeUndefined();
+    expect(after.posts).toEqual([x.child]);
+    expect(await snapshotPost(stateDir, x.child)).toEqual(child);
+    for (const file of ['post.json', 'draft/draft.json'])
+      await expect(stat(join(stateDir, 'posts', x.own, file))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
     await page.goto(x.app.url + '/#/own/' + x.own + '/read');
     await expect(page.locator('#own-unavailable')).toContainText('Post unavailable');
     await expect(page.locator('#own-preview')).toBeHidden();
@@ -311,8 +319,8 @@ test('mobile confirmation supports touch, themes and disconnect without changing
     await expect(page.locator('#post-remove-name')).toHaveText('My notes');
     await page.locator('#post-remove-dialog [data-close]').click();
     await expect(page.locator('#post-remove-dialog')).toBeHidden();
-    const library = JSON.parse(await readFile(join(x.root, 'app/state/publishing.json'), 'utf8'));
-    expect(Object.keys(library.posts)).toHaveLength(2);
+    const library = await readAuthor(join(x.root, 'app/state'));
+    expect(library.posts).toHaveLength(2);
   } finally {
     await context.close();
     await cleanup(x.root, x.app);

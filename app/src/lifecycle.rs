@@ -1,4 +1,5 @@
 use super::*;
+use feedtorrent_bep::TorrentMetadataBackend;
 pub use feedtorrent_core::retention::*;
 use std::collections::BTreeSet;
 
@@ -7,6 +8,7 @@ impl Engine {
         &mut self,
         change: impl FnOnce(&mut lifecycle::Graph) -> Result<T>,
     ) -> Result<T> {
+        self.locks.open(&self.store)?;
         let mut next = self.store.clone();
         let result = change(&mut next.retention)?;
         next.retention.validate()?;
@@ -25,8 +27,9 @@ impl Engine {
             return Ok(());
         };
         let mut stored = BTreeSet::new();
+        let roots = storage::roots(&self.store);
         for hash in view.retention.values().flatten() {
-            if self.dir.join("published").join(hash).is_dir() {
+            if roots.iter().any(|root| root.join(hash).is_dir()) {
                 stored.insert(hash.clone());
             }
         }
@@ -287,18 +290,6 @@ impl Engine {
         }
         let result = (|| -> Result<()> {
             if !self.store.retention.may_delete(job.id, &id) {
-                if self.store.records.iter().any(|r| r.id == id)
-                    && !self
-                        .store
-                        .retention
-                        .used_by(&id)
-                        .iter()
-                        .any(|root| root.starts_with("own:"))
-                {
-                    let download_root =
-                        ensure_directory(Path::new(&self.store.settings.download_dir))?;
-                    self.relocate_transfer(&id, &download_root)?;
-                }
                 self.change_retention(|g| g.acknowledge(job.id, &id, false))?;
                 return Ok(());
             }
@@ -310,30 +301,36 @@ impl Engine {
                     ..
                 }
             );
+            let mut next = self.store.clone();
             if let Some(record) = &record {
                 if !valid_id(&id) || record.path.file_name().and_then(|s| s.to_str()) != Some(&id) {
                     bail!("Unsafe deletion path; files preserved")
                 }
+                let root = storage::root_for(&self.dir, &id)?;
+                if root.join(&id) != record.path || !root.is_dir() {
+                    bail!("Transfer location changed; files preserved")
+                }
+                self.locks.acquire(&root)?;
                 if !self.failures.contains_key(&id) {
+                    if record.magnet {
+                        if let Some(info) = self.native.info_bytes(&id)? {
+                            atomic(&storage::sidecar(record, "info")?, &info)?;
+                        }
+                    }
                     self.native.remove(&id)?;
                     self.failures.insert(id.clone(), "Cleanup pending".into());
                 }
-                if delete_files && record.path.exists() {
-                    reject_symlinks(&record.path)?;
-                    if fs::canonicalize(&record.path)? != record.path {
-                        bail!("Deletion path changed; files preserved")
+                if delete_files {
+                    storage::orphans::purge(&self.native, &self.store, record)?;
+                    next.layout.detached.remove(&id);
+                } else {
+                    storage::retire_manifest(record)?;
+                    if root != next.layout.current {
+                        next.layout.previous.insert(root.clone());
                     }
-                    fs::remove_dir_all(&record.path).context("Cannot delete downloaded files")?;
-                }
-                for suffix in ["source", "resume", "info", "transfer.json", "external"] {
-                    let file = storage::sidecar(record, suffix)?;
-                    if file.exists() {
-                        reject_symlinks(&file)?;
-                        fs::remove_file(file)?;
-                    }
+                    next.layout.detached.insert(id.clone(), root);
                 }
             }
-            let mut next = self.store.clone();
             next.records.retain(|r| r.id != id);
             next.retention.acknowledge(job.id, &id, true)?;
             atomic(
@@ -357,38 +354,6 @@ impl Engine {
 
 pub use feedtorrent_core::retention::SourceOrigin;
 impl Engine {
-    fn relocate_transfer(&mut self, id: &str, root: &Path) -> Result<()> {
-        let record = self.record(id)?.clone();
-        if record.path.parent() == Some(root) {
-            return Ok(());
-        }
-        if !self.failures.contains_key(id) {
-            self.native.remove(id)?;
-        }
-        let moved = storage::move_record(&record, root)?;
-        *self.store.records.iter_mut().find(|r| r.id == id).unwrap() = moved.clone();
-        self.persist()?;
-        let source = fs::read(storage::sidecar(&moved, "source")?)?;
-        let transfer = AddTransfer {
-            id,
-            source: TorrentSource::from_bytes(&source, moved.magnet)?,
-            save_path: moved.path.to_str().context("Non-UTF-8 transfer path")?,
-            active: moved.active,
-            restore: true,
-        };
-        let result = if moved.held {
-            self.native.stage(transfer)
-        } else {
-            self.native.add(transfer)
-        };
-        if let Err(error) = result {
-            self.failures.insert(id.into(), error.to_string());
-            return Err(error.into());
-        }
-        self.failures.remove(id);
-        Ok(())
-    }
-
     pub(crate) fn reserve_source(
         &mut self,
         bytes: Vec<u8>,
@@ -403,8 +368,8 @@ impl Engine {
 
     pub(super) fn reserve_source_with_catalog(
         &mut self,
-        bytes: Vec<u8>,
-        magnet: bool,
+        mut bytes: Vec<u8>,
+        mut magnet: bool,
         origin: Option<SourceOrigin>,
         kind: &str,
         disposition: (bool, bool),
@@ -439,25 +404,28 @@ impl Engine {
         };
         let root = claim.root().map(str::to_owned);
         let recovering = self.failures.contains_key(&id);
-        if publishing && !recovering && self.store.records.iter().any(|r| r.id == id) {
-            let published = ensure_directory(&storage::published(&self.dir))?;
-            self.relocate_transfer(&id, &published)?;
-        }
         let mut next = self.store.clone();
         claim.apply(&mut next.retention, &id)?;
         let existing = next.records.iter().any(|r| r.id == id);
         let path = if existing {
             self.record(&id)?.path.clone()
         } else {
-            let base = if publishing {
-                ensure_directory(&storage::published(&self.dir))?
-            } else {
-                ensure_directory(Path::new(&next.settings.download_dir))?
-            };
-            let path = base.join(&id);
-            if path.exists() {
-                reject_symlinks(&path)?;
-            }
+            storage::root_for(&self.dir, &id)?.join(&id)
+        };
+        if recovering && storage::root_for(&self.dir, &id)?.join(&id) != path {
+            bail!("Transfer location changed; files preserved")
+        }
+        self.locks
+            .acquire(path.parent().context("Missing torrent root")?)?;
+        let local = if (!existing || recovering)
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink() || m.is_dir())
+        {
+            storage::orphans::prepare(&self.native, &id, &path, &mut bytes, &mut magnet)?
+        } else {
+            None
+        };
+        if !existing {
+            next.layout.detached.remove(&id);
             next.records.push(Record {
                 id: id.clone(),
                 magnet,
@@ -471,8 +439,7 @@ impl Engine {
                     .and_then(|r| r.strip_prefix("followed:"))
                     .map(str::to_owned),
             });
-            path
-        };
+        }
         next.retention.validate()?;
         // The single registry reserves both ownership and the managed path before
         // payload/metadata writes or native download requests can start.
@@ -482,10 +449,13 @@ impl Engine {
         )?;
         self.store = next;
         if existing && !recovering {
+            storage::write_manifest(self.record(&id)?, self.store.retention.pins.contains(&id))?;
             return Ok(id);
         }
         let result = (|| -> Result<()> {
-            fs::create_dir_all(&path)?;
+            if !path.is_dir() {
+                fs::create_dir(&path)?;
+            }
             reject_symlinks(&path)?;
             atomic(&storage::sidecar(self.record(&id)?, "source")?, &bytes)?;
             // A failed reservation has no native handle. Repair it with the
@@ -498,11 +468,6 @@ impl Engine {
                 .magnet = magnet;
             storage::write_manifest(self.record(&id)?, self.store.retention.pins.contains(&id))?;
             if existing {
-                if publishing {
-                    let published = ensure_directory(&storage::published(&self.dir))?;
-                    let moved = storage::move_record(self.record(&id)?, &published)?;
-                    *self.store.records.iter_mut().find(|r| r.id == id).unwrap() = moved;
-                }
                 self.persist()?;
             }
             let record = self.record(&id)?.clone();
@@ -516,10 +481,12 @@ impl Engine {
                 active: record.active,
                 restore: existing,
             };
-            let metainfo = record
-                .magnet
-                .then(|| self.post_read.as_ref()?.metainfo(&id))
-                .flatten();
+            let metainfo = local.or_else(|| {
+                record
+                    .magnet
+                    .then(|| self.post_read.as_ref()?.metainfo(&id))
+                    .flatten()
+            });
             self.native.add_with_metadata(
                 transfer,
                 record.held,
@@ -536,12 +503,20 @@ impl Engine {
             return Err(error);
         }
         self.failures.remove(&id);
+        if !existing && !held && !publishing {
+            if let Some(host) = &mut self.posts {
+                if host.manager.suppressed(&id) {
+                    host.manager.approve_once(&id)?;
+                    host.persist(&self.dir)?;
+                }
+            }
+        }
         Ok(id)
     }
 }
 
 impl Engine {
-    fn scan_retention_catalogs(&mut self) -> Result<()> {
+    pub(crate) fn scan_retention_catalogs(&mut self) -> Result<()> {
         let edges = self.with_reader(feedtorrent_core::retention::scan_catalogs);
         self.change_retention(|graph| graph.catalog_edges(edges))
     }

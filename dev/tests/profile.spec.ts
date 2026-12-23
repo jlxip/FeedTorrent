@@ -61,7 +61,7 @@ test('native profile under a fixed key supports publication, recovery and local 
       headers: {
         Cookie: reader.cookie,
         Origin: reader.url,
-        'Content-Type': 'application/x-tar',
+        'Content-Type': 'application/zip',
         'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
       },
       body: keysWithoutPosts(Buffer.from(await backup.arrayBuffer())),
@@ -156,7 +156,7 @@ test('a remote profile that appears during creation blocks publishing and preser
       headers: {
         Cookie: rival.cookie,
         Origin: rival.url,
-        'Content-Type': 'application/x-tar',
+        'Content-Type': 'application/zip',
         'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
       },
       body: await backup.arrayBuffer(),

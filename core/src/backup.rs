@@ -1,7 +1,11 @@
 use crate::publishing::{self, Library};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use feedtorrent_posts::publishing::Draft;
 use serde::{Deserialize, Serialize};
+
+pub mod archive;
+
+// TAR v2/v3 and the internal import command. ZIPs never serialize this type.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -12,8 +16,28 @@ pub struct Manifest {
     pub creation: Option<serde_json::Value>,
 }
 
+pub fn keys_manifest(text: &str) -> Result<Manifest> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    if matches!(serde_json::from_str::<Version>(text)?.version, 2 | 3) {
+        return Ok(serde_json::from_str(text)?);
+    }
+    let (library, drafts) = archive::decode_header(text.as_bytes())?;
+    if drafts.is_some() {
+        bail!("Use a keys-only FeedTorrent backup");
+    }
+    Ok(Manifest {
+        version: 2,
+        full: false,
+        library,
+        creation: None,
+    })
+}
+
 pub fn export_library(lib: &Library, full: bool) -> Result<Library> {
-    if lib.vault.is_none() {
+    if !full && lib.vault.is_none() {
         bail!("No publishing key to export");
     }
     let mut library = lib.clone();
@@ -37,6 +61,22 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if !matches!(manifest.version, 2 | 3) {
         bail!("Unsupported backup version");
     }
+    if !manifest.library.recoveries.is_empty()
+        || !manifest.library.local_records.is_empty()
+        || manifest.library.posts.values().any(|f| f.pending.is_some())
+    {
+        bail!("Unexpected operations in backup");
+    }
+    if !manifest.full
+        && manifest.library.posts.values().any(|f| {
+            !f.pages.is_empty()
+                || !f.history.is_empty()
+                || f.published.is_some()
+                || f.draft != Draft::new(f.title.clone())
+        })
+    {
+        bail!("Use a keys-only FeedTorrent backup");
+    }
     if manifest.version == 2
         && manifest.library.posts.values().any(|f| {
             f.draft.pages.iter().any(|p| {
@@ -59,24 +99,33 @@ pub fn import_keys(
     if manifest.full || manifest.creation.is_some() {
         bail!("Use a keys-only FeedTorrent backup");
     }
-    let vault = manifest
-        .library
-        .vault
-        .as_ref()
-        .context("Missing encrypted key")?;
-    drop(vault.unlock(password)?);
-    if current
-        .vault
-        .as_ref()
-        .is_some_and(|v| v.public_key != vault.public_key)
-    {
-        bail!("A different key requires another data directory");
+    if manifest.library.vault.is_none() {
+        bail!("Missing encrypted key");
+    }
+    merge(current, manifest.library, password)
+}
+
+pub fn merge(
+    current: &Library,
+    incoming: Library,
+    password: &feedtorrent_keys::Password,
+) -> Result<Library> {
+    publishing::validate(&incoming)?;
+    if let Some(vault) = &incoming.vault {
+        drop(vault.unlock(password)?);
+        if current
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.public_key != vault.public_key)
+        {
+            bail!("A different key requires another data directory");
+        }
     }
     let mut candidate = current.clone();
     if candidate.vault.is_none() {
-        candidate.vault = manifest.library.vault.clone();
+        candidate.vault = incoming.vault;
     }
-    for (id, mut post) in manifest.library.posts {
+    for (id, mut post) in incoming.posts {
         if let Some(old) = candidate.posts.get(&id) {
             if serde_json::to_vec(old)? != serde_json::to_vec(&post)? {
                 bail!("Backup conflicts with an existing post or draft");
@@ -93,3 +142,6 @@ pub fn import_keys(
     publishing::validate(&candidate)?;
     Ok(candidate)
 }
+
+#[cfg(test)]
+mod tests;

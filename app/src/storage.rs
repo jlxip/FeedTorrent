@@ -1,6 +1,9 @@
-//! The two torrent roots have the same portable layout. The registry keeps
-//! global settings and references; each root can also restore its own torrents.
 use super::*;
+use std::collections::BTreeSet;
+pub(crate) mod location;
+pub(crate) mod moves;
+pub(crate) mod orphans;
+pub(crate) use location::{current_root, locations, root_for, roots, Layout, Locks};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,15 +17,13 @@ struct Manifest {
     post: Option<String>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 
 pub(super) struct Discovered {
     pub record: Record,
     pub pinned: bool,
-}
-
-pub(super) fn published(dir: &Path) -> PathBuf {
-    dir.join("published")
 }
 
 // Relative/absolute spellings of an existing directory are not conflicting
@@ -43,25 +44,45 @@ pub(super) fn sidecar(record: &Record, suffix: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn write_manifest(record: &Record, pinned: bool) -> Result<()> {
+    if !record.path.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    manifest(record, pinned, false)
+}
+pub(crate) fn retire_manifest(record: &Record) -> Result<()> {
+    manifest(record, false, true)
+}
+fn manifest(record: &Record, pinned: bool, retired: bool) -> Result<()> {
     let path = sidecar(record, "transfer.json")?;
     let manifest = Manifest {
         version: 1,
         magnet: record.magnet,
-        active: record.active,
+        active: !retired && record.active,
         seed: record.seed,
         held: record.held,
         kind: record.kind.clone(),
         post: record.post.clone(),
         pinned,
+        retired,
     };
-    atomic(&path, &serde_json::to_vec_pretty(&manifest)?)
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    if path.is_file()
+        && fs::symlink_metadata(&path)?.is_file()
+        && fs::metadata(&path)?.len() == bytes.len() as u64
+        && fs::read(&path)? == bytes
+    {
+        return Ok(());
+    }
+    atomic(&path, &bytes)
 }
 
 pub(super) fn discover(root: &Path) -> Result<(Vec<Discovered>, Vec<String>)> {
     if !root.exists() {
         return Ok((vec![], vec![]));
     }
-    reject_symlinks(root)?;
+    if fs::symlink_metadata(root)?.is_symlink() {
+        bail!("Symlink in torrent root")
+    }
     let mut records = vec![];
     let mut errors = vec![];
     for entry in fs::read_dir(root)? {
@@ -77,7 +98,7 @@ pub(super) fn discover(root: &Path) -> Result<(Vec<Discovered>, Vec<String>)> {
             }
             continue;
         };
-        let record = (|| -> Result<Discovered> {
+        let record = (|| -> Result<Option<Discovered>> {
             if !valid_id(id) || !entry.file_type()?.is_file() {
                 bail!("Invalid transfer manifest")
             }
@@ -90,7 +111,10 @@ pub(super) fn discover(root: &Path) -> Result<(Vec<Discovered>, Vec<String>)> {
             if manifest.version != 1 {
                 bail!("Unsupported transfer manifest")
             }
-            Ok(Discovered {
+            if manifest.retired {
+                return Ok(None);
+            }
+            Ok(Some(Discovered {
                 record: Record {
                     id: id.into(),
                     magnet: manifest.magnet,
@@ -102,111 +126,66 @@ pub(super) fn discover(root: &Path) -> Result<(Vec<Discovered>, Vec<String>)> {
                     post: manifest.post,
                 },
                 pinned: manifest.pinned,
-            })
+            }))
         })();
         match record {
-            Ok(record) => records.push(record),
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => (),
             Err(error) => errors.push(format!("Torrent {id}: {error:#}")),
         }
     }
     Ok((records, errors))
 }
 
-pub(super) fn move_record(record: &Record, root: &Path) -> Result<Record> {
-    let mut moved = record.clone();
-    if record.path.parent() == Some(root) {
-        return Ok(moved);
-    }
-    fs::create_dir_all(root)?;
-    reject_symlinks(root)?;
-    let target = root.join(&record.id);
-    if target.exists() {
-        bail!(
-            "Destination already contains torrent {}; files preserved",
-            record.id
-        )
-    }
-    reject_symlinks(&record.path)?;
-    for suffix in ["source", "resume", "info", "transfer.json", "external"] {
-        if root.join(format!("{}.{suffix}", record.id)).exists() {
-            bail!(
-                "Destination metadata conflicts for {}; files preserved",
-                record.id
-            )
+impl Engine {
+    pub(crate) fn restore_author(&mut self) -> Result<()> {
+        let Some(view) = self.publication_view.as_ref() else {
+            return Ok(());
+        };
+        let known: BTreeSet<_> = view
+            .borrow()
+            .retention
+            .values()
+            .flatten()
+            .filter(|id| !self.store.records.iter().any(|r| &r.id == *id))
+            .cloned()
+            .collect();
+        if known.is_empty() {
+            return Ok(());
         }
-    }
-    if !sidecar(record, "source")?.is_file() {
-        bail!("Transfer source missing; files preserved")
-    }
-    // Make the destination self-contained before moving its payload. A crash
-    // before the rename leaves the original complete; after it, the new root
-    // can be discovered even if the central registry still names the old path.
-    for suffix in ["source", "resume", "info", "transfer.json", "external"] {
-        let from = sidecar(record, suffix)?;
-        if from.exists() {
-            let to = root.join(format!("{}.{suffix}", record.id));
-            fs::copy(&from, &to)?;
-            if fs::read(&from)? != fs::read(&to)? {
-                bail!("Transfer metadata copy failed")
+        let mut changed = false;
+        for root in roots(&self.store) {
+            if !root.is_dir() {
+                continue;
+            }
+            let (items, _) = discover(&root)?;
+            for item in items {
+                let record = item.record;
+                if !known.contains(&record.id)
+                    || record.kind != "owned_catalog"
+                    || !root_for(&self.dir, &record.id).is_ok_and(|base| base == root)
+                    || self.store.records.iter().any(|r| r.id == record.id)
+                {
+                    continue;
+                }
+                if let Err(error) = self.restore_record(&record) {
+                    self.failures
+                        .insert(record.id.clone(), format!("Restore: {error:#}"));
+                }
+                self.store.retention.register_asset(&record.id)?;
+                if item.pinned {
+                    self.store.retention.pin(&record.id)?;
+                }
+                self.store.layout.detached.remove(&record.id);
+                self.store.records.push(record);
+                changed = true;
             }
         }
-    }
-    // Rename is atomic on the same volume. Across volumes, copy to a temporary
-    // directory and verify every byte before replacing the old location.
-    if let Err(error) = fs::rename(&record.path, &target) {
-        if error.raw_os_error() != Some(18) {
-            return Err(error.into());
+        if changed {
+            self.persist()?;
         }
-        let temp = root.join(format!("{}.moving", record.id));
-        if temp.exists() {
-            bail!("Interrupted transfer move: {}", temp.display())
-        }
-        copy_tree(&record.path, &temp)?;
-        verify_tree(&record.path, &temp)?;
-        fs::rename(&temp, &target)?;
-        fs::remove_dir_all(&record.path)?;
+        Ok(())
     }
-    moved.path = target;
-    for suffix in ["source", "resume", "info", "transfer.json", "external"] {
-        let from = sidecar(record, suffix)?;
-        if from.exists() {
-            fs::remove_file(from)?;
-        }
-    }
-    Ok(moved)
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), target)?;
-        } else {
-            bail!("Unsafe transfer entry")
-        }
-    }
-    Ok(())
-}
-
-fn verify_tree(from: &Path, to: &Path) -> Result<()> {
-    let a = fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
-    let b = fs::read_dir(to)?.collect::<std::io::Result<Vec<_>>>()?;
-    if a.len() != b.len() {
-        bail!("Transfer copy differs")
-    }
-    for entry in a {
-        let other = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            verify_tree(&entry.path(), &other)?;
-        } else if fs::read(entry.path())? != fs::read(other)? {
-            bail!("Transfer copy differs")
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -215,7 +194,9 @@ mod tests {
 
     #[test]
     fn both_roots_use_the_same_restorable_layout_and_moves_preserve_bytes() {
-        let dir = std::env::temp_dir().join(format!("feedtorrent-storage-{}", std::process::id()));
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("feedtorrent-storage-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let downloads = dir.join("downloads");
         let published = dir.join("published");
@@ -239,7 +220,14 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(found.len(), 1);
         assert!(!found[0].pinned);
-        let moved = move_record(&found[0].record, &published).unwrap();
+        let plan = moves::plan(std::slice::from_ref(&downloads), &published).unwrap();
+        assert_eq!(plan.transfers.len(), 1);
+        ensure_directory(&published).unwrap();
+        moves::execute(&dir, &plan.transfers, |_| {}).unwrap();
+        let moved = Record {
+            path: published.join(id),
+            ..found[0].record.clone()
+        };
         let (found, errors) = discover(&published).unwrap();
         assert!(errors.is_empty());
         assert_eq!(found[0].record.path, moved.path);
@@ -288,7 +276,10 @@ mod tests {
         write_manifest(&record, true).unwrap();
         assert!(discover(&downloads).unwrap().0[0].pinned);
         fs::write(published.join(format!("{id}.source")), b"conflict").unwrap();
-        assert!(move_record(&record, &published).is_err());
+        assert!(!moves::plan(&[downloads], &published)
+            .unwrap()
+            .conflicts
+            .is_empty());
         assert!(record.path.exists());
         assert_eq!(
             fs::read(published.join(format!("{id}.source"))).unwrap(),

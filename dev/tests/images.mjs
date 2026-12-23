@@ -1,9 +1,9 @@
-import { sourceEntries } from './helpers.mjs';
+import { managedPath, readPost, snapshotAuthor } from './author-fixture.mjs';
 import { evidencePath } from './runtime.mjs';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, mkdir, rename, symlink, rm } from 'node:fs/promises';
+import { writeFile, readFile, symlink, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cleanup, startApp, temporary } from './helpers.mjs';
+import { cleanup, startApp, temporary, sourceEntries } from './helpers.mjs';
 import { png, imageTorrent, preloadImages } from './image-fixtures.mjs';
 const root = await temporary(),
   checks = [];
@@ -51,6 +51,7 @@ try {
   const file = join(root, 'photo.png');
   await writeFile(file, png());
   const sources = await sourceEntries([file]);
+  sources.entries[0].copy = false;
   const password = 'image test passphrase';
   await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
   const post = await app.api('/api/publishing', { action: 'create_post', title: 'Photos' });
@@ -78,7 +79,8 @@ try {
     revision: String(revision),
     path: 'photo.png',
   });
-  const before = await readFile(join(root, 'app', 'state', 'publishing.json'));
+  const state = join(root, 'app/state');
+  const before = await snapshotAuthor(state, post.id);
   const r = await image(query());
   assert.equal(r.status, 200);
   assert.equal(r.headers.get('content-type'), 'image/png');
@@ -95,20 +97,32 @@ try {
     assert.equal((await image({ ...query(), path })).status, 400);
   assert.equal((await image({ ...query(), page: '2' })).status, 400);
   assert.equal((await image({ ...query(), revision: '0' })).status, 400);
-  assert.deepEqual(await readFile(join(root, 'app', 'state', 'publishing.json')), before);
+  assert.deepEqual(await snapshotAuthor(state, post.id), before);
   pass(
     'owned draft attachment streams exact bytes with authentication, context/revision and path checks without writing the draft',
   );
   await writeFile(file, Buffer.alloc(png().length, 42));
   assert.equal((await image(query())).status, 400);
   await rm(file);
-  await symlink(join(root, 'app', 'state', 'publishing.json'), file);
+  assert.equal((await image(query())).status, 400);
+  await symlink(join(state, 'author.json'), file);
   assert.equal((await image(query())).status, 400);
   await rm(file);
   pass('modified, missing and substituted symlink sources cannot be served');
   await writeFile(file, png());
   draft.pages[0].entries = (await sourceEntries([file])).entries;
   await save();
+  const managed = await readPost(state, post.id);
+  const local = managedPath(
+    join(state, 'posts', post.id, 'draft'),
+    managed.draft.pages[0].entries[0].files[0].source,
+  );
+  assert.deepEqual(await readFile(local), png());
+  await rm(file);
+  const fromDraft = await image(query());
+  assert.equal(fromDraft.status, 200);
+  assert.deepEqual(Buffer.from(await fromDraft.arrayBuffer()), png());
+  pass('copied images remain available from the draft after removing the external original');
   for (const text of [
     '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
     '<html><script>alert(1)</script></html>',

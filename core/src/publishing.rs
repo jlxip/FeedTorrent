@@ -172,7 +172,7 @@ pub fn confirmed(f: &Owned) -> Option<Published> {
         })
     })
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PageRef {
     pub fingerprint: String,
@@ -252,6 +252,7 @@ pub enum Command {
         id: String,
         page: u64,
         infohash: String,
+        sha256: Option<String>,
     },
     SaveDraft {
         id: String,
@@ -293,6 +294,9 @@ pub struct Pending {
     pub id: u64,
     pub revision: u64,
     pub draft: Draft,
+    // Only an explicit Publish binds the frozen draft to the signed revision.
+    #[serde(default)]
+    pub snapshot: bool,
     pub phase: String,
     pub retry_at: Option<u64>,
     pub signed: Option<SignedRecord>,
@@ -355,14 +359,19 @@ pub fn allocate(lib: &mut Library) -> Result<u64> {
 }
 pub fn pending(f: &Owned, id: u64, signed: bool, now: u64) -> Pending {
     Pending {
-        prepared_at: Some(now / 1000),
+        prepared_at: (!signed).then_some(now / 1000),
         id,
         revision: if signed {
             f.signed_revision
         } else {
             f.revision
         },
-        draft: f.draft.clone(),
+        draft: if signed {
+            Draft::new("Published".into())
+        } else {
+            f.draft.clone()
+        },
+        snapshot: !signed,
         phase: "Queued".into(),
         retry_at: None,
         signed: signed.then(|| f.record.clone()).flatten(),
@@ -391,14 +400,25 @@ pub fn recover(lib: &mut Library, now: u64) -> Result<bool> {
                 .checked_add(1)
                 .context("Publication identifiers exhausted")?;
             if f.signed_revision == 0 {
+                // A v1 operation may lack the identity of its frozen revision.
+                // Keep its signature but never use this fallback as proof of a clean draft.
                 f.signed_revision = f.published_revision.max(f.revision);
+                f.synchronization.uncertain_revision = Some(f.revision);
+                f.synchronization.forget_baseline();
             }
             f.pending = Some(pending(f, id, true, now));
             changed = true;
         }
         if let Some(p) = &mut f.pending {
             changed = true;
-            if p.signed.is_some() {
+            if let Some(record) = &p.signed {
+                if !p.snapshot
+                    && f.published_sequence == Some(record.sequence)
+                    && f.published_revision == p.revision
+                {
+                    p.draft = Draft::new("Published".into());
+                    p.prepared_at = None;
+                }
                 p.phase = "Queued".into();
                 p.retry_at = None;
                 f.state = "Publication pending".into();
@@ -766,6 +786,9 @@ impl Controller {
                 if c.posts.contains_key(&id) {
                     if profile {
                         bail!("A profile already exists locally");
+                    }
+                    if c.posts[&id].draft != draft {
+                        bail!("The post already has different content; both drafts were preserved")
                     }
                     return Ok(serde_json::json!({"id":id,"revision":c.posts[&id].revision}));
                 }
@@ -1138,12 +1161,23 @@ pub fn signed(
     check_operation(library, id, operation)?;
     let mut c = library.clone();
     let f = c.posts.get_mut(id).unwrap();
+    let key = bep46::parse_magnet(&f.magnet)?;
+    let verified = record.verify(&key)?;
+    let p = f.pending.as_mut().unwrap();
+    if let Some(existing) = &p.signed {
+        if existing.verify(&key)? != verified || p.pages != pages {
+            bail!("Signed publication changed during retry");
+        }
+        // Native announces a stored record through the same callback as a new
+        // signature. Replaying it must not claim local authorship.
+        p.phase = "Publishing".into();
+        f.state = "Publication pending".into();
+        return Ok(c);
+    }
     if f.published.is_none() {
         f.published = confirmed(f);
     }
     let p = f.pending.as_mut().unwrap();
-    let key = bep46::parse_magnet(&f.magnet)?;
-    let verified = record.verify(&key)?;
     if let Some(previous) = &f.record {
         select_mutable(Some(&previous.verify(&key)?), verified)?;
     }
@@ -1179,31 +1213,32 @@ pub fn finished(
     let p = f.pending.as_mut().unwrap();
     match result {
         Ok(_) => {
-            if let Some(record) = &p.signed {
-                f.published_sequence = Some(record.sequence);
-            }
-            // Only an acknowledged operation becomes the reader's publication.
-            if let Some(record) = &p.signed {
-                if let Ok(key) = bep46::parse_magnet(&f.magnet) {
-                    if let Some(pointer) = record
-                        .verify(&key)
-                        .ok()
-                        .and_then(|r| TorrentPointer::from_record(&key, r).ok())
-                    {
-                        let root = hex(&pointer.infohash());
-                        if p.pages.values().any(|page| page.hash == root) {
-                            f.published = Some(Published {
-                                root,
-                                pages: p.pages.clone(),
-                            });
-                        }
-                    }
+            let record = p
+                .signed
+                .as_ref()
+                .context("Publication has no signed record")?;
+            if f.published_sequence != Some(record.sequence) || f.published_revision != p.revision {
+                let key = bep46::parse_magnet(&f.magnet)?;
+                let pointer = TorrentPointer::from_record(&key, record.verify(&key)?)?;
+                let root = hex(&pointer.infohash());
+                if p.pages.values().any(|page| page.hash == root) {
+                    f.published = Some(Published {
+                        root,
+                        pages: p.pages.clone(),
+                    });
                 }
+                if p.snapshot {
+                    f.synchronization.baseline = Some(p.draft.fingerprint());
+                    f.synchronization.uncertain_revision = None;
+                } else if f.published_revision != p.revision {
+                    // A reactivated or legacy signature can lack its original draft.
+                    f.synchronization.forget_baseline();
+                }
+                f.published_revision = p.revision;
+                f.published_sequence = Some(record.sequence);
+                f.synchronization.adopted_from = None;
+                f.synchronization.externally_adopted = false;
             }
-            f.published_revision = p.revision;
-            f.synchronization.baseline = Some(p.draft.fingerprint());
-            f.synchronization.adopted_from = None;
-            f.synchronization.externally_adopted = false;
             f.pending = None;
             f.state = "Published".into();
             f.error.clear();
@@ -1346,7 +1381,7 @@ pub fn reader_draft(
             )
         })
     }) {
-        f.revision == f.published_revision
+        synchronization::clean(f)
     } else {
         bep46::parse_magnet(&f.magnet)
             .ok()
@@ -1380,6 +1415,9 @@ pub fn next_renewal(
         })
         .map(|f| f.id.clone())
 }
+
+#[cfg(test)]
+mod renewal_tests;
 
 #[cfg(test)]
 mod profile_tests {

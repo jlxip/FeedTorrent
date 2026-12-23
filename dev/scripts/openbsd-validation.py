@@ -59,7 +59,7 @@ def sync(root,archive):
  with tarfile.open(archive) as tar:
   for m in tar:
    path=Path(m.name)
-   if not m.isfile() or path.is_absolute() or '..' in path.parts or any(x in path.parts for x in ['.git','.runtime','.tools','node_modules','target','dist']) or str(path).startswith('backends/libtorrent/vendor/'):raise RuntimeError('Not a source-only archive: '+m.name)
+   if not m.isfile() or path.is_absolute() or '..' in path.parts or any(x in path.parts for x in ['.git','.runtime','.tools','node_modules','target','dist']) or not path.parts or path.parts[0] in ['user','torrents','downloads'] or str(path).startswith('backends/libtorrent/vendor/'):raise RuntimeError('Not a source-only archive: '+m.name)
    value=tar.extractfile(m).read();name=str(path);current[name]=hashlib.sha256(value).hexdigest();dest=source_path(workspace,path)
    if not dest.exists() or sha(dest)!=current[name]:dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(value)
  for name in set(previous)-set(current):

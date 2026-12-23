@@ -68,13 +68,18 @@ impl Work {
             })?;
         self.wait(&rx)?.map_err(anyhow::Error::msg)
     }
-    pub fn signed(&self, record: SignedRecord, pages: BTreeMap<u64, PageRef>) -> Result<()> {
+    pub fn signed(
+        &self,
+        record: SignedRecord,
+        pages: BTreeMap<u64, PageRef>,
+        mut hashes: Vec<String>,
+    ) -> Result<()> {
         self.check()?;
         *self
             .secrets
             .lock()
             .map_err(|_| anyhow!("Publishing credentials unavailable"))? = None;
-        let hashes = pages.values().map(|p| p.hash.clone()).collect();
+        hashes.extend(pages.values().map(|p| p.hash.clone()));
         let (reply, rx) = mpsc::channel();
         self.tx
             .try_send(Message::Signed {
@@ -179,6 +184,7 @@ struct Manager {
     recovering: BTreeMap<String, Running>,
     handles: Vec<std::thread::JoinHandle<()>>,
     renewals: BTreeMap<String, Instant>,
+    cleanup: BTreeSet<String>,
     retry_delay: Duration,
     stopping: bool,
     update_waiting: bool,
@@ -197,11 +203,42 @@ impl Manager {
             .collect();
         value
     }
-    fn commit(&mut self, candidate: Library) -> Result<()> {
-        persist(&self.dir, &candidate)?;
-        self.lib = candidate;
+    fn commit(&mut self, mut candidate: Library) -> Result<()> {
+        author::save_posts(&self.dir, &self.lib, &mut candidate, None)?;
         self.error.clear();
+        self.adopt(candidate);
         Ok(())
+    }
+    fn adopt(&mut self, candidate: Library) {
+        for (id, prior) in &self.lib.posts {
+            if candidate.posts.get(id).is_none_or(|post| {
+                prior.draft != post.draft
+                    || prior
+                        .pending
+                        .as_ref()
+                        .is_some_and(|old| post.pending.as_ref().is_none_or(|new| old.id != new.id))
+            }) || self.lib.recoveries.contains_key(id) && !candidate.recoveries.contains_key(id)
+            {
+                self.cleanup.insert(id.clone());
+            }
+        }
+        self.lib = candidate;
+        self.collect();
+    }
+    fn collect(&mut self) {
+        let mut deferred = BTreeSet::new();
+        for id in std::mem::take(&mut self.cleanup) {
+            if self.running.contains_key(&id)
+                || self.recovering.contains_key(&id)
+                || self.lib.recoveries.contains_key(&id)
+            {
+                deferred.insert(id);
+            } else if let Err(error) = author::collect_post(&self.dir, &self.lib, &id) {
+                self.error = format!("Draft cleanup: {error:#}");
+                deferred.insert(id);
+            }
+        }
+        self.cleanup = deferred;
     }
     fn clear_secret(&mut self, operation: u64) {
         if let Some(secret) = self.secrets.remove(&operation) {
@@ -235,32 +272,35 @@ impl Manager {
         let lib = &self.lib;
         let dir = &self.dir;
         match command {
-            Command::InspectEntry { id, page, infohash } => {
+            Command::InspectEntry {
+                id,
+                page,
+                infohash,
+                sha256,
+            } => {
                 let f = lib.posts.get(&id).context("Own post not found")?;
-                let p = f
+                let page = f
                     .draft
                     .pages
                     .iter()
                     .find(|p| p.id == page)
                     .context("Page unavailable")?;
-                let data = p
+                let data = page
                     .entries
                     .iter()
-                    .find_map(|entry| {
-                        if let feedtorrent_posts::publishing::Entry::Torrent { data, .. } = entry {
-                            if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
-                                feedtorrent_bep::bep49::inspect_item(data)
-                            {
-                                if hex(&t.infohash()) == infohash {
-                                    return Some(data);
-                                }
-                            }
+                    .find_map(|e| match e {
+                        feedtorrent_posts::publishing::Entry::StoredTorrent { data, .. }
+                            if data.infohash == infohash
+                                && sha256.as_ref().is_none_or(|sha| sha == &data.sha256) =>
+                        {
+                            Some(data)
                         }
-                        None
+                        _ => None,
                     })
                     .context("Torrent is not referenced by this draft page")?;
-                let mut view = crate::content::preview(data)?;
-                view["source"] = serde_json::json!(data);
+                let bytes = author::torrent(&author::files(dir, &id, true), data)?;
+                let mut view = crate::content::preview(&bytes)?;
+                view["source"] = serde_json::json!(bytes);
                 Ok(view)
             }
             Command::ReadImage {
@@ -273,7 +313,7 @@ impl Manager {
                 if f.revision != revision {
                     bail!("Draft changed")
                 }
-                crate::images::draft_source(&f.draft, page, &path)
+                crate::images::draft_source(&author::files(dir, &id, true), &f.draft, page, &path)
             }
             Command::GetPost { id } => {
                 let f = lib.posts.get(&id).context("Own post not found")?;
@@ -295,15 +335,32 @@ impl Manager {
                     getrandom::fill(&mut entropy[..])
                         .map_err(|_| anyhow!("Cannot obtain post entropy"))?;
                 }
-                let transition = feedtorrent_core::publishing::command(
+                let token = if let Command::CreateFromDraft { token, .. } = &command {
+                    Some(token.clone())
+                } else {
+                    None
+                };
+                let saved = if let Command::SaveDraft { id, .. } = &command {
+                    Some(id.clone())
+                } else {
+                    None
+                };
+                let mut transition = feedtorrent_core::publishing::command(
                     &self.lib,
                     command,
                     self.running.keys().cloned().collect(),
                     crate::organization::now_us(),
                     *entropy,
                 )?;
-                persist(&self.dir, &transition.library)?;
-                self.lib = transition.library;
+                let binding = token
+                    .as_deref()
+                    .zip(transition.reply["id"].as_str())
+                    .filter(|(_, id)| !self.lib.posts.contains_key(*id));
+                author::save_posts(&self.dir, &self.lib, &mut transition.library, binding)?;
+                self.adopt(transition.library);
+                if let Some(id) = saved {
+                    transition.reply["draft"] = serde_json::json!(self.lib.posts[&id].draft);
+                }
                 for effect in transition.effects {
                     match effect {
                         feedtorrent_core::publishing::CommandEffect::Credentials {
@@ -374,6 +431,7 @@ impl Manager {
                 .is_none_or(|p| p.id != operation)
         {
             self.clear_secret(operation);
+            self.collect();
             return;
         }
         let credentials = self
@@ -554,30 +612,12 @@ impl Manager {
                         else {
                             bail!("Invalid recovery package");
                         };
-                        let destination = dir
-                            .join("publishing-assets")
-                            .join(format!("recovered-{id}-{operation}-{hash}"));
-                        fs::create_dir_all(&destination)?;
-                        reject_symlinks(&destination)?;
-                        for (index, source) in package.files.iter_mut().enumerate() {
-                            crate::creation::verify_source(source)?;
-                            let target = destination.join(index.to_string());
-                            {
-                                let temporary = destination.join(format!("{index}.part"));
-                                let _ = fs::remove_file(&temporary);
-                                crate::creation::copy_stream(
-                                    Path::new(&source.source),
-                                    &temporary,
-                                    &cancel,
-                                )?;
-                                fs::rename(temporary, &target)?;
-                            }
-                            source.source = crate::creation::source_path(&target)?
-                                .to_string_lossy()
-                                .into_owned();
-                            source.modified = crate::creation::stamp(&target)?;
-                        }
-                        job.catalog(&magnet, package, |source| File::open(&source.source))?;
+                        let folder = author::recover_files(&dir, &id, &mut package.files, &cancel)?;
+                        job.catalog(&magnet, package, |source| {
+                            let path = crate::creation::source_path(&folder.join(&source.modified))
+                                .map_err(std::io::Error::other)?;
+                            File::open(path)
+                        })?;
                     }
                 })();
                 let _ = tx.send(Message::RecoveryFinished {
@@ -723,6 +763,7 @@ impl Manager {
                 error,
             } => {
                 self.recovering.remove(&id);
+                self.collect();
                 if let Some(error) = error {
                     if let Some(job) = self.lib.recoveries.get_mut(&id).filter(|job| {
                         job.revision == revision
@@ -804,6 +845,7 @@ impl Manager {
                 let result = if let Some(error) = &self.disabled {
                     Err(anyhow!(error.clone()))
                 } else if self.running.is_empty()
+                    && self.recovering.is_empty()
                     && self.lib.posts.values().all(|f| f.pending.is_none())
                 {
                     File::open(path)
@@ -852,12 +894,11 @@ pub(super) fn start(
     use std::os::unix::fs::PermissionsExt;
     let dir = data_dir.to_path_buf();
     let initial = (|| -> Result<Library> {
-        fs::create_dir_all(dir.join("published"))?;
-        reject_symlinks(&dir.join("published"))?;
+        author::recover(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let mut lib = load(&dir)?;
         if recover(&mut lib)? {
-            persist(&dir, &lib)?;
+            author::save_posts(&dir, &Library::default(), &mut lib, None)?;
         }
         Ok(lib)
     })();
@@ -878,6 +919,7 @@ pub(super) fn start(
         view: view_rx,
     };
     let thread = std::thread::spawn(move || {
+        let cleanup = lib.posts.keys().cloned().collect();
         let mut m = Manager {
             dir,
             lib,
@@ -891,10 +933,12 @@ pub(super) fn start(
             recovering: BTreeMap::new(),
             handles: vec![],
             renewals: BTreeMap::new(),
+            cleanup,
             retry_delay,
             stopping: false,
             update_waiting: false,
         };
+        m.collect();
         loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(message) => m.message(message),

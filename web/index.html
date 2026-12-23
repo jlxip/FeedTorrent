@@ -569,20 +569,45 @@
     <dialog id="publishing-keys-dialog" aria-labelledby="own-keys-heading" class="dialog">
       <div class="dialog-surface">
         <header><h2 id="own-keys-heading">Manage keys</h2></header>
-        <div class="own-actions">
-          <button class="btn" id="own-export-keys" data-variant="outline">
-            Keys and identities</button
-          ><button class="btn" id="own-export-full" data-variant="outline">
-            Full publishing backup
-          </button>
-        </div>
+        <section class="backup-options" aria-labelledby="own-backup-heading">
+          <h3 class="label" id="own-backup-heading">Download backup</h3>
+          <div class="own-actions">
+            <button
+              type="button"
+              class="btn"
+              id="own-export-keys"
+              data-variant="outline"
+              aria-describedby="own-keys-help"
+              disabled
+            >
+              Keys only
+            </button>
+            <button
+              type="button"
+              class="btn"
+              id="own-export-full"
+              data-variant="outline"
+              aria-describedby="own-author-help"
+              hidden
+            >
+              Author backup
+            </button>
+          </div>
+          <p class="muted" id="own-keys-help">
+            Keys only saves your encrypted identity and post references.
+          </p>
+          <p class="muted" id="own-author-help" hidden>
+            Author backup also saves drafts, published versions and their files. Only the identity
+            is encrypted. You can back up drafts before creating a key.
+          </p>
+        </section>
         <form id="own-import-form">
           <h3 class="label" id="own-import-heading">Import backup</h3>
           <div class="field">
             <input
               type="file"
               id="own-import-file"
-              accept=".tar"
+              accept=".zip,.tar"
               required
               class="input"
               aria-describedby="own-import-error"
@@ -594,11 +619,13 @@
             ><input
               type="password"
               id="own-import-password"
-              required
               autocomplete="current-password"
               class="input"
-              aria-describedby="own-import-error"
+              aria-describedby="own-import-hint own-import-error"
             />
+            <p class="muted" id="own-import-hint" hidden>
+              Leave blank if the backup contains no identity.
+            </p>
           </div>
           <p class="transfer-error" role="alert" id="own-import-error"></p>
           <div class="form-actions"><button class="btn">Import</button></div>
@@ -856,45 +883,74 @@
           <p id="browser-limits" class="muted" hidden>
             Keep this page open to share files. Export your keys before clearing site data.
           </p>
-          <div class="field">
-            <div class="field-label">
-              <label for="download-dir" class="label">Download folder</label>
+          <section id="storage-settings" aria-labelledby="storage-heading" hidden>
+            <h3 id="storage-heading">Storage</h3>
+            <div class="field">
+              <div class="field-label">
+                <label for="download-dir" class="label">Torrent folder</label>
+                <button
+                  type="button"
+                  class="btn help-control"
+                  data-variant="ghost"
+                  data-size="icon-xs"
+                  data-help="download-dir-help"
+                  aria-label="About torrent folder"
+                  aria-describedby="download-dir-help"
+                >
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M12 16v-4M12 8h.01" />
+                  </svg>
+                </button>
+                <span id="download-dir-help" class="field-tooltip" role="tooltip" hidden
+                  >Relative to server's working directory</span
+                >
+              </div>
+              <input
+                class="input"
+                id="download-dir"
+                autofocus
+                required
+                autocomplete="off"
+                aria-describedby="download-dir-help settings-error"
+                type="text"
+              />
+            </div>
+            <div class="own-actions">
               <button
                 type="button"
-                class="btn help-control"
-                data-variant="ghost"
-                data-size="icon-xs"
-                data-help="download-dir-help"
-                aria-label="About download folder"
-                aria-describedby="download-dir-help"
+                class="btn"
+                data-variant="outline"
+                id="storage-open"
+                aria-haspopup="dialog"
               >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M12 16v-4M12 8h.01" />
-                </svg>
+                Orphaned torrents <span id="storage-count" aria-hidden="true"></span>
               </button>
-              <span id="download-dir-help" class="field-tooltip" role="tooltip" hidden
-                >Relative to server's working directory</span
+              <button
+                type="button"
+                class="btn"
+                data-variant="outline"
+                id="storage-review"
+                aria-haspopup="dialog"
+                hidden
               >
+                Review move
+              </button>
             </div>
-            <input
-              class="input"
-              id="download-dir"
-              autofocus
-              required
-              autocomplete="off"
-              aria-describedby="download-dir-help settings-error"
-              type="text"
-            />
-          </div>
+            <p class="muted" id="storage-pending" hidden>
+              Some torrents need your permission to move to another volume.
+            </p>
+            <p class="muted" id="storage-progress" role="status"></p>
+            <p class="transfer-error" id="storage-unavailable" role="alert"></p>
+          </section>
           <div class="field">
             <div class="field-label">
               <label for="peer-port" class="label">Listening port</label>
@@ -1121,6 +1177,130 @@
             stroke-width="2"
             stroke-linecap="round"
             stroke-linejoin="round"
+          >
+            <path d="m18 6-12 12M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </dialog>
+    <dialog id="storage-dialog" class="dialog" aria-labelledby="storage-orphans-heading">
+      <div class="dialog-surface">
+        <header><h2 id="storage-orphans-heading">Orphaned torrents</h2></header>
+        <p class="muted">
+          Recovery checks local files, downloads missing pieces and follows your current seeding
+          settings.
+        </p>
+        <details id="storage-locations">
+          <summary>Storage locations</summary>
+          <ul class="muted"></ul>
+        </details>
+        <fieldset id="storage-controls">
+          <div class="own-actions">
+            <div class="field" data-orientation="horizontal" id="storage-all">
+              <input id="storage-select" type="checkbox" class="input" />
+              <label class="label" for="storage-select">Select all</label>
+            </div>
+            <button type="button" id="storage-refresh" class="btn" data-variant="outline">
+              Refresh
+            </button>
+            <button type="button" id="storage-recover" class="btn" disabled>
+              Recover selected
+            </button>
+          </div>
+          <p id="storage-status" role="status"></p>
+          <p id="storage-error" role="alert" class="transfer-error"></p>
+          <ul id="storage-list" aria-labelledby="storage-orphans-heading"></ul>
+          <input
+            type="file"
+            id="storage-metadata"
+            accept=".torrent"
+            aria-label="Original .torrent"
+            hidden
+          />
+        </fieldset>
+        <button
+          type="button"
+          class="btn modal-close"
+          data-variant="ghost"
+          data-size="icon-sm"
+          data-close
+          aria-label="Close"
+        >
+          <svg
+            aria-hidden="true"
+            focusable="false"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+          >
+            <path d="m18 6-12 12M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </dialog>
+    <dialog id="storage-move-dialog" class="dialog" aria-labelledby="storage-move-heading">
+      <div class="dialog-surface">
+        <header><h2 id="storage-move-heading">Move existing torrents?</h2></header>
+        <p id="storage-move-summary"></p>
+        <p class="muted" id="storage-move-path"></p>
+        <p class="muted" id="storage-copy" hidden>
+          Moving between volumes requires a copy. FeedTorrent verifies each torrent before removing
+          its previous copy.
+        </p>
+        <p class="transfer-error" id="storage-conflicts" role="alert"></p>
+        <form method="dialog" class="storage-choice">
+          <button class="btn" data-variant="outline" value="keep">Keep in place</button>
+          <button class="btn" id="storage-move" value="move">Move torrents</button>
+        </form>
+        <button
+          type="button"
+          class="btn modal-close"
+          data-variant="ghost"
+          data-size="icon-sm"
+          data-close
+          aria-label="Close"
+        >
+          <svg
+            aria-hidden="true"
+            focusable="false"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+          >
+            <path d="m18 6-12 12M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </dialog>
+    <dialog id="storage-delete-dialog" class="dialog" aria-labelledby="storage-delete-heading">
+      <div class="dialog-surface">
+        <header><h2 id="storage-delete-heading">Delete downloaded files?</h2></header>
+        <p id="storage-delete-summary"></p>
+        <p class="muted" id="storage-delete-path"></p>
+        <form method="dialog" class="storage-choice">
+          <button class="btn" data-variant="outline" value="cancel">Cancel</button>
+          <button class="btn" data-variant="destructive" value="delete">Delete files</button>
+        </form>
+        <button
+          type="button"
+          class="btn modal-close"
+          data-variant="ghost"
+          data-size="icon-sm"
+          data-close
+          aria-label="Close"
+        >
+          <svg
+            aria-hidden="true"
+            focusable="false"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
           >
             <path d="m18 6-12 12M6 6l12 12" />
           </svg>

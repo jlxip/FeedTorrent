@@ -925,7 +925,7 @@ mod tests {
     fn registry_write_failure_does_not_remove_the_payload_hold() {
         let dir =
             std::env::temp_dir().join(format!("feedtorrent-approval-fault-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = ensure_directory(&dir).unwrap();
         let args = Args {
             data_dir: Some(dir.clone()),
             download_dir: None,
@@ -940,7 +940,8 @@ mod tests {
         store.settings.download_dir = dir.join("downloads").display().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
-        let mut engine = Engine::new(&args, dir.clone(), store, gateway).unwrap();
+        let mut engine =
+            Engine::new(&args, dir.clone(), store, Default::default(), gateway).unwrap();
         use feedtorrent_bep::bep49::{BuildEntry, FeedBuilder};
         let mut b = FeedBuilder::new("catalog");
         b.entries.push(BuildEntry::file(vec!["note".into()], 3));
@@ -1012,7 +1013,8 @@ mod tests {
         store.settings.download_dir = dir.join("downloads").display().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
-        let mut engine = Engine::new(&args, dir.clone(), store, gateway).unwrap();
+        let mut engine =
+            Engine::new(&args, dir.clone(), store, Default::default(), gateway).unwrap();
         let signer = feedtorrent_bep::bep44::Bep44Signer::from_seed(&[29; 32]);
         let pointer =
             feedtorrent_bep::bep46::TorrentPointer::sign(&signer, [8; 20], 1, vec![]).unwrap();
@@ -1093,7 +1095,8 @@ mod tests {
         store.settings.download_dir = path.join("downloads").display().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
-        let mut engine = Engine::new(&args, path.clone(), store, gateway).unwrap();
+        let mut engine =
+            Engine::new(&args, path.clone(), store, Default::default(), gateway).unwrap();
         let host = engine.posts.as_mut().unwrap();
         if let Some(mut udp) = host.udp.take() {
             udp.close();

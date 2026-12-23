@@ -142,6 +142,7 @@ export interface Snapshot {
   engine: string;
   transfers: Transfer[];
   settings: Settings;
+  storage_progress?: string;
   dht_nodes: number;
   listen_port: number;
   warning: string;
@@ -233,9 +234,14 @@ export type Command =
       id: string;
       file: number | null;
     }
+  | { type: 'storage_list' }
+  | { type: 'storage_plan'; path: string }
+  | { type: 'storage_recover'; id: string; data?: number[] }
+  | { type: 'storage_open' | 'storage_delete'; id: string }
   | {
       type: 'configure';
       settings: Settings;
+      move_existing?: boolean;
     };
 
 export type PostMode =

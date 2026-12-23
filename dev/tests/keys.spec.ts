@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test';
+import bencode from 'bencode';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { cleanup, startApp, temporary } from './helpers.mjs';
@@ -14,7 +16,7 @@ test('Manage keys is visible, preserves passwords only during submission, and ch
     const password = 'UI original key password',
       next = 'UI replacement key password';
     await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
-    const file = join(root, 'app/state/publishing.json'),
+    const file = join(root, 'app/state/author.json'),
       before = await readFile(file),
       original = JSON.parse(before.toString()),
       seed = decryptVault(original.vault, password);
@@ -108,7 +110,7 @@ test('Manage keys is visible, preserves passwords only during submission, and ch
   }
 });
 
-test('Manage keys exports both encrypted backups and imports with the matching password', async ({
+test('Manage keys exports both ZIP archives and imports the encrypted identity with its password', async ({
   page,
 }) => {
   const root = await temporary();
@@ -125,18 +127,22 @@ test('Manage keys exports both encrypted backups and imports with the matching p
       const download = page.waitForEvent('download');
       await page.locator('#' + id).click();
       const file = await download;
-      expect(file.suggestedFilename()).toMatch(/\.tar$/);
+      expect(file.suggestedFilename()).toBe(
+        id === 'own-export-full' ? 'feedtorrent-author.zip' : 'feedtorrent-keys.zip',
+      );
       const bytes = await readFile((await file.path())!);
-      expect(bytes.length).toBeGreaterThan(0);
+      expect(bytes.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 3, 4]));
       if (id === 'own-export-full') backup = bytes;
     }
     restored = await startApp(join(root, 'restored'));
     await page.goto(restored.url);
     await page.locator('#settings-open').click();
     await page.getByRole('button', { name: 'Manage keys', exact: true }).click();
-    await page
-      .locator('#own-import-file')
-      .setInputFiles({ name: 'publishing.tar', mimeType: 'application/x-tar', buffer: backup! });
+    await page.locator('#own-import-file').setInputFiles({
+      name: 'feedtorrent-author.zip',
+      mimeType: 'application/zip',
+      buffer: backup!,
+    });
     await page.locator('#own-import-password').fill('incorrect');
     await page.locator('#own-import-form button').click();
     await expect(page.locator('#own-import-error')).toContainText('Incorrect password');
@@ -150,10 +156,81 @@ test('Manage keys exports both encrypted backups and imports with the matching p
       .poll(async () => (await restored.api()).publishing.public_key)
       .toBe((await app.api()).publishing.public_key);
     const original = JSON.parse(
-        (await readFile(join(root, 'publisher/state/publishing.json'))).toString(),
+        (await readFile(join(root, 'publisher/state/author.json'))).toString(),
       ),
-      copy = JSON.parse((await readFile(join(root, 'restored/state/publishing.json'))).toString());
+      copy = JSON.parse((await readFile(join(root, 'restored/state/author.json'))).toString());
     expect(decryptVault(copy.vault, password)).toEqual(decryptVault(original.vault, password));
+  } finally {
+    await cleanup(root, app, restored);
+  }
+});
+
+test('Author backup restores a draft and binary attachments before the first identity', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app, restored;
+  try {
+    app = await startApp(join(root, 'author'));
+    await page.goto(app.url);
+    await page.locator('#post-add').click();
+    await page.locator('#creation-title').fill('Before publishing');
+    const id = new URL(page.url()).hash.split('/')[2];
+    const payload = Buffer.from('Files supplied by the author');
+    const bytes = Buffer.from(
+      bencode.encode({
+        info: {
+          name: 'example.bin',
+          length: payload.length,
+          'piece length': 16384,
+          pieces: createHash('sha1').update(payload).digest(),
+        },
+      }),
+    );
+    await page.locator('#creation-add-files-files').setInputFiles([
+      { name: 'example.torrent', mimeType: 'application/x-bittorrent', buffer: bytes },
+      { name: 'note.txt', mimeType: 'text/plain', buffer: payload },
+    ]);
+    await expect(page.locator('#creation-entries')).toContainText('example.torrent');
+    await expect(page.locator('#creation-entries')).toContainText('note.txt');
+    await page.locator('#creation-body').fill('Latest edit');
+    await page.locator('#settings-open').click();
+    await page.locator('#publishing-keys-open').click();
+    await expect(page.getByRole('button', { name: 'Keys only', exact: true })).toBeDisabled();
+    await expect(page.locator('#own-password-form')).toBeHidden();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Author backup', exact: true }).click();
+    const archive = await download;
+    expect(archive.suggestedFilename()).toBe('feedtorrent-author.zip');
+    const backup = await readFile((await archive.path())!);
+    expect((await app.api()).publishing.has_key).toBe(false);
+
+    restored = await startApp(join(root, 'fresh'));
+    await page.goto(restored.url);
+    await page.locator('#settings-open').click();
+    await page.locator('#publishing-keys-open').click();
+    const picker = page.locator('#own-import-file');
+    await expect(picker).toHaveAttribute('accept', '.zip,.tar');
+    await picker.setInputFiles({
+      name: archive.suggestedFilename(),
+      mimeType: 'application/zip',
+      buffer: backup,
+    });
+    await page.locator('#own-import-form button').click();
+    await expect(page.locator('#own-keys-status')).toContainText('Backup restored');
+    expect((await restored.api()).publishing.has_key).toBe(false);
+    const draft = await restored.api('/api/creation', { action: 'get_draft', id });
+    const first = draft.draft.pages[0];
+    expect(first.body).toBe('Latest edit');
+    expect(first.title).toBe('Before publishing');
+    const torrent = first.entries.find((e) => e.kind === 'stored_torrent');
+    const attachment = first.entries.find((e) => e.kind === 'files').files[0];
+    expect(torrent.data.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    const folder = join(root, 'fresh/state/posts/drafts', id);
+    expect(await readFile(join(folder, 'files', torrent.data.sha256))).toEqual(bytes);
+    const digest = createHash('sha256').update(payload).digest('hex');
+    expect(attachment.source).toContain(digest);
+    expect(await readFile(join(folder, 'files', digest))).toEqual(payload);
   } finally {
     await cleanup(root, app, restored);
   }

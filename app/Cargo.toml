@@ -28,3 +28,4 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 semver = "=1.0.28"
 sha2 = "=0.11.1"
 http-body = "=1.0.1"
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }

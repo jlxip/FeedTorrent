@@ -81,9 +81,6 @@ pub enum Entry {
     Page {
         page: u64,
     },
-    // Only the Web adapter can materialize OPFS references. Native inputs
-    // and portable publications continue to require the actual metainfo.
-    #[cfg_attr(not(target_arch = "wasm32"), serde(skip_deserializing))]
     StoredTorrent {
         name: String,
         data: StoredMetainfo,

@@ -128,11 +128,13 @@ export class PublishingUI {
   private bodyRequest = '';
   private adding = new Set<TorrentEntry['data']>();
   private importPreparing = new Set<string>();
+  private backupBusy = false;
   constructor(
     private link: (uri: string) => void,
     private addTorrent: (data: number[], id: string, post: string) => Promise<void>,
     private transfer: (id: string) => void,
     private host: ContentHost,
+    private flushDrafts: () => Promise<void>,
   ) {
     $('own-info').after(settingsButton('own'));
     this.content = new ContentPage(this.reader, host);
@@ -294,18 +296,27 @@ export class PublishingUI {
     $('own-export-full').onclick = () => this.export(true);
     $('own-import-form').onsubmit = async (e) => {
       e.preventDefault();
+      if (this.backupBusy) return;
+      this.backupBusy = true;
+      this.backupControls();
+      $('own-keys-status').textContent = 'Restoring backup…';
       try {
         const file = $<HTMLInputElement>('own-import-file').files?.[0];
         if (!file) throw Error('Select a backup');
         const password = $<HTMLInputElement>('own-import-password').value;
+        await this.flushDrafts();
         await execute({ kind: 'backup_import', file, password });
-        this.sessions.clear();
+        for (const [id, session] of this.sessions)
+          if (session.saved === session.edits) this.sessions.delete(id);
         $('own-keys-status').textContent =
-          'Backup restored; publishing disabled until you publish explicitly';
+          'Backup restored. Publishing remains disabled until you choose Publish.';
         $<HTMLFormElement>('own-import-form').reset();
       } catch (e) {
         $('own-import-error').textContent = String(e);
+        $('own-keys-status').textContent = '';
       } finally {
+        this.backupBusy = false;
+        this.backupControls();
         this.clearSecrets('publishing-keys-dialog');
       }
     };
@@ -906,7 +917,13 @@ export class PublishingUI {
               )
             : this.state?.transfers.some((t) => t.id === nested.id)
               ? this.host.call({ type: 'read_content', id: nested.id, offset }, false)
-              : api({ action: 'inspect_entry', id: this.id, page: p.id, infohash: nested.id }),
+              : api({
+                  action: 'inspect_entry',
+                  id: this.id,
+                  page: p.id,
+                  infohash: nested.id,
+                  sha256: entry.kind === 'stored_torrent' ? entry.data.sha256 : undefined,
+                }),
         download: nested.id === rootId ? () => this.downloadOwn(entry) : undefined,
       });
       return;
@@ -1071,6 +1088,7 @@ export class PublishingUI {
       $('transfer-view').hidden = true;
       $('post-view').hidden = true;
     }
+    this.backupControls();
     for (const id of ['post-add', 'publishing-keys-open'])
       $<HTMLButtonElement>(id).disabled = !connected || !state?.ready;
     if (!active) {
@@ -1378,17 +1396,33 @@ export class PublishingUI {
       this.error(e);
     }
   }
+  private backupControls() {
+    const hasKey = !!this.state?.publishing.has_key;
+    const disabled =
+      !this.connected || !this.state?.ready || this.backupBusy || !!this.state?.storage_progress;
+    $('own-password-form').hidden = !hasKey;
+    $<HTMLButtonElement>('own-export-keys').disabled = disabled || !hasKey;
+    $<HTMLButtonElement>('own-export-full').disabled = disabled;
+    $('own-import-form').querySelector<HTMLButtonElement>('button')!.disabled = disabled;
+  }
   private async export(full: boolean) {
+    if (this.backupBusy) return;
+    this.backupBusy = true;
+    this.backupControls();
     try {
       $('own-keys-status').textContent = 'Preparing backup…';
+      if (full) await this.flushDrafts();
       const value = await execute({ kind: 'backup_prepare', full });
       await download(
         { kind: 'backup', full, token: value.token },
-        full ? 'feedtorrent-publishing.tar' : 'feedtorrent-keys.tar',
+        full ? 'feedtorrent-author.zip' : 'feedtorrent-keys.zip',
       );
       $('own-keys-status').textContent = 'Backup ready';
     } catch (e) {
       $('own-keys-status').textContent = String(e);
+    } finally {
+      this.backupBusy = false;
+      this.backupControls();
     }
   }
 }

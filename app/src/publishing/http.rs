@@ -27,10 +27,12 @@ pub async fn command(
             "Reload FeedTorrent and use Delete post with a deletion preview",
         );
     }
+    if matches!(command, Command::CreateFromDraft { .. }) {
+        return api_error(StatusCode::BAD_REQUEST, "Use Bind post with a saved draft");
+    }
     let starts = matches!(
         command,
-        Command::CreateFromDraft { .. }
-            | Command::CreateKey { .. }
+        Command::CreateKey { .. }
             | Command::CreatePost { .. }
             | Command::Publish { .. }
             | Command::RetryPublication { .. }
@@ -42,6 +44,19 @@ pub async fn command(
             StatusCode::CONFLICT,
             "An application update is waiting; cancel it before starting another publication",
         );
+    }
+    let _serial = if starts {
+        Some(app.creation.gate.lock().await)
+    } else {
+        None
+    };
+    if matches!(
+        command,
+        Command::Publish { .. } | Command::RetryPublication { .. }
+    ) {
+        if let Err(error) = crate::engine_call(&app, crate::Command::LockStorage).await {
+            return api_error(StatusCode::CONFLICT, error);
+        }
     }
     match app.publishing.call(command).await {
         Ok(value) => Json(value).into_response(),
@@ -80,12 +95,12 @@ pub async fn export(State(app): State<Arc<App>>, Query(query): Query<ExportQuery
     };
     let stream = async_stream::stream! {use tokio::io::AsyncReadExt;loop{let mut buf=vec![0;65536];match file.read(&mut buf).await{Ok(0)=>break,Ok(size)=>{buf.truncate(size);yield Ok::<_,std::io::Error>(Bytes::from(buf));},Err(error)=>{yield Err(error);break}}}};
     let name = if query.full {
-        "feedtorrent-publishing.tar"
+        "feedtorrent-author.zip"
     } else {
-        "feedtorrent-keys.tar"
+        "feedtorrent-keys.zip"
     };
     Response::builder()
-        .header(header::CONTENT_TYPE, "application/x-tar")
+        .header(header::CONTENT_TYPE, "application/zip")
         .header(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\" "),
@@ -104,8 +119,9 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
     let password = (|| -> Result<Password> {
         let encoded = headers
             .get("x-feedtorrent-password")
-            .context("Backup password required")?
-            .to_str()?;
+            .map(|value| value.to_str())
+            .transpose()?
+            .unwrap_or_default();
         if encoded.len() > 8192 {
             bail!("Password too long")
         };
@@ -131,7 +147,7 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
     let path = app
         .creation
         .directory()
-        .join(format!(".incoming-{}.tar", hex(&random)));
+        .join(format!(".incoming-{}.backup", hex(&random)));
     struct Incoming(PathBuf);
     impl Drop for Incoming {
         fn drop(&mut self) {
@@ -145,6 +161,7 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
         let mut output = tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
+            .mode(0o600)
             .open(&path)
             .await
             .map_err(|e| e.to_string())?;
@@ -158,8 +175,10 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
         }
         output.sync_all().await.map_err(|e| e.to_string())?;
         drop(output);
+        crate::engine_call(&app, crate::Command::LockStorage).await?;
         let value = app.publishing.import_file(path, password).await?;
         app.creation.reload().map_err(|e| format!("{e:#}"))?;
+        crate::engine_call(&app, crate::Command::RestoreAuthor).await?;
         Ok::<_, String>(value)
     }
     .await;

@@ -162,7 +162,7 @@ test('magnet metadata, unlimited activity, errors, settings and compact layout',
     );
     await page.locator('#settings-open').click();
     await expect(page.locator('#settings-form [title]')).toHaveCount(0);
-    const folderHelp = page.getByRole('button', { name: 'About download folder', exact: true });
+    const folderHelp = page.getByRole('button', { name: 'About torrent folder', exact: true });
     const folderTooltip = page.locator('#download-dir-help');
     await expect(folderHelp).toBeVisible();
     await expect(folderTooltip).toBeHidden();
@@ -192,8 +192,13 @@ test('magnet metadata, unlimited activity, errors, settings and compact layout',
     await expect(page.locator('#settings-save-status')).toBeHidden();
     await expect(page.locator('#seed-by-default')).toBeChecked();
     await page.locator('#seed-by-default').uncheck();
+    const paths = (await app.api()).transfers.map((t) => t.save_path).sort();
     await page.locator('#download-dir').fill(join(root, 'changed'));
     await page.locator('#settings-title').click();
+    const move = page.locator('#storage-move-dialog');
+    await expect(move).toBeVisible();
+    await expect(move).toContainText(join(root, 'changed'));
+    await move.getByRole('button', { name: 'Keep in place' }).click();
     await expect
       .poll(async () => (await app.api()).settings.download_dir)
       .toBe(join(root, 'changed'));
@@ -201,6 +206,7 @@ test('magnet metadata, unlimited activity, errors, settings and compact layout',
     await page.locator('#settings-dialog [data-close]').click();
     await expect(page.locator('#settings-dialog')).not.toBeVisible();
     expect((await app.api()).settings.download_dir).toBe(join(root, 'changed'));
+    expect((await app.api()).transfers.map((t) => t.save_path).sort()).toEqual(paths);
     expect((await app.api()).settings.seed_by_default).toBe(false);
     // Disabling the default leaves an existing seed active.
     expect((await app.api()).transfers.find((t) => t.id === ref.id).active).toBe(true);
@@ -416,7 +422,7 @@ test('Settings autosave, invalid edits, ordered writes, retry and close', async 
     await writeFile(blocker, 'file');
     await folder.fill(blocker);
     await page.locator('#settings-title').click();
-    await expect(page.locator('#settings-error')).toContainText('Cannot create');
+    await expect(page.locator('#settings-error')).toContainText('Destination is not a directory');
     await expect(dialog).toBeVisible();
     expect((await app.api()).settings.download_dir).toBe(changed);
     await folder.fill(changed);

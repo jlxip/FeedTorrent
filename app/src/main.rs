@@ -1,3 +1,4 @@
+mod author;
 mod content;
 mod creation;
 mod desktop;
@@ -7,6 +8,7 @@ mod images;
 mod library;
 mod lifecycle;
 mod local_http;
+mod migration;
 mod organization;
 mod peers;
 mod post_read;
@@ -89,6 +91,8 @@ struct Record {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Store {
     version: u32,
+    #[serde(default)]
+    layout: storage::Layout,
     settings: Settings,
     #[serde(default)]
     webtorrent_defaults_updated: bool,
@@ -126,6 +130,8 @@ struct Snapshot {
     publishing: publishing::View,
     organization: organization::View,
     cleanup: Vec<lifecycle::Cleanup>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    storage_progress: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -304,7 +310,27 @@ enum Command {
         id: String,
         file: Option<usize>,
     },
+    #[serde(skip)]
+    LockStorage,
+    #[serde(skip)]
+    RestoreAuthor,
+    StorageList,
+    StorageRecover {
+        id: String,
+        data: Option<Vec<u8>>,
+    },
+    StorageDelete {
+        id: String,
+    },
+    StorageOpen {
+        id: String,
+    },
+    StoragePlan {
+        path: PathBuf,
+    },
     Configure {
+        #[serde(default)]
+        move_existing: Option<bool>,
         settings: Settings,
     },
 }
@@ -343,16 +369,10 @@ struct App {
 }
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension("tmp");
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&temp, path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
+    if fs::symlink_metadata(&temp).is_ok_and(|m| !m.is_file()) {
+        bail!("Unsafe temporary file: {}", temp.display())
+    }
+    publishing::save(path, bytes)
 }
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
     if fs::metadata(path)?.len() > 32 * 1024 * 1024 {
@@ -365,14 +385,15 @@ fn default_seed() -> bool {
 }
 fn default_store() -> Store {
     Store {
-        version: 4,
+        version: 5,
+        layout: Default::default(),
         webtorrent_defaults_updated: true,
         settings: Settings {
             browser_gateways: vec![],
             browser_dht_mode: None,
             dht_gateway: dht_gateway::Config::default(),
             dht_bridge: Default::default(),
-            download_dir: "user/downloads".into(),
+            download_dir: "torrents".into(),
             peer_port: 6881,
             seed_by_default: true,
             webtorrent_trackers: webtorrent::default_trackers(),
@@ -384,31 +405,8 @@ fn default_store() -> Store {
         publisher_names: Default::default(),
     }
 }
-fn migrate_store(store: &mut Store, home: &Path) -> Result<()> {
-    match store.version {
-        1 => {
-            if Path::new(&store.settings.download_dir) == home.join("Downloads/FeedTorrent") {
-                store.settings.download_dir = "user/downloads".into();
-            }
-            store.version = 2;
-        }
-        2..=4 => {}
-        _ => bail!("Unsupported transfer registry version; data preserved"),
-    }
-    store.version = 4;
-    store
-        .settings
-        .migrate_trackers(&mut store.webtorrent_defaults_updated);
-    store.retention.validate()?;
-    Ok(())
-}
-fn directory_setting(value: &str) -> Result<String> {
-    if value.is_empty() {
-        bail!("Download folder cannot be empty");
-    }
-    ensure_directory(Path::new(value))?;
-    Ok(value.to_owned())
-}
+#[cfg(test)]
+use migration::migrate_store;
 fn ensure_directory(path: &Path) -> Result<PathBuf> {
     fs::create_dir_all(path).with_context(|| format!("Cannot create {}", path.display()))?;
     Ok(fs::canonicalize(path)?)
@@ -441,29 +439,39 @@ struct Engine {
     dir: PathBuf,
     failures: BTreeMap<String, String>,
     storage_warning: String,
+    storage_interrupted: bool,
+    locks: storage::Locks,
+    updates: Option<watch::Sender<Snapshot>>,
     view: Snapshot,
 }
 impl Engine {
     fn persist_registry(&self) -> Result<()> {
-        atomic(
-            &self.dir.join("transfers.json"),
-            &serde_json::to_vec_pretty(&self.store)?,
-        )
-        .context("Cannot save transfer registry")
+        storage::location::write_registry(&self.dir, &self.store)
     }
     fn persist(&self) -> Result<()> {
         self.persist_registry()?;
         for record in &self.store.records {
-            storage::write_manifest(record, self.store.retention.pins.contains(&record.id))?;
+            if record
+                .path
+                .parent()
+                .is_some_and(|root| self.locks.holds(root))
+            {
+                storage::write_manifest(record, self.store.retention.pins.contains(&record.id))?;
+            }
         }
         Ok(())
     }
     fn new(
         args: &Args,
         dir: PathBuf,
-        store: Store,
+        mut store: Store,
+        locks: storage::Locks,
         mut gateway: dht_gateway::Gateway,
     ) -> Result<Self> {
+        if store.layout.current.as_os_str().is_empty() {
+            store.layout.current = ensure_directory(Path::new(&store.settings.download_dir))?;
+            store.layout.profile = dir.clone();
+        }
         gateway.start(&store.settings.dht_gateway);
         let mut native = LibtorrentBackend::new(
             dir.to_str().context("Non-UTF-8 state directory")?,
@@ -477,6 +485,7 @@ impl Engine {
         )?;
         native.configure_bridge(store.settings.dht_bridge.publication_permission())?;
         let view = Snapshot {
+            storage_progress: String::new(),
             initial_post: post_state::load(&dir)?.initial_post,
             application_version: env!("CARGO_PKG_VERSION"),
             capabilities: feedtorrent_core::capabilities::Capabilities::native(),
@@ -517,109 +526,39 @@ impl Engine {
             dir,
             failures: BTreeMap::new(),
             storage_warning: String::new(),
+            storage_interrupted: false,
+            locks,
+            updates: None,
             view,
         };
-        let mut found = BTreeMap::<String, storage::Discovered>::new();
-        let mut duplicate = std::collections::BTreeSet::new();
-        let mut warnings = vec![];
-        let empty_registry = e.store.records.is_empty() && !e.store.retention.initialized;
-        let mut restored = 0;
-        for root in [
-            PathBuf::from(&e.store.settings.download_dir),
-            storage::published(&e.dir),
-        ] {
-            match storage::discover(&root) {
-                Ok((records, errors)) => {
-                    warnings.extend(errors);
-                    for discovered in records {
-                        let id = discovered.record.id.clone();
-                        if found.insert(id.clone(), discovered).is_some() {
-                            duplicate.insert(id);
-                        }
-                    }
-                }
-                Err(error) => warnings.push(format!("{}: {error:#}", root.display())),
-            }
-        }
-        for id in duplicate {
-            found.remove(&id);
-            warnings.push(format!(
-                "Torrent {id} exists in both roots; files preserved"
-            ));
-        }
-        for (id, discovered) in found {
-            let record = discovered.record;
-            let source = storage::sidecar(&record, "source")?;
-            let valid = read_limited(&source).and_then(|bytes| {
-                Ok(e.native
-                    .inspect(TorrentSource::from_bytes(&bytes, record.magnet)?)?
-                    == id)
-            });
-            if !matches!(valid, Ok(true)) {
-                warnings.push(format!("Torrent {id} has invalid source; files preserved"));
+        let mut warnings = Vec::new();
+        for root in storage::roots(&e.store) {
+            if !root.is_dir() {
+                warnings.push(format!("Torrent location unavailable: {}", root.display()));
                 continue;
             }
-            if let Some(existing) = e.store.records.iter_mut().find(|r| r.id == id) {
-                if !storage::same_location(&existing.path, &record.path) {
-                    if existing.path.exists() {
-                        warnings.push(format!(
-                            "Torrent {id} conflicts with the registry; files preserved"
-                        ));
-                    } else {
-                        *existing = record;
-                    }
+            for record in &e.store.records {
+                let other = root.join(&record.id);
+                if other.is_dir() && !storage::same_location(&other, &record.path) {
+                    warnings.push(format!(
+                        "Torrent {} conflicts with the registry; files preserved",
+                        record.id
+                    ));
                 }
-            } else {
-                e.store.retention.register_asset(&id)?;
-                if discovered.pinned {
-                    e.store.retention.pin(&id)?;
-                }
-                e.store.records.push(record);
-                restored += 1;
             }
-        }
-        if empty_registry && restored > 0 {
-            // The manifests state which torrents were explicitly pinned. The
-            // legacy first-run fallback must not turn restored owned files into
-            // permanent Pins when publishing.json is restored later.
-            e.store.retention.initialized = true;
         }
         e.storage_warning = warnings.join("; ");
         for record in e.store.records.clone() {
-            let outcome = (|| -> Result<()> {
-                if !valid_id(&record.id)
-                    || record.path.file_name().and_then(|s| s.to_str()) != Some(record.id.as_str())
-                {
-                    bail!("Invalid stored transfer path");
-                }
-                fs::create_dir_all(&record.path)?;
-                reject_symlinks(&record.path)?;
-                let bytes = read_limited(&storage::sidecar(&record, "source")?)?;
-                let transfer = AddTransfer {
-                    id: &record.id,
-                    source: TorrentSource::from_bytes(&bytes, record.magnet)?,
-                    save_path: record.path.to_str().context("Non-UTF-8 transfer path")?,
-                    active: record.active
-                        && !e
-                            .store
-                            .retention
-                            .jobs
-                            .values()
-                            .any(|j| e.store.retention.may_delete(j.id, &record.id)),
-                    restore: true,
-                };
-                if record.held {
-                    e.native.stage(transfer)?;
-                } else {
-                    e.native.add(transfer)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = outcome {
+            if let Err(err) = e.restore_record(&record) {
                 e.failures
                     .insert(record.id.clone(), format!("Restore: {err:#}"));
-                if let Some(r) = e.store.records.iter_mut().find(|r| r.id == record.id) {
-                    r.active = false;
+                // Preserve the intended state on an offline volume. A failed
+                // transfer on a mounted volume needs an explicit Resume, even
+                // when a post refresh subsequently repairs the native handle.
+                if record.path.parent().is_some_and(Path::is_dir) {
+                    if let Some(r) = e.store.records.iter_mut().find(|r| r.id == record.id) {
+                        r.active = false;
+                    }
                 }
             }
         }
@@ -632,6 +571,50 @@ impl Engine {
         }
         e.refresh()?;
         Ok(e)
+    }
+    fn restore_record(&mut self, record: &Record) -> Result<()> {
+        let source = storage::sidecar(record, "source")?;
+        let root = source.parent().context("Missing torrent directory")?;
+        if !root.is_dir() || fs::canonicalize(root)? != root {
+            bail!("Torrent location unavailable: {}", root.display())
+        }
+        self.locks.acquire(root)?;
+        let bytes = read_limited(&source)?;
+        let source = TorrentSource::from_bytes(&bytes, record.magnet)?;
+        if self
+            .native
+            .inspect(TorrentSource::from_bytes(&bytes, record.magnet)?)?
+            != record.id
+        {
+            bail!("Transfer identity mismatch")
+        }
+        if !record.path.try_exists()? {
+            fs::create_dir(&record.path)?;
+        } else if !fs::symlink_metadata(&record.path)?.is_dir() {
+            // Reject a blocked path before the native session can register
+            // a handle. A failed handle would prevent later metadata staging.
+            bail!("Invalid torrent directory: {}", record.path.display())
+        }
+        reject_symlinks(&record.path)?;
+        let transfer = AddTransfer {
+            id: &record.id,
+            source,
+            save_path: record.path.to_str().context("Non-UTF-8 transfer path")?,
+            active: record.active
+                && !self
+                    .store
+                    .retention
+                    .jobs
+                    .values()
+                    .any(|j| self.store.retention.may_delete(j.id, &record.id)),
+            restore: true,
+        };
+        if record.held {
+            self.native.stage(transfer)?;
+        } else {
+            self.native.add(transfer)?;
+        }
+        Ok(())
     }
     fn record(&self, id: &str) -> Result<&Record> {
         self.store
@@ -655,7 +638,8 @@ impl Engine {
                 if self.store.records.iter().any(|r| r.id == id) {
                     bail!("This torrent is already in Library; existing files preserved");
                 }
-                let root = ensure_directory(Path::new(&self.store.settings.download_dir))?;
+                let root = storage::current_root(&self.dir)?;
+                self.locks.acquire(&root)?;
                 let target = root.join(&id);
                 if fs::canonicalize(stage.parent().context("Missing creation directory")?)? != root
                     || !stage
@@ -666,6 +650,12 @@ impl Engine {
                     bail!("Creation location changed; retry");
                 }
                 reject_symlinks(&stage)?;
+                let existing = storage::root_for(&self.dir, &id)?;
+                if existing.join(&id).is_dir() {
+                    self.reserve_source(data, false, None, "content", false, false)?;
+                    fs::remove_dir_all(&stage)?;
+                    return Ok(());
+                }
                 if target.exists() || root.join(format!("{id}.source")).exists() {
                     bail!("Torrent destination exists; files preserved");
                 }
@@ -735,7 +725,14 @@ impl Engine {
             | Command::DownloadEntry { .. }
             | Command::ApproveTransfer { .. }
             | Command::RevealEntry { .. }) => return self.post_command(c),
-            Command::PreviewRemoval { .. }
+            Command::LockStorage => self.locks.open(&self.store)?,
+            Command::RestoreAuthor => self.restore_author()?,
+            Command::StorageList
+            | Command::StorageOpen { .. }
+            | Command::StorageDelete { .. }
+            | Command::StorageRecover { .. }
+            | Command::StoragePlan { .. }
+            | Command::PreviewRemoval { .. }
             | Command::DeletePost { .. }
             | Command::SetPin { .. }
             | Command::BeginPostDelete { .. }
@@ -792,6 +789,8 @@ impl Engine {
             }
             Command::Resume { id } => {
                 let r = self.record(&id)?.clone();
+                let root = storage::root_for(&self.dir, &id)?;
+                self.locks.acquire(&root)?;
                 if r.held {
                     if self.failures.contains_key(&id) {
                         fs::create_dir_all(&r.path)?;
@@ -915,13 +914,10 @@ impl Engine {
                     return Err(error);
                 }
             }
-            Command::Configure { mut settings } => {
-                settings.download_dir = directory_setting(&settings.download_dir)?;
-                if fs::canonicalize(&settings.download_dir)?
-                    == fs::canonicalize(storage::published(&self.dir))?
-                {
-                    bail!("Downloads and published must be different directories")
-                }
+            Command::Configure {
+                mut settings,
+                move_existing,
+            } => {
                 webtorrent::validate(&mut settings)?;
                 let prepared = self.gateway.prepare(&settings.dht_gateway)?;
                 let previous = self.store.settings.clone();
@@ -941,10 +937,10 @@ impl Engine {
                         .configure_bridge(previous.dht_bridge.publication_permission())?;
                     return Err(error.into());
                 }
-                self.store.settings = settings;
-                // Settings do not change transfer manifests. Commit their one
-                // registry before replacing the live gateway listener.
-                if let Err(error) = self.persist_registry() {
+                if let Err(error) = self.change_location(settings, move_existing) {
+                    if !self.storage_interrupted {
+                        self.locks.retain(&self.store);
+                    }
                     self.store.settings = previous;
                     self.native.configure_webtorrent(
                         &self.store.settings.webtorrent_trackers,
@@ -1176,6 +1172,7 @@ impl Engine {
             self.store.retention.decorate(transfer);
         }
         self.view = Snapshot {
+            storage_progress: String::new(),
             initial_post: self.view.initial_post.clone(),
             application_version: env!("CARGO_PKG_VERSION"),
             capabilities: feedtorrent_core::capabilities::Capabilities::native(),
@@ -1239,6 +1236,17 @@ impl Engine {
         Ok(())
     }
     fn checkpoint(&mut self) -> Result<()> {
+        use feedtorrent_bep::TorrentMetadataBackend;
+        for record in &self.store.records {
+            if record.magnet && !self.failures.contains_key(&record.id) {
+                let info = storage::sidecar(record, "info")?;
+                if !info.exists() {
+                    if let Ok(Some(bytes)) = self.native.info_bytes(&record.id) {
+                        atomic(&info, &bytes)?;
+                    }
+                }
+            }
+        }
         self.persist()?;
         let posts = self.persist_posts();
         self.native.checkpoint()?;
@@ -1499,6 +1507,25 @@ async fn command(
             }
         }
     }
+    let _storage = if matches!(
+        &command,
+        Command::Configure {
+            move_existing: Some(true),
+            ..
+        } | Command::StorageDelete { .. }
+            | Command::StorageRecover { .. }
+    ) {
+        let guard = app.creation.gate.lock().await;
+        if !app.creation.idle() || !app.imports.idle() || !app.updates.sensitive() {
+            return api_error(
+                StatusCode::CONFLICT,
+                "Wait for creation, imports and updates to finish",
+            );
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let read_body = matches!(&command, Command::ReadCatalogBody { .. });
     let read_content = matches!(&command, Command::ReadContent { .. });
     let (tx, rx) = oneshot::channel();
@@ -1555,6 +1582,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
         "file-imports.js" => (
             "text/javascript",
             include_bytes!("../../web/dist/file-imports.js"),
+        ),
+        "storage.js" => (
+            "text/javascript",
+            include_bytes!("../../web/dist/storage.js"),
         ),
         "updates.js" => (
             "text/javascript; charset=utf-8",
@@ -1679,33 +1710,15 @@ async fn main() -> Result<()> {
         .open(dir.join("instance.lock"))?;
     lock.try_lock()
         .context("FeedTorrent is already running with this data directory")?;
-    let registry = dir.join("transfers.json");
-    let mut store = if registry.exists() {
-        // Registry writes are unbounded. Decode incrementally so a growing
-        // library remains restartable without buffering the whole file too.
-        serde_json::from_reader::<_, Store>(BufReader::new(File::open(&registry)?))
-            .context("Cannot read transfer registry; original data was preserved")?
-    } else {
-        default_store()
-    };
-    migrate_store(&mut store, &home)?;
-    if let Some(path) = &args.download_dir {
-        store.settings.download_dir =
-            directory_setting(path.to_str().context("Non-UTF-8 download directory")?)?;
-    }
+    let (mut store, locks) = migration::open(&dir, &args, &home)?;
     if let Some(port) = args.peer_port {
         store.settings.peer_port = port;
-    }
-    post_state::initialize(&dir, Path::new(&store.settings.download_dir))?;
-    let downloads = ensure_directory(Path::new(&store.settings.download_dir))?;
-    let published = ensure_directory(&storage::published(&dir))?;
-    if downloads == published {
-        bail!("Downloads and published must be different directories")
     }
     let listener = local_http::bind(&http_ports).await?;
     let address = listener.local_addr()?;
     let origin = format!("http://{address}");
     let first = Snapshot {
+        storage_progress: String::new(),
         initial_post: None,
         application_version: env!("CARGO_PKG_VERSION"),
         capabilities: feedtorrent_core::capabilities::Capabilities::native(),
@@ -1730,8 +1743,11 @@ async fn main() -> Result<()> {
         organization: organization::View::default(),
         cleanup: vec![],
     };
-    creation::cleanup_staging(&downloads, &dir)?;
-    creation::cleanup_staging(&published, &dir)?;
+    for root in storage::roots(&store) {
+        if root.is_dir() {
+            creation::cleanup_staging(&root, &dir)?;
+        }
+    }
     let creation = creation::Service::new(&dir)?;
     let (publication_tx, publication_rx) = mpsc::sync_channel(16);
     let (publishing, publishing_thread) = publishing::start(&dir, publication_tx)?;
@@ -1750,20 +1766,23 @@ async fn main() -> Result<()> {
     let post_read = Arc::new(post_read::Service::new(&dir)?);
     let engine_post_read = post_read.clone();
     let thread = std::thread::spawn(move || -> Result<()> {
-        let mut engine = match Engine::new(&args, dir, store, gateway).and_then(|mut engine| {
-            engine.native.set_bridge_wake(wake)?;
-            Ok(engine)
-        }) {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = init_tx.send(Err(format!("{e:#}")));
-                return Err(e);
-            }
-        };
+        let mut engine =
+            match Engine::new(&args, dir, store, locks, gateway).and_then(|mut engine| {
+                engine.updates = Some(views.clone());
+                engine.native.set_bridge_wake(wake)?;
+                Ok(engine)
+            }) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("{e:#}")));
+                    return Err(e);
+                }
+            };
         engine.post_read = Some(engine_post_read);
         engine.publication_native = Some(publishing::Bridge::new(publication_rx));
         engine.publication_view = Some(publication_view);
         engine.publication_client = Some(publication_client);
+        engine.restore_author()?;
         engine.refresh()?;
         views.send_replace(engine.view.clone());
         let _ = init_tx.send(Ok(()));
@@ -1782,12 +1801,28 @@ async fn main() -> Result<()> {
                 }
                 next => next,
             };
+            if engine.storage_interrupted {
+                // A partially moved payload belongs to the durable relocation
+                // journal. No further callbacks may write the old registry.
+                match job {
+                    Ok(job) => {
+                        let _ = job.reply.send(Err(engine.storage_warning.clone()));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => (),
+                }
+                tick = Instant::now();
+                continue;
+            }
             match job {
                 Ok(job) => {
                     let _ = ready.try_recv();
                     let read_only = matches!(
                         &job.command,
-                        Command::ReadPeers { .. }
+                        Command::StoragePlan { .. }
+                            | Command::StorageOpen { .. }
+                            | Command::StorageList
+                            | Command::ReadPeers { .. }
                             | Command::ReadPostHistory { .. }
                             | Command::ReadPostVersion { .. }
                             | Command::ReadCatalogBody { .. }
@@ -1808,6 +1843,11 @@ async fn main() -> Result<()> {
                             let post=manager.views().into_iter().find(|p|p.id==id).context("Post unavailable")?;
                             Ok(serde_json::json!({"magnet":post.magnet,"title":post.name,"record":manager.latest_record(&id)?.map(|record|serde_json::to_string(&record)).transpose()?}))
                         })(),
+                        Command::StorageList=>engine.storage_list(),
+                        Command::StorageRecover{id,data}=>engine.recover_orphan(&id,data),
+                        Command::StorageDelete{id}=>engine.delete_orphan(&id),
+                        Command::StorageOpen{id}=>engine.open_orphan(&id),
+                        Command::StoragePlan{path}=>engine.storage_plan(&path).and_then(|p|Ok(serde_json::to_value(p)?)),
                         Command::TakeInitialPost => { let result=post_state::take_initial_post(&engine.dir); if result.is_ok(){engine.view.initial_post=None;} result.map(|id|serde_json::json!({"id":id})) },
                         Command::ReadPostVersion{post,catalog,sequence}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.read_post_version(&post,&catalog,sequence.as_deref()).map_err(Into::into)).map(|sequence|serde_json::json!({"sequence":sequence})),
                         Command::ReadPostHistory{post_kind,id}=>engine.read_post_history(&post_kind,&id),
@@ -1834,6 +1874,14 @@ async fn main() -> Result<()> {
                         }),
                         c=>engine.apply(c).map(|()|serde_json::json!({"ok":true})),
                     }.map_err(|e|format!("{e:#}"));
+                    if engine.storage_interrupted {
+                        engine.publication_native = None;
+                        engine.view.storage_progress.clear();
+                        engine.view.warning = engine.storage_warning.clone();
+                        views.send_replace(engine.view.clone());
+                        let _ = job.reply.send(result);
+                        continue;
+                    }
                     if !read_only {
                         if let Err(e) = engine.refresh() {
                             engine.view.warning = format!("Engine: {e:#}");
@@ -1874,7 +1922,9 @@ async fn main() -> Result<()> {
             tick = Instant::now();
         }
         engine.gateway.stop();
-        engine.persist()?;
+        if !engine.storage_interrupted {
+            engine.persist()?;
+        }
         let post_result = engine.persist_posts();
         if let Some(host) = &mut engine.posts {
             host.close();
@@ -1964,7 +2014,10 @@ async fn main() -> Result<()> {
             "/api/source-preview/{token}",
             axum::routing::delete(source_preview::cancel),
         )
-        .route("/api/commands", post(command))
+        .route(
+            "/api/commands",
+            post(command).layer(DefaultBodyLimit::max(32 * 1024 * 1024 + 1024)),
+        )
         .route(
             "/api/creation",
             post(creation::command).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
@@ -2042,8 +2095,8 @@ mod tests {
     fn default_and_one_time_registry_migration() {
         let home = Path::new("/fixture-home");
         let mut store = default_store();
-        assert_eq!(store.version, 4);
-        assert_eq!(store.settings.download_dir, "user/downloads");
+        assert_eq!(store.version, 5);
+        assert_eq!(store.settings.download_dir, "torrents");
         assert!(store.settings.seed_by_default);
         let legacy: Settings =
             serde_json::from_str(r#"{"download_dir":"downloads","peer_port":6881}"#).unwrap();

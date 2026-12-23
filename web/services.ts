@@ -240,7 +240,7 @@ const native: AppServices = {
           ...init,
           method: 'POST',
           headers: {
-            'Content-Type': 'application/x-tar',
+            'Content-Type': op.file.type || 'application/octet-stream',
             'X-FeedTorrent-Password': Array.from(new TextEncoder().encode(op.password), (b) =>
               b.toString(16).padStart(2, '0'),
             ).join(''),

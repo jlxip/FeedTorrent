@@ -165,9 +165,13 @@ export async function smoke(binary, version) {
       }),
     ]);
     assert.equal(code, 0, 'Packaged executable shutdown failed');
-    await stat(join(root, 'user', 'transfers.json'));
-    await stat(join(root, 'user', 'downloads'));
-    await stat(join(root, 'user', 'published'));
+    const profile = join(root, 'user');
+    const registry = JSON.parse(await readFile(join(profile, 'transfers.json'), 'utf8'));
+    assert.equal(JSON.parse(await readFile(join(profile, 'format.json'), 'utf8')).version, 1);
+    assert.equal(registry.settings.download_dir, 'torrents');
+    assert((await stat(join(root, 'torrents'))).isDirectory());
+    for (const old of ['downloads', 'published'])
+      await assert.rejects(stat(join(profile, old)), { code: 'ENOENT' });
     assert.deepEqual(await readdir(join(root, 'home')), [], 'Packaged executable wrote under HOME');
     return { version: reported, http: 200, api: 200, assets: assets.length, shutdown: code };
   } finally {

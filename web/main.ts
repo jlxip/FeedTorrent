@@ -5,6 +5,7 @@ import { renderCapabilities } from './capabilities.js';
 import { SourcePreview } from './source-preview.js';
 import { isMagnetURL, magnetFromURL, navigateFromMagnet, dismissMagnetURL } from './magnet-url.js';
 import { UpdatesUI } from './updates.js';
+import { StorageUI } from './storage.js';
 import { setupActions } from './actions.js';
 import {
   initReaderSettings,
@@ -350,6 +351,7 @@ const publishingUI = new PublishingUI(
   },
   (id) => showLibrary(id),
   contentHost,
+  flushDrafts,
 );
 const organizationUI = new OrganizationUI(
   async (c) => {
@@ -536,6 +538,7 @@ function render() {
   if (state?.application_version)
     $('#application-version-header').textContent = `v${state.application_version}`;
   renderCapabilities(state?.capabilities);
+  storageUI.render(state, connected);
   renderGateway();
   imageState(state);
   if (
@@ -731,6 +734,7 @@ $('#torrent-form').onsubmit = async (event) => {
     updateOpenButtons();
   }
 };
+const storageUI = new StorageUI(send, sync, () => void saveSettings(false, true));
 let settingsSave: Promise<boolean> = Promise.resolve(true);
 let settingsEditVersion = 0;
 let imageSettingsVersion = 0,
@@ -739,7 +743,7 @@ function settingsStatus(value: string) {
   $('#settings-save-status').textContent = value;
   $('#settings-save-status').hidden = !value;
 }
-function saveSettings(forceGateway = false): Promise<boolean> {
+function saveSettings(forceGateway = false, reviewMove = false): Promise<boolean> {
   const folder = $<HTMLInputElement>('#download-dir');
   const port = $<HTMLInputElement>('#peer-port');
   const trackerField = $<HTMLTextAreaElement>('#webtorrent-trackers');
@@ -814,7 +818,7 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   port.setAttribute('aria-invalid', String(portInvalid));
   if (folderInvalid || portInvalid) {
     $('#settings-error').textContent = !folder.value.trim()
-      ? 'Download folder cannot be empty.'
+      ? 'Torrent folder cannot be empty.'
       : 'Enter a listening port between 0 and 65535.';
     settingsStatus('');
     return Promise.resolve(false);
@@ -888,6 +892,7 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   settingsSave = settingsSave.then(async () => {
     if (
       !forceGateway &&
+      !reviewMove &&
       JSON.stringify(settings) === JSON.stringify(state?.settings) &&
       imageVersion <= savedImageSettingsVersion
     )
@@ -898,7 +903,18 @@ function saveSettings(forceGateway = false): Promise<boolean> {
     }
     try {
       const changedPort = settings.peer_port !== state?.settings.peer_port;
-      if (forceGateway || JSON.stringify(settings) !== JSON.stringify(state?.settings))
+      if (
+        capabilities()?.download_directory &&
+        (reviewMove || settings.download_dir !== state?.settings.download_dir)
+      ) {
+        if (!(await storageUI.configure(settings))) {
+          if (folder.value === settings.download_dir && state)
+            folder.value = state.settings.download_dir;
+          if (version === settingsEditVersion) settingsStatus('');
+          return false;
+        }
+        if (state) folder.value = state.settings.download_dir;
+      } else if (forceGateway || JSON.stringify(settings) !== JSON.stringify(state?.settings))
         await command({ type: 'configure', settings });
       if (imageVersion > savedImageSettingsVersion) {
         if (automatic !== !!state?.image_preferences?.automatic)
@@ -918,9 +934,12 @@ function saveSettings(forceGateway = false): Promise<boolean> {
   });
   return settingsSave;
 }
-const updatesUI = new UpdatesUI(async () => {
+async function flushDrafts() {
   await publishingUI.flushPending();
   await creationUI.flushPending();
+}
+const updatesUI = new UpdatesUI(async () => {
+  await flushDrafts();
   await flushReaderSettings();
   if ($<HTMLDialogElement>('#settings-dialog').open) {
     if (!(await saveSettings())) throw Error('Fix Settings before updating.');
@@ -977,6 +996,7 @@ $('#settings-open').onclick = () => {
     input.removeAttribute('aria-invalid');
   settingsStatus('');
   $<HTMLDialogElement>('#settings-dialog').showModal();
+  void storageUI.refresh();
 };
 for (const input of document.querySelectorAll<
   HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement

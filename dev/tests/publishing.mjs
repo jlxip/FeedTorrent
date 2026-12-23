@@ -1,10 +1,11 @@
+import { readAuthor, readPost } from './author-fixture.mjs';
 import { keysWithoutPosts } from './ownership-fixture.mjs';
 import { publicationFlow } from './publication-flow.mjs';
 import { evidencePath } from './runtime.mjs';
 import { decryptVault, encryptVault } from './key-vault-fixture.mjs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFile, writeFile, stat, mkdir } from 'node:fs/promises';
+import { readFile, readdir, writeFile, stat, mkdir } from 'node:fs/promises';
 import { createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import DHT from 'bittorrent-dht';
 import bencode from 'bencode';
@@ -94,17 +95,23 @@ try {
   draft.pages[0].body += '\n\nUnpublished note.';
   revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
   const own = await wait(() => published(first.operation, '0'), 'first publication', 90000);
-  let saved = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
-  assert.equal(saved.posts[id].record.sequence, 0);
-  assert.equal(saved.posts[id].published_sequence, 0);
+  const authorDir = join(root, 'publisher/state'),
+    postDir = join(authorDir, 'posts', id),
+    draftPath = join(postDir, 'draft/draft.json'),
+    author = await readAuthor(authorDir);
+  assert.deepEqual(author.posts, [id]);
+  let saved = await readPost(authorDir, id);
+  assert.equal(saved.record.sequence, 0);
+  assert.equal(saved.published_sequence, 0);
   assert.equal(own.published_sequence, '0');
   assert.equal(own.pending_sequence, null);
   assert.equal(own.sequence, '0');
-  assert.equal(saved.posts[id].published_revision, initialRevision);
-  assert.equal(saved.posts[id].revision, revision);
+  assert.equal(saved.published_revision, initialRevision);
+  assert.equal(saved.revision, revision);
   assert(initialRevision < revision);
-  assert.equal((await stat(join(root, 'publisher/state/publishing.json'))).mode & 0o777, 0o600);
-  const seedBytes = decryptVault(saved.vault, pw);
+  for (const path of [join(authorDir, 'author.json'), join(postDir, 'post.json'), draftPath])
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const seedBytes = decryptVault(author.vault, pw);
   const independentKey = createPublicKey(
     createPrivateKey({
       key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seedBytes]),
@@ -114,11 +121,11 @@ try {
   )
     .export({ format: 'der', type: 'spki' })
     .subarray(-32);
-  assert.equal(independentKey.toString('hex'), saved.vault.public_key);
+  assert.equal(independentKey.toString('hex'), author.vault.public_key);
   pass(
     'independent Node decoder verifies Argon2id, authenticated key envelope and Ed25519 identity',
   );
-  const signed = saved.posts[id].record;
+  const signed = saved.record;
   const salt = Buffer.from(signed.salt),
     pk = Buffer.from(signed.key),
     target = digest(Buffer.concat([pk, salt]));
@@ -137,7 +144,7 @@ try {
     snapshot = await app.api(),
     rootTransfer = snapshot.transfers.find((t) => t.id === hash);
   assert.equal(rootTransfer.state, 'Seeding');
-  const metainfo = await readFile(join(root, 'publisher/state/published', hash + '.source')),
+  const metainfo = await readFile(join(root, 'publisher/downloads', hash + '.source')),
     decoded = bencode.decode(metainfo);
   const pkg = {
     files: await Promise.all(
@@ -150,7 +157,7 @@ try {
             await readFile(
               join(
                 root,
-                'publisher/state/published',
+                'publisher/downloads',
                 hash,
                 Buffer.from(decoded.info.name).toString(),
                 ...parts,
@@ -273,11 +280,9 @@ try {
   revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
   const nested = await pub({ action: 'publish', id, revision, password: pw });
   await wait(() => published(nested.operation, '1'), 'nested revision');
-  saved = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
-  assert.equal(saved.posts[id].history.length, 4);
-  const next = Buffer.from(bencode.decode(Buffer.from(saved.posts[id].record.value)).ih).toString(
-    'hex',
-  );
+  saved = await readPost(authorDir, id);
+  assert.equal(saved.history.length, 4);
+  const next = Buffer.from(bencode.decode(Buffer.from(saved.record.value)).ih).toString('hex');
   assert.notEqual(next, hash);
   assert((await app.api()).transfers.some((t) => t.id === hash && t.state === 'Seeding'));
   await wait(
@@ -291,14 +296,23 @@ try {
   pass(
     'BEP50 delivers nested revision without Refresh; ancestors rebuild and old seeding catalogs remain',
   );
+  const localEdit = structuredClone(draft);
+  localEdit.pages[0].body += '\n\nKeep this edit local during renewal.';
+  revision = (await pub({ action: 'save_draft', id, revision, draft: localEdit })).revision;
   await pub({ action: 'publish', id, revision, password: 'wrong' });
   await wait(async () => {
     const f = (await app.api()).publishing.posts[0];
     return !f.operation && /password/i.test(f.error);
   }, 'incorrect password');
-  const recoveryBefore = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
-  assert.equal(recoveryBefore.posts[id].state, 'Error');
-  assert.equal(recoveryBefore.posts[id].active, false);
+  const recoveryBefore = await readPost(authorDir, id),
+    operationBefore = (await readAuthor(authorDir)).next_operation,
+    draftBefore = await stat(draftPath, { bigint: true });
+  assert.deepEqual(recoveryBefore.draft, localEdit);
+  assert(recoveryBefore.revision > recoveryBefore.published_revision);
+  assert(recoveryBefore.synchronization.baseline);
+  assert.equal(recoveryBefore.synchronization.baseline, saved.synchronization.baseline);
+  assert.equal(recoveryBefore.state, 'Error');
+  assert.equal(recoveryBefore.active, false);
   let recoveryPuts = 0;
   const observeRecovery = (key) => {
     if (key.equals(target)) recoveryPuts++;
@@ -310,16 +324,21 @@ try {
       f = s.publishing.posts.find((p) => p.id === id);
     return recoveryPuts > 0 && f?.state === 'Published' && !f.operation && s;
   }, 'reactivated Error publication acknowledged by independent DHT');
-  const recoveryAfter = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
-  assert(recoveryAfter.next_operation > recoveryBefore.next_operation);
-  assert.equal(recoveryAfter.posts[id].active, true);
-  assert.equal(recoveryAfter.posts[id].error, '');
-  assert.equal(recoveryAfter.posts[id].pending, null);
+  const recoveryAfter = await readPost(authorDir, id),
+    operationAfter = (await readAuthor(authorDir)).next_operation,
+    draftAfter = await stat(draftPath, { bigint: true });
+  assert(operationAfter > operationBefore);
+  assert.equal(draftAfter.ino, draftBefore.ino);
+  assert.equal(draftAfter.mtimeNs, draftBefore.mtimeNs);
+  assert.equal(recoveryAfter.active, true);
+  assert.equal(recoveryAfter.error, '');
+  assert.equal(recoveryAfter.pending, null);
   for (const field of [
     'record',
     'pages',
     'history',
     'draft',
+    'synchronization',
     'revision',
     'signed_revision',
     'published_revision',
@@ -327,7 +346,7 @@ try {
     'published',
     'changed_at_us',
   ])
-    assert.deepEqual(recoveryAfter.posts[id][field], recoveryBefore.posts[id][field], field);
+    assert.deepEqual(recoveryAfter[field], recoveryBefore[field], field);
   const recoveredLibrary = (await app.api()).library_posts.find(
     (p) => p.post_kind === 'own' && p.id === id,
   );
@@ -351,21 +370,22 @@ try {
     // The initial snapshot can still show the previous Published state, and
     // another follower can PUT this same key. Require this restarted author's
     // newly allocated renewal to have completed durably before changing policy.
-    const persisted = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+    const persisted = await readPost(authorDir, id),
+      nextOperation = (await readAuthor(authorDir)).next_operation;
     return (
       recoveryPuts > putsBeforeRestart &&
       f?.active &&
       f.state === 'Published' &&
       !f.operation &&
       !f.error &&
-      persisted.next_operation > recoveryAfter.next_operation &&
-      persisted.posts[id].pending === null &&
-      persisted.posts[id].state === 'Published'
+      nextOperation > operationAfter &&
+      persisted.pending === null &&
+      persisted.state === 'Published'
     );
   }, 'reactivated publication remains healthy after restart');
   for (const node of nodes) node.off('put', observeRecovery);
   assert.equal((await app.api()).listen_port, publisherPort);
-  const pages = Object.values(recoveryAfter.posts[id].published.pages);
+  const pages = Object.values(recoveryAfter.published.pages);
   assert.equal(pages.length, 2);
   await wait(async () => {
     const { transfers } = await app.api();
@@ -376,23 +396,28 @@ try {
     );
   }, 'restarted publisher announced both catalogs on its current port');
   for (const node of nodes) node.off('announce', observeCatalog);
-  assert.deepEqual(
-    JSON.parse(await readFile(join(root, 'publisher/state/publishing.json'))).posts[id].record,
-    recoveryBefore.posts[id].record,
-  );
+  const restarted = await readPost(authorDir, id);
+  assert.deepEqual(restarted.record, recoveryBefore.record);
+  assert.deepEqual(restarted.draft, localEdit);
+  assert.equal(restarted.synchronization.baseline, recoveryBefore.synchronization.baseline);
   // Restore the fixture's original inactive policy before the backup/password
   // scenarios; otherwise their restart intentionally starts another renewal.
   await pub({ action: 'set_active', id, active: false });
+  await pub({ action: 'save_draft', id, revision, draft });
   pass(
-    'reactivating Error reannounces the existing signed record to independent DHT, clears Library error and survives restart without changing content or version',
+    'reactivating Error reannounces the existing signed record, clears Library error and preserves the newer local edit and sync baseline through restart',
   );
   for (const full of [false, true]) {
     const r = await fetch(app.url + `/api/publishing/backup?full=${full}`, {
       headers: { Cookie: app.cookie },
     });
     assert.equal(r.status, 200);
+    const name = full ? 'feedtorrent-author.zip' : 'feedtorrent-keys.zip';
+    assert.equal(r.headers.get('content-type'), 'application/zip');
+    assert(r.headers.get('content-disposition').includes(name));
     const bytes = Buffer.from(await r.arrayBuffer());
-    await writeFile(join(root, full ? 'full.tar' : 'keys.tar'), bytes);
+    assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+    await writeFile(join(root, name), bytes);
     if (!full) {
       const missing = await startApp(join(root, 'missing-owned-post'), args);
       resources.push(missing);
@@ -401,7 +426,7 @@ try {
         headers: {
           Cookie: missing.cookie,
           Origin: missing.url,
-          'Content-Type': 'application/x-tar',
+          'Content-Type': 'application/zip',
           'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
         },
         body: keysWithoutPosts(bytes),
@@ -451,6 +476,11 @@ try {
         throw error;
       }
       const restored = await missing.api('/api/publishing', { action: 'get_post', id });
+      const leftovers = await readdir(join(root, 'missing-owned-post/state/publishing-assets'));
+      assert(
+        !leftovers.some((name) => name.startsWith('recovered-')),
+        'recovery left duplicate files',
+      );
       assert.deepEqual(
         restored.draft.pages.map((p) => ({ title: p.title, body: p.body })),
         (await pub({ action: 'get_post', id })).draft.pages.map((p) => ({
@@ -475,10 +505,19 @@ try {
         /Local unpublished work/,
       );
       await missing.deletePost('own', id);
+      const recoveryPort = (await missing.api()).listen_port;
       await missing.stop();
-      const restarted = await startApp(join(root, 'missing-owned-post'), args);
+      const restarted = await startApp(join(root, 'missing-owned-post'), [
+        ...args,
+        '--peer-port',
+        String(recoveryPort),
+      ]);
       resources.push(restarted);
-      const deleted = await restarted.api();
+      const deleted = await wait(async () => {
+        const value = await restarted.api();
+        return value.ready && value;
+      }, 'restarted recovery profile');
+      assert.equal(deleted.listen_port, recoveryPort);
       assert.equal(deleted.publishing.posts.length, 0);
       assert.equal(deleted.posts.length, 0);
       pass(
@@ -492,7 +531,7 @@ try {
       headers: {
         Cookie: restored.cookie,
         Origin: restored.url,
-        'Content-Type': 'application/x-tar',
+        'Content-Type': 'application/zip',
         'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
       },
       body: bytes,
@@ -514,7 +553,7 @@ try {
         (await pub({ action: 'get_post', id })).published_dates,
       );
       assert.deepEqual(
-        await readFile(join(root, 'full-restore/state/published', hash + '.source')),
+        await readFile(join(root, 'full-restore/downloads', hash + '.source')),
         metainfo,
       );
       for (const [parts, bytes] of pkg.files)
@@ -522,7 +561,7 @@ try {
           await readFile(
             join(
               root,
-              'full-restore/state/published',
+              'full-restore/downloads',
               hash,
               Buffer.from(decoded.info.name).toString(),
               ...parts,
@@ -545,34 +584,50 @@ try {
   assert(!JSON.stringify(await app.api()).includes(pw));
   await app.command({ type: 'pause', id: hash });
   await app.stop();
-  const restoredLibrary = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+  const restoredLibrary = await readAuthor(authorDir);
   restoredLibrary.vault.ciphertext = Array.from(
     encryptVault(seedBytes, 'new test password', restoredLibrary.vault.public_key),
   );
   seedBytes.fill(0);
-  await writeFile(join(root, 'publisher/state/publishing.json'), JSON.stringify(restoredLibrary));
-  app = await startApp(join(root, 'publisher'), args);
+  await writeFile(join(authorDir, 'author.json'), JSON.stringify(restoredLibrary));
+  // Keep the advertised DHT endpoints live across both restarts. A new
+  // ephemeral port leaves a dead contact in the other peers' routing tables.
+  app = await startApp(join(root, 'publisher'), [...args, '--peer-port', String(publisherPort)]);
   resources.push(app);
   await wait(
     async () => (await app.api()).transfers.find((t) => t.id === hash)?.state === 'Paused',
     'durable own pause',
   );
+  assert.equal((await app.api()).listen_port, publisherPort);
   const after = await app.api('/api/publishing', { action: 'get_post', id });
   assert.equal(after.draft.pages[1].body, draft.pages[1].body);
   await wait(
     async () => (await app.api()).publishing.public_key === own.magnet.match(/btpk:([a-f0-9]+)/)[1],
     'restored public key snapshot',
   );
-  const beforeRepublish = await readFile(join(root, 'publisher/state/published', next + '.source'));
-  await app.api('/api/publishing', {
+  const beforeRepublish = await readFile(join(root, 'publisher/downloads', next + '.source'));
+  const republish = await pub({
     action: 'publish',
     id,
     revision: after.revision,
     password: 'new test password',
   });
+  const started = Date.now();
+  let observed;
   await wait(async () => {
-    const f = (await app.api()).publishing.posts[0];
-    return f.state === 'Published' && f.sequence === '2';
+    const post = await readPost(authorDir, id);
+    const phase = JSON.stringify([
+      post.state,
+      post.pending?.phase,
+      post.error,
+      post.record?.sequence,
+    ]);
+    if (observed !== phase) {
+      console.log('Republish', Date.now() - started, 'ms', phase);
+      observed = phase;
+    }
+    if (post.error && !post.pending) throw Error(post.error);
+    return published(republish.operation, '2');
   }, 'Rust decrypts independent Node Argon2id key');
   pass(
     'independent Node Argon2id encryption is accepted by Rust; password change, durable drafts, restart, paused old seed and secret-free snapshots/logs',
@@ -584,40 +639,35 @@ try {
   assert.equal(version.pending_sequence, null);
   assert.equal(version.sequence, '2');
   assert.deepEqual(
-    await readFile(join(root, 'publisher/state/published', next + '.source')),
+    await readFile(join(root, 'publisher/downloads', next + '.source')),
     beforeRepublish,
   );
-  const finalLibrary = JSON.parse(await readFile(join(root, 'publisher/state/publishing.json')));
+  const finalPost = await readPost(authorDir, id);
   assert.equal(
-    Buffer.from(bencode.decode(Buffer.from(finalLibrary.posts[id].record.value)).ih).toString(
-      'hex',
-    ),
+    Buffer.from(bencode.decode(Buffer.from(finalPost.record.value)).ih).toString('hex'),
     next,
   );
-  assert.equal(finalLibrary.posts[id].history.length, 4);
+  assert.equal(finalPost.history.length, 4);
   pass('unchanged republish after restart preserves every catalog byte, hash and declared date');
+  const catalogDir = join(root, 'publisher/downloads', next);
+  const inode = (await stat(catalogDir, { bigint: true })).ino;
   await app.command({ type: 'set_pin', id: next, pinned: true });
   await app.deletePost('own', id);
   await wait(
     async () => {
       const s = await app.api(),
         t = s.transfers.find((t) => t.id === next);
-      return (
-        s.cleanup.length === 0 &&
-        t?.save_path === join(root, 'publisher/downloads', next) &&
-        t.progress === 1
-      );
+      return s.cleanup.length === 0 && t?.save_path === catalogDir && t.pinned && t.progress === 1;
     },
-    'published torrent moves to downloads when retained by Pin',
+    'published torrent keeps its directory when retained by Pin',
     20000,
   );
   assert.deepEqual(
     await readFile(join(root, 'publisher/downloads', next + '.source')),
     beforeRepublish,
   );
-  pass(
-    'deleting an own post moves a still-pinned catalog to downloads without duplicating its files',
-  );
+  assert.equal((await stat(catalogDir, { bigint: true })).ino, inode);
+  pass('deleting an own post keeps a still-pinned catalog in its original directory');
   await publicationFlow();
   report.status = 'passed';
 } finally {

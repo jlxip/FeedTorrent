@@ -93,6 +93,12 @@ type DhtPending = (
     NativeSender,
     Arc<std::sync::atomic::AtomicBool>,
 );
+struct Waiting {
+    request: DhtRequest,
+    deadline: Instant,
+    reply: NativeSender,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
 struct Checking {
     cancel: Arc<std::sync::atomic::AtomicBool>,
     after_refresh: u64,
@@ -112,6 +118,7 @@ struct Recovering {
 pub struct Bridge {
     rx: mpsc::Receiver<NativeTask>,
     dht: BTreeMap<u64, DhtPending>,
+    waiting: Vec<Waiting>,
     checking: Vec<Checking>,
     recovering: Vec<Recovering>,
 }
@@ -120,6 +127,7 @@ impl Bridge {
         Self {
             rx,
             dht: BTreeMap::new(),
+            waiting: vec![],
             checking: vec![],
             recovering: vec![],
         }
@@ -148,6 +156,37 @@ impl Bridge {
         };
         let _ = reply.send(result);
         true
+    }
+    // A followed post can own the same DHT target on startup. Busy means
+    // no traversal was started. Keep the publication in its original phase
+    // and share the deadline between waiting for the target and the RPC.
+    fn admit(&mut self, native: &mut impl DhtBackend) {
+        self.waiting.retain_mut(|job| {
+            if job.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            let timeout = job.deadline.saturating_duration_since(Instant::now());
+            let result = if timeout.is_zero() {
+                Err(DhtError::Timeout)
+            } else {
+                native.start_dht(job.request.clone(), DhtOptions { timeout })
+            };
+            match result {
+                Err(DhtError::Busy) => return true,
+                Ok(id) => {
+                    let record = match &job.request {
+                        DhtRequest::PutMutable(record) => Some(record.clone()),
+                        _ => None,
+                    };
+                    self.dht
+                        .insert(id.0, (record, job.reply.clone(), job.cancel.clone()));
+                }
+                Err(error) => {
+                    let _ = job.reply.send(Err(Failure::Dht(error)));
+                }
+            }
+            false
+        });
     }
     pub fn tick(&mut self, e: &mut Engine) {
         for _ in 0..8 {
@@ -286,32 +325,18 @@ impl Bridge {
                             .map_err(|e| Failure::Other(e.to_string())),
                     );
                 }
-                Native::Lookup(key) => match e.native.start_dht(
-                    DhtRequest::GetMutable(key),
-                    DhtOptions {
-                        timeout: LOOKUP_TIMEOUT,
-                    },
-                ) {
-                    Ok(id) => {
-                        self.dht.insert(id.0, (None, reply, cancel));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(Failure::Dht(err)));
-                    }
-                },
-                Native::Put(record) => match e.native.start_dht(
-                    DhtRequest::PutMutable(record.clone()),
-                    DhtOptions {
-                        timeout: PUT_TIMEOUT,
-                    },
-                ) {
-                    Ok(id) => {
-                        self.dht.insert(id.0, (Some(record), reply, cancel));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(Failure::Dht(err)));
-                    }
-                },
+                Native::Lookup(key) => self.waiting.push(Waiting {
+                    request: DhtRequest::GetMutable(key),
+                    deadline: Instant::now() + LOOKUP_TIMEOUT,
+                    reply,
+                    cancel,
+                }),
+                Native::Put(record) => self.waiting.push(Waiting {
+                    request: DhtRequest::PutMutable(record),
+                    deadline: Instant::now() + PUT_TIMEOUT,
+                    reply,
+                    cancel,
+                }),
                 Native::Location(id) => {
                     let result = e.record(&id).map(|record| record.path.clone());
                     let _ = reply.send(
@@ -383,6 +408,7 @@ impl Bridge {
                 }),
             }
         }
+        self.admit(&mut e.native);
         let mut pending = vec![];
         for c in self.checking.drain(..) {
             if c.cancel.load(Ordering::Acquire) {
@@ -532,5 +558,76 @@ impl Bridge {
             }
         }
         self.recovering = pending;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feedtorrent_bep::bep44::DhtRequestId;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn busy_target_waits_for_admission_without_resetting_deadline_or_ignoring_cancel() {
+        struct Backend {
+            busy: bool,
+            calls: u64,
+        }
+        impl DhtBackend for Backend {
+            fn start_dht(
+                &mut self,
+                _: DhtRequest,
+                options: DhtOptions,
+            ) -> Result<DhtRequestId, DhtError> {
+                self.calls += 1;
+                assert!(options.timeout <= LOOKUP_TIMEOUT);
+                if self.busy {
+                    Err(DhtError::Busy)
+                } else {
+                    Ok(DhtRequestId(5))
+                }
+            }
+            fn poll_dht(&mut self) -> Vec<DhtEvent> {
+                panic!("the bridge must not poll DHT events")
+            }
+        }
+        let mut bridge = Bridge::new(mpsc::channel().1);
+        let mut native = Backend {
+            busy: true,
+            calls: 0,
+        };
+        let key = MutableKey::new(Bep44Signer::from_seed(&[7; 32]).public_key(), vec![]).unwrap();
+        let (reply, rx) = mpsc::channel();
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let job = || Waiting {
+            request: DhtRequest::GetMutable(key.clone()),
+            deadline,
+            reply: reply.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        bridge.waiting.push(job());
+        bridge.admit(&mut native);
+        assert!(bridge.dht.is_empty());
+        assert_eq!(bridge.waiting[0].deadline, deadline);
+        assert!(rx.try_recv().is_err());
+        let canceled = job();
+        canceled.cancel.store(true, Ordering::Release);
+        bridge.waiting.push(canceled);
+        bridge.waiting.push(Waiting {
+            deadline: Instant::now(),
+            ..job()
+        });
+        native.busy = false;
+        bridge.admit(&mut native);
+        assert!(bridge.waiting.is_empty());
+        assert_eq!(native.calls, 2);
+        assert_eq!(bridge.dht.len(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(Failure::Dht(DhtError::Timeout)))
+        ));
+        assert!(rx.try_recv().is_err());
+        bridge.admit(&mut native);
+        assert_eq!(native.calls, 2);
     }
 }

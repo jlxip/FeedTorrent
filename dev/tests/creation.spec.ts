@@ -1,10 +1,11 @@
 import bencode from 'bencode';
 import { verify, createPublicKey, createHash } from 'node:crypto';
 import { test, expect } from '@playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { temporary, startApp, cleanup, dhtNetwork, wait } from './helpers.mjs';
 import { evidencePath } from './runtime.mjs';
+import { managedPath } from './author-fixture.mjs';
 const verifyMutable = (signature, message, key) => {
   try {
     return verify(
@@ -292,11 +293,14 @@ test('native Folder selection retains nested metainfo originals and rejects inva
     const id = new URL(page.url()).hash.split('/')[2],
       get = () => app.api('/api/creation', { action: 'get_draft', id });
     let d = await get();
-    expect(d.draft.pages[0].entries.find((e: any) => e.kind === 'torrent').original.path).toEqual([
-      'bundle',
-      'nested',
-      'VALID.TORRENT',
-    ]);
+    const torrent = d.draft.pages[0].entries.find((e: any) => e.kind === 'stored_torrent');
+    expect(torrent).toBeDefined();
+    expect(torrent.original.path).toEqual(['bundle', 'nested', 'VALID.TORRENT']);
+    expect(torrent.original.source).toBe(
+      'sources/' + createHash('sha256').update(meta).digest('hex'),
+    );
+    const draftDir = join(root, 'app/state/posts/drafts', id);
+    expect(await readFile(managedPath(draftDir, torrent.original.source))).toEqual(meta);
     await page.locator('#creation-regular').check();
     await expect(page.locator('#creation-add-files')).toBeEnabled();
     await page.locator('#creation-add-files-files').setInputFiles({

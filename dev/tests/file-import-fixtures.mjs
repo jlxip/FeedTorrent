@@ -3,7 +3,47 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile, readdir, mkdir, stat, rm, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import bencode from 'bencode';
+import { managedPath } from './author-fixture.mjs';
 import { startApp, temporary, cleanup, wait } from './helpers.mjs';
+async function checkMetainfoVariants(app, state, recovered, password, meta) {
+  const { id, revision } = await app.api('/api/creation', {
+    action: 'bind_post',
+    id: recovered.id,
+    revision: recovered.revision,
+    password,
+    confirmation: password,
+  });
+  const pub = (body) => app.api('/api/publishing', body);
+  const { draft } = await pub({ action: 'get_post', id });
+  assert.deepEqual(draft, recovered.draft);
+  // A different comment changes the .torrent bytes without changing the payload identity.
+  const variant = Buffer.from(bencode.encode({ info: bencode.decode(meta).info, comment: 'alt' }));
+  draft.pages[0].entries.push(
+    { kind: 'torrent', name: 'copy.torrent', data: [...meta] },
+    { kind: 'torrent', name: 'alt.torrent', data: [...variant] },
+  );
+  const saved = await pub({ action: 'save_draft', id, revision, draft });
+  assert.deepEqual(saved.draft, (await pub({ action: 'get_post', id })).draft);
+  const entries = saved.draft.pages[0].entries;
+  const [first, copy, alt] = entries.filter((e) => e.kind === 'stored_torrent');
+  assert.deepEqual(copy.data, first.data);
+  assert.equal(alt.data.infohash, first.data.infohash);
+  assert.notEqual(alt.data.sha256, first.data.sha256);
+  const note = entries.find((e) => e.kind === 'files').files[0];
+  assert.deepEqual(
+    (await readdir(join(state, 'posts', id, 'draft/files'))).sort(),
+    [note.modified, first.data.sha256, alt.data.sha256].sort(),
+  );
+  for (const bytes of [variant, meta]) {
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const infohash = first.data.infohash;
+    const view = await pub({ action: 'inspect_entry', id, page: 1, infohash, sha256 });
+    assert.equal(view.id, infohash);
+    assert.deepEqual(Buffer.from(view.source), bytes);
+  }
+  assert.deepEqual((await app.api()).transfers, []);
+}
+
 export async function checkFileImports() {
   const root = await temporary();
   let app, restored;
@@ -65,25 +105,50 @@ export async function checkFileImports() {
       [['folder', 'note.txt'], data],
       [['bad.torrent'], Buffer.from('not metainfo')],
     ];
+    const draftDir = join(root, 'app/state/posts/drafts', d.id);
+    const draftPath = join(draftDir, 'draft.json');
     const first = await upload(d, files);
     d = await get(d.id);
     assert.equal(d.revision, first.revision);
+    assert.deepEqual(d.draft, first.draft);
     assert(d.draft.pages[0].entries.every((e) => e.kind === 'files'));
+    for (const [path, bytes] of files) {
+      const file = d.draft.pages[0].entries
+        .flatMap((e) => e.files)
+        .find((f) => f.path.join('/') === path.join('/'));
+      assert.deepEqual(await readFile(managedPath(draftDir, file.source)), bytes);
+    }
     const previous = structuredClone(d);
     await assert.rejects(() => save(d, true), /Invalid .torrent/);
     assert.deepEqual(await get(d.id), previous);
     d.draft.pages[0].entries = d.draft.pages[0].entries.filter((e) => e.name !== 'bad.torrent');
     d = await save(d, true);
-    const torrent = d.draft.pages[0].entries.find((e) => e.kind === 'torrent');
+    const torrent = d.draft.pages[0].entries.find((e) => e.kind === 'stored_torrent');
+    const sha256 = createHash('sha256').update(meta).digest('hex');
     assert.deepEqual(torrent.original.path, ['folder', 'nested', 'valid.TORRENT']);
-    assert.deepEqual(Buffer.from(torrent.data), meta);
-    assert.deepEqual(await readFile(torrent.original.source), meta);
+    assert.equal(torrent.original.source, 'sources/' + sha256);
+    assert.deepEqual(torrent.data, {
+      infohash: createHash('sha1')
+        .update(bencode.encode(bencode.decode(meta).info))
+        .digest('hex'),
+      length: meta.length,
+      source: torrent.original.source,
+      sha256,
+    });
+    assert.deepEqual(await readFile(managedPath(draftDir, torrent.original.source)), meta);
+    assert.deepEqual(
+      (await readdir(join(draftDir, 'files'))).sort(),
+      [sha256, createHash('sha256').update(data).digest('hex')].sort(),
+    );
+    const manifest = JSON.parse(await readFile(draftPath));
+    assert.equal(manifest.version, 1);
+    assert.deepEqual(manifest.draft, d.draft);
     await app.stop();
     app = await startApp(join(root, 'app'));
     d = await get(d.id);
     assert.deepEqual(
-      d.draft.pages[0].entries.find((e) => e.kind === 'torrent').original.path,
-      torrent.original.path,
+      d.draft.pages[0].entries.find((e) => e.kind === 'stored_torrent'),
+      torrent,
     );
     await assert.rejects(() => upload(d, [[['folder', 'note.txt'], data]]), /already selected/);
     await assert.rejects(
@@ -109,17 +174,14 @@ export async function checkFileImports() {
     await raw('/' + conflict.id, 'DELETE');
     const fault = await begin(d, [[['disk-fault'], data]]);
     await raw('/' + fault.id + '/0', 'PUT', data);
-    await rename(
-      join(root, 'app', 'state', 'creation.json'),
-      join(root, 'app', 'state', 'creation-prior.json'),
-    );
-    await mkdir(join(root, 'app', 'state', 'creation.json'));
-    await assert.rejects(() => raw('/' + fault.id + '/commit'));
-    await rm(join(root, 'app', 'state', 'creation.json'), { recursive: true });
-    await rename(
-      join(root, 'app', 'state', 'creation-prior.json'),
-      join(root, 'app', 'state', 'creation.json'),
-    );
+    await rename(draftPath, draftPath + '.prior');
+    await mkdir(draftPath);
+    try {
+      await assert.rejects(() => raw('/' + fault.id + '/commit'));
+    } finally {
+      await rm(draftPath, { recursive: true });
+      await rename(draftPath + '.prior', draftPath);
+    }
     assert.deepEqual(await get(d.id), baseline);
     await raw('/' + fault.id, 'DELETE');
     const canceled = await begin(d, [[['cancel'], data]]);
@@ -165,38 +227,78 @@ export async function checkFileImports() {
     await assert.rejects(() => raw('/' + aggregate.id + '/commit'), /32 MiB/);
     assert.deepEqual(await get(d.id), baseline);
     await raw('/' + aggregate.id, 'DELETE');
-    const password = 'native-import-backup-password';
-    await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
-    const backup = await fetch(app.url + '/api/publishing/backup?full=true', {
+    const checkBackup = async (target, password) => {
+      const backup = await fetch(app.url + '/api/publishing/backup?full=true', {
+        headers: { Cookie: app.cookie },
+      });
+      assert(backup.ok);
+      assert.equal(backup.headers.get('content-type'), 'application/zip');
+      const archive = Buffer.from(await backup.arrayBuffer());
+      assert.equal(archive.readUInt32LE(0), 0x04034b50);
+      restored = await startApp(join(root, target));
+      const restore = (body) =>
+        fetch(restored.url + '/api/publishing/import', {
+          method: 'POST',
+          headers: {
+            Cookie: restored.cookie,
+            Origin: restored.url,
+            'Content-Type': 'application/zip',
+            ...(password
+              ? { 'X-FeedTorrent-Password': Buffer.from(password).toString('hex') }
+              : {}),
+          },
+          body,
+        });
+      const broken = await restore(archive.subarray(0, archive.length - 100));
+      assert.equal(broken.ok, false);
+      await broken.text();
+      assert.equal((await restored.api()).publishing.has_key, false);
+      assert.deepEqual((await restored.api('/api/creation', { action: 'list' })).drafts, []);
+      const result = await restore(archive);
+      assert(result.ok, await result.text());
+      const recovered = await restored.api('/api/creation', { action: 'get_draft', id: d.id });
+      assert.deepEqual(recovered.draft, d.draft);
+      const entries = recovered.draft.pages[0].entries;
+      const original = entries.find((e) => e.kind === 'stored_torrent').original;
+      const note = entries.find((e) => e.kind === 'files').files[0];
+      const restoredDir = join(root, target, 'state/posts/drafts', d.id);
+      assert.deepEqual(original.path, ['folder', 'nested', 'valid.TORRENT']);
+      assert.deepEqual(await readFile(managedPath(restoredDir, original.source)), meta);
+      assert.deepEqual(await readFile(managedPath(restoredDir, note.source)), data);
+      await wait(async () => {
+        const { publishing } = await restored.api();
+        return publishing.has_key === Boolean(password);
+      }, 'restored publishing identity');
+      assert.equal((await app.api()).publishing.has_key, Boolean(password));
+      if (password)
+        await checkMetainfoVariants(
+          restored,
+          join(root, target, 'state'),
+          recovered,
+          password,
+          meta,
+        );
+      await restored.stop();
+      restored = undefined;
+    };
+    const keys = await fetch(app.url + '/api/publishing/backup?full=false', {
       headers: { Cookie: app.cookie },
     });
-    assert(backup.ok);
-    const archive = Buffer.from(await backup.arrayBuffer());
-    restored = await startApp(join(root, 'restored'));
-    const r = await fetch(restored.url + '/api/publishing/import', {
-      method: 'POST',
-      headers: {
-        Cookie: restored.cookie,
-        Origin: restored.url,
-        'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
-      },
-      body: archive,
-    });
-    assert(r.ok, await r.text());
-    const recovered = await restored.api('/api/creation', { action: 'get_draft', id: d.id });
-    const original = recovered.draft.pages[0].entries.find((e) => e.kind === 'torrent').original;
-    assert.deepEqual(original.path, ['folder', 'nested', 'valid.TORRENT']);
-    assert.deepEqual(await readFile(original.source), meta);
-    assert(original.source.startsWith(join(root, 'restored', 'state', 'publishing-assets')));
-    await restored.stop();
-    restored = undefined;
+    assert.equal(keys.ok, false);
+    await keys.text();
+    await checkBackup('keyless');
+    const password = 'native-import-backup-password';
+    await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
+    await wait(async () => (await app.api()).publishing.has_key, 'new publishing identity');
+    await checkBackup('restored', password);
     // Raw bodies larger than the JSON limit stay streaming, then durable.
     const large = Buffer.alloc(40 * 1024 * 1024, 39);
     const imported = await upload(d, [[['large.bin'], large]]);
     d = await get(d.id);
     assert.equal(imported.revision, d.revision);
     const f = d.draft.pages[0].entries.find((e) => e.name === 'large.bin').files[0];
-    assert.equal((await stat(f.source)).size, large.length);
+    assert.equal((await stat(managedPath(draftDir, f.source))).size, large.length);
+    assert.equal(f.source, 'files/' + createHash('sha256').update(large).digest('hex'));
     d = await save(d, false);
     await app.api('/api/creation', { action: 'create_torrent', id: d.id, revision: d.revision });
     const generated = await wait(async () => {
@@ -229,7 +331,7 @@ export async function checkFileImports() {
     assert.equal(await readFile(join(assets, 'unowned', 'keep'), 'utf8'), 'keep');
     await stat(fake);
     console.log(
-      'PASS native file imports: mixed nested files, atomic type conversion, bytes and paths, 40 MiB streaming, duplicates, 8/32 MiB limits, cancellation, disk rollback, revision conflict, backup/restore, restart and ownership-safe cleanup',
+      'PASS native file imports: mixed nested files, atomic type conversion, bytes and paths, 40 MiB streaming, duplicates, 8/32 MiB limits, cancellation, disk rollback, revision conflict, ZIP restore with and without keys, same-infohash variants, restart and ownership-safe cleanup',
     );
   } finally {
     await cleanup(root, app, restored);

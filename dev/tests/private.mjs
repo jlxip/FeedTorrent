@@ -297,6 +297,14 @@ async function recovery() {
     await mkdir(backup);
     await cp(join(original, 'downloads'), join(backup, 'downloads'), { recursive: true });
     app = await startApp(backup);
+    assert.deepEqual((await app.api()).transfers, []);
+    const { orphans } = await app.command({ type: 'storage_list' });
+    assert.deepEqual(
+      orphans.map((t) => t.id),
+      [ref.id],
+    );
+    assert.equal(orphans[0].can_recover, true);
+    await app.command({ type: 'storage_recover', id: ref.id });
     const restored = await exact(app, ref);
     assert.equal(restored.is_private, true);
     assert.equal(restored.pinned, true);
@@ -311,7 +319,7 @@ async function recovery() {
       /Private torrent requires a supported tracker/,
     );
     console.log(
-      'PASS private restart and root backup preserve metainfo, complete trackers, Pin, pause, exact bytes and sharing; poisoned resume peers ignored; trackerless private rejected',
+      'PASS private restart and explicit root recovery preserve metainfo, complete trackers, Pin, pause, exact bytes and sharing; poisoned resume peers ignored; trackerless private rejected',
     );
   } finally {
     await cleanup(root, tr, ref, bait, app);

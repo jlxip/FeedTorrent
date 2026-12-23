@@ -1,6 +1,7 @@
 // Protocol/persistence coverage formerly repeated by every browser.
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
+import { readAuthor, readPost, snapshotAuthor } from './author-fixture.mjs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicKey, verify } from 'node:crypto';
@@ -11,6 +12,7 @@ import { temporary, startApp, wait, cleanup } from './helpers.mjs';
 import { evidencePath } from './runtime.mjs';
 export async function publicationFlow({ synchronizationOnly = false } = {}) {
   const root = await temporary(),
+    authorDir = join(root, 'publisher/state'),
     nodes = [],
     report = { checks: [] };
   let app,
@@ -93,7 +95,7 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
         headers: {
           Cookie: reader.cookie,
           Origin: reader.url,
-          'Content-Type': 'application/x-tar',
+          'Content-Type': 'application/zip',
           'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
         },
         body: await backup.arrayBuffer(),
@@ -184,8 +186,7 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
     draft.pages[0].body = 'This snapshot is published.';
     revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
     const own = async () => (await app.api()).publishing.posts.find((p) => p.id === id);
-    const saved = async () =>
-      JSON.parse(await readFile(join(root, 'publisher/state/publishing.json'), 'utf8')).posts[id];
+    const saved = () => readPost(authorDir, id);
     await pub({ action: 'publish', id, revision, password });
     await wait(
       async () => {
@@ -200,9 +201,13 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
       preparedAt = before.pending.prepared_at;
     assert.deepEqual(before.pending.signed, before.record);
     assert(!JSON.stringify(before).includes(password));
-    assert.equal(before.published_sequence, undefined);
+    assert.equal(before.published_sequence, null);
     draft.pages[0].body = 'Edits remain unpublished.';
     revision = (await pub({ action: 'save_draft', id, revision, draft })).revision;
+    const editing = await saved();
+    assert.deepEqual(editing.draft, draft);
+    assert.deepEqual(editing.pending.draft, before.draft);
+    assert.deepEqual(editing.pending.signed, before.record);
     rejectPuts = false;
     await pub({ action: 'retry_publication', id, operation });
     await wait(
@@ -348,9 +353,9 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
         (v) => v.created_at === preparedAt && typeof v.updated_at === 'number',
       ),
     );
-    const beforeRead = await readFile(join(root, 'publisher/state/publishing.json'));
+    const beforeRead = await snapshotAuthor(authorDir, id);
     await app.command({ type: 'read_post_history', post_kind: 'own', id });
-    assert.deepEqual(await readFile(join(root, 'publisher/state/publishing.json')), beforeRead);
+    assert.deepEqual(await snapshotAuthor(authorDir, id), beforeRead);
     const old = history.versions.at(-1).id;
     await app.command({ type: 'set_pin', id: old, pinned: true });
     assert(
@@ -399,8 +404,11 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
         .api()
         .then((s) => s.publishing)
         .catch((e) => String(e));
-    report.persisted = await readFile(join(root, 'publisher/state/publishing.json'), 'utf8')
-      .then(JSON.parse)
+    report.persisted = await readAuthor(authorDir)
+      .then(async ({ posts, next_operation }) => ({
+        next_operation,
+        posts: await Promise.all(posts.map((id) => readPost(authorDir, id))),
+      }))
       .catch((e) => String(e));
     throw error;
   } finally {

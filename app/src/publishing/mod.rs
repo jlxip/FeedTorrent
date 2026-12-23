@@ -14,7 +14,7 @@ use feedtorrent_posts::{
 };
 use std::{
     collections::BTreeSet,
-    io::{Cursor, Read},
+    io::Read,
     sync::atomic::{AtomicU64, Ordering},
 };
 mod backup;
@@ -23,8 +23,8 @@ pub mod http;
 mod native;
 mod queue;
 pub use feedtorrent_core::publishing::{
-    confirmed, reader_torrent_ids, recover_published_sequence, validate, view, CatalogData,
-    Command, Library, Owned, PageRef, View,
+    confirmed, reader_torrent_ids, validate, view, CatalogData, Command, Library, Owned, PageRef,
+    View,
 };
 pub use native::{Bridge, NativeTask};
 use native::{Native, NativeReply, Seed};
@@ -246,12 +246,12 @@ pub(super) fn save(path: &Path, data: &[u8]) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let tmp = path.with_extension(format!("tmp-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -264,21 +264,12 @@ pub(super) fn save(path: &Path, data: &[u8]) -> Result<()> {
     }
     result
 }
+#[cfg(test)]
 fn persist(dir: &Path, lib: &Library) -> Result<()> {
-    let bytes = serde_json::to_vec(lib)?;
-    if bytes.len() > MAX_LIBRARY {
-        bail!("Publishing library exceeds 256 MiB")
-    }
-    save(&dir.join("publishing.json"), &bytes)
+    author::save_posts(dir, &Library::default(), &mut lib.clone(), None)
 }
 fn load(dir: &Path) -> Result<Library> {
-    let p = dir.join("publishing.json");
-    if !p.exists() {
-        return Ok(Library::default());
-    }
-    let l: Library = serde_json::from_slice(&read(&p)?)?;
-    validate(&l)?;
-    Ok(l)
+    author::load(dir)
 }
 pub fn start(
     data_dir: &Path,
@@ -309,12 +300,12 @@ fn package_path(dir: &Path, hash: &str) -> Result<PathBuf> {
     if !valid_id(hash) {
         bail!("Invalid catalog identifier")
     };
-    Ok(dir.join("published").join(hash))
+    Ok(storage::root_for(dir, hash)?.join(hash))
 }
 fn package(dir: &Path, hash: &str) -> Result<CatalogData> {
     let root = package_path(dir, hash)?;
     reject_symlinks(&root)?;
-    let source = dir.join("published").join(format!("{hash}.source"));
+    let source = storage::root_for(dir, hash)?.join(format!("{hash}.source"));
     reject_symlinks(&source)?;
     let metainfo = read(&source)?;
     let feed = Feed::from_metainfo(&metainfo)?;
@@ -341,7 +332,7 @@ fn store_package(dir: &Path, c: &BuiltCatalog) -> Result<String> {
     fs::create_dir_all(&path)?;
     reject_symlinks(&path)?;
     let feed = Feed::from_metainfo(&c.metainfo)?;
-    let source = dir.join("published").join(format!("{id}.source"));
+    let source = storage::root_for(dir, &id)?.join(format!("{id}.source"));
     if source.exists() {
         reject_symlinks(&source)?;
         if read(&source)? != c.metainfo {
@@ -380,6 +371,7 @@ fn publish(
         bail!("Unexpected DHT response")
     };
     let known = feedtorrent_core::publishing::preflight(f, pending, remote.as_ref())?;
+    let mut linked = Vec::new();
     let (record, pages) = if let Some(record) = &pending.signed {
         let k = record.verify(&key)?;
         if remote.as_ref().is_some_and(|r| r.sequence > k.sequence()) {
@@ -414,6 +406,9 @@ fn publish(
             .as_ref()
             .map(|r| TorrentPointer::from_record(&key, r.clone()).map(|p| p.infohash()))
             .transpose()?;
+        let mut prepared = pending.clone();
+        author::materialize(&author::files(dir, &f.id, true), &mut prepared.draft)?;
+        let pending = &prepared;
         let streamed = pending.draft.pages.iter().any(|p| {
             p.entries
                 .iter()
@@ -421,7 +416,9 @@ fn publish(
         });
         let (root, built_pages) = if streamed {
             work.phase("Preparing")?;
-            let built = files::build(dir, pending, &key, &previous, previous_root, native, work)?;
+            let (built, children) =
+                files::build(dir, pending, &key, &previous, previous_root, native, work)?;
+            linked = children;
             for c in &built.catalogs {
                 work.check()?;
                 let (post, operation) = work.identity();
@@ -546,7 +543,7 @@ fn publish(
             bail!("Publication sequence conflict");
         }
     }
-    work.signed(record.clone(), pages)?;
+    work.signed(record.clone(), pages, linked)?;
     work.phase("Publishing")?;
     let NativeReply::Stored(count) = work.call(native, Native::Put(record.verify(&key)?))? else {
         bail!("Unexpected publication response")
@@ -618,7 +615,7 @@ mod tests {
         getrandom::fill(&mut id).unwrap();
         let p = std::env::temp_dir().join(format!("feedtorrent-publishing-{}", hex(&id)));
         fs::create_dir_all(&p).unwrap();
-        p
+        fs::canonicalize(p).unwrap()
     }
     #[tokio::test]
     async fn no_ack_is_durable_and_restart_reuses_exact_record() {
@@ -747,7 +744,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let path = dir.join("publishing.json");
+        let path = dir.join("author.json");
         let original = fs::read(&path).unwrap();
         fs::rename(&path, path.with_extension("preserved")).unwrap();
         fs::create_dir(&path).unwrap();
@@ -774,7 +771,7 @@ mod tests {
     #[tokio::test]
     async fn corrupt_library_disables_only_publication_and_preserves_original() {
         let dir = root();
-        let path = dir.join("publishing.json");
+        let path = dir.join("author.json");
         fs::write(&path, b"invalid original").unwrap();
         let (tx, _rx) = mpsc::sync_channel(1);
         let (client, worker) = start(&dir, tx).unwrap();

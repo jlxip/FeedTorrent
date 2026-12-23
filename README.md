@@ -24,7 +24,8 @@ Open [feedtorrent.net](https://feedtorrent.net), or run it locally with `make ru
 Download the latest release for your platform [here](https://github.com/jlxip/FeedTorrent/releases/latest), and run the executable. You can update with one click from inside the UI.
 
 > [!TIP]
-> All your instance files, including downloaded posts, published ones and encrypted private keys will be created under the `user` subdirectory, so it's easy to back up.
+> All your instance files and encrypted private keys are stored in `user/`.
+> All posts and torrents, including downloaded and published, are in `torrent/`.
 
 ## Technology
 

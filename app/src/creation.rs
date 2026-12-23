@@ -68,7 +68,7 @@ impl Service {
         Ok(path)
     }
     pub fn directory(&self) -> &Path {
-        self.path.parent().expect("Draft data directory")
+        &self.path
     }
     pub fn backups_idle(&self) -> bool {
         self.exports.lock().is_ok_and(|e| e.is_empty())
@@ -93,16 +93,11 @@ impl Service {
         Ok(())
     }
     pub fn new(dir: &Path) -> Result<Arc<Self>> {
-        let path = dir.join("creation.json");
-        let mut state: Library = if path.exists() {
-            serde_json::from_slice(&publishing::read(&path)?)?
-        } else {
-            Library::default()
-        };
+        let mut state = author::load_creation(dir)?;
         rules::recover(&mut state)?;
         Ok(Arc::new(Self {
             gate: tokio::sync::Mutex::new(()),
-            path,
+            path: dir.to_owned(),
             state: Mutex::new(state),
             running: Mutex::new(BTreeMap::new()),
             handles: Mutex::new(vec![]),
@@ -114,21 +109,11 @@ impl Service {
             .state
             .lock()
             .map_err(|_| anyhow!("Draft service stopped"))?;
-        let old = serde_json::to_vec(&*state)?;
-        let result = action(&mut state).and_then(|value| {
-            let bytes = serde_json::to_vec(&*state)?;
-            if bytes.len() > 256 * 1024 * 1024 {
-                bail!("Draft metadata exceeds 256 MiB");
-            }
-            publishing::save(&self.path, &bytes)?;
-            Ok(value)
-        });
-        if result.is_err() {
-            *state = serde_json::from_slice(&old)?;
-            // Also restore a replacement whose final directory sync failed.
-            let _ = publishing::save(&self.path, &old);
-        }
-        result
+        let mut next = state.clone();
+        let value = action(&mut next)?;
+        author::save_creation(self.directory(), &state, &mut next)?;
+        *state = next;
+        Ok(value)
     }
     pub(crate) fn get(&self, id: &str) -> Result<DraftView> {
         self.state
@@ -140,7 +125,8 @@ impl Service {
             .context("Draft unavailable")
     }
     pub(crate) fn import_draft(&self, id: &str, revision: u64, draft: Draft) -> Result<DraftView> {
-        self.change(|s| rules::import(s, id, revision, draft))
+        self.change(|s| rules::import(s, id, revision, draft))?;
+        self.get(id)
     }
     fn progress(&self, id: &str, operation: u64, phase: &str, done: u64, total: u64) -> Result<()> {
         let mut state = self
@@ -176,9 +162,6 @@ impl Service {
             }
         }
     }
-}
-pub fn validate_backup(value: &Value) -> Result<()> {
-    rules::validate(&serde_json::from_value(value.clone())?)
 }
 pub use feedtorrent_core::creation::Action;
 pub async fn command(State(app): State<Arc<App>>, Json(action): Json<Action>) -> Response {
@@ -279,14 +262,19 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
             post,
             copy_files,
             mut draft,
-        } => service.change(|s| {
-            if post {
-                crate::file_imports::post_entries(&mut draft)?;
-            }
-            Ok(json!(rules::save(
-                s, &id, revision, post, copy_files, draft
-            )?))
-        }),
+        } => {
+            service.change(|s| {
+                check(rules::get(s, &id)?, revision)?;
+                if post {
+                    crate::file_imports::post_entries(
+                        &mut draft,
+                        &author::files(service.directory(), &id, false),
+                    )?;
+                }
+                rules::save(s, &id, revision, post, copy_files, draft)
+            })?;
+            Ok(json!(service.get(&id)?))
+        }
         Action::DeleteDraft { id, revision } => service.change(|s| {
             rules::delete(s, &id, revision)?;
             Ok(json!({"ok":true}))
@@ -307,6 +295,9 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
         Action::CreateTorrent { id, revision } => {
+            engine_call(&app, Command::LockStorage)
+                .await
+                .map_err(anyhow::Error::msg)?;
             let cancel = Arc::new(AtomicBool::new(false));
             let draft = {
                 let mut running = service
@@ -321,10 +312,14 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
             let worker = app.clone();
             let handle = tokio::spawn(async move {
                 let build = worker.clone();
-                let input = draft.clone();
+                let mut input = draft.clone();
                 let flag = cancel.clone();
-                let root = PathBuf::from(&worker.view.borrow().settings.download_dir);
                 let outcome = tokio::task::spawn_blocking(move || {
+                    let root = storage::current_root(build.creation.directory())?;
+                    author::materialize(
+                        &author::files(build.creation.directory(), &input.id, false),
+                        &mut input.draft,
+                    )?;
                     prepare_common(
                         &root,
                         build.creation.directory(),
@@ -500,7 +495,9 @@ pub fn prepare_common(
         .find(|p| p.id == d.draft.root)
         .context("Root page unavailable")?
         .title;
-    fs::create_dir_all(root)?;
+    if !root.is_dir() {
+        bail!("Torrent folder unavailable")
+    }
     let stage = root.join(format!(".create-{}-{}", d.id, d.operation));
     fs::create_dir(&stage)?;
     let result = (|| {
@@ -549,6 +546,7 @@ pub fn prepare_common(
             let logical = format!("{title}/{}", f.path.join("/"));
             let source = if d.copy_files
                 || Path::new(&f.source).starts_with(&stage)
+                || Path::new(&f.source).starts_with(fs::canonicalize(owner)?.join("posts"))
                 || Path::new(&f.source)
                     .starts_with(fs::canonicalize(owner)?.join("publishing-assets"))
             {

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { snapshotAuthor } from './author-fixture.mjs';
 import { createHash } from 'node:crypto';
 import bencode from 'bencode';
 import { cleanup, startApp, temporary } from './helpers.mjs';
@@ -982,10 +983,17 @@ test('own reader derives exact IDs without writes, supports deep pages and never
         ],
       },
     });
-    const path = join(root, 'app', 'state', 'publishing.json'),
-      before = await readFile(path);
+    const state = join(root, 'app/state'),
+      before = await snapshotAuthor(state, id),
+      sha256 = createHash('sha256').update(meta).digest('hex');
     const value = await app.api('/api/publishing', { action: 'get_post', id });
     expect(value.torrent_ids).toEqual([{ page: 1, index: 1, infohash }]);
+    expect(value.draft.pages[0].entries[1]).toEqual({
+      kind: 'stored_torrent',
+      name: 'models.torrent',
+      data: { infohash, length: meta.length, sha256, source: 'sources/' + sha256 },
+    });
+    expect(await readFile(join(state, 'posts', id, 'draft/files', sha256))).toEqual(meta);
     const inspected = await app.api('/api/publishing', {
       action: 'inspect_entry',
       id,
@@ -994,10 +1002,20 @@ test('own reader derives exact IDs without writes, supports deep pages and never
     });
     expect(inspected.id).toBe(infohash);
     expect(inspected.total).toBe(3);
+    expect(Buffer.from(inspected.source)).toEqual(meta);
+    await expect(
+      app.api('/api/publishing', {
+        action: 'inspect_entry',
+        id,
+        page: 1,
+        infohash,
+        sha256: '0'.repeat(64),
+      }),
+    ).rejects.toThrow();
     await expect(
       app.api('/api/publishing', { action: 'inspect_entry', id, page: 2, infohash }),
     ).rejects.toThrow();
-    expect(await readFile(path)).toEqual(before);
+    expect(await snapshotAuthor(state, id)).toEqual(before);
     expect((await app.api()).transfers).toHaveLength(0);
     let adds = 0;
     page.on('request', (r) => {

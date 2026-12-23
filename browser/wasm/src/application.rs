@@ -95,7 +95,7 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
     Ok(Some(match op {
         "app_load"=>load(v, &caps)?,
         "app_prepare"=>{
-            let request=if let Some(manifest)=v["manifest"].as_str(){Request::ImportKeys{manifest:serde_json::from_str(manifest)?,password:Password(s(v,"password")?.into())}}else{serde_json::from_value::<Request>(v["request"].clone())?};
+            let request=if let Some(manifest)=v["manifest"].as_str(){Request::ImportKeys{manifest:feedtorrent_core::backup::keys_manifest(manifest)?,password:Password(s(v,"password")?.into())}}else{serde_json::from_value::<Request>(v["request"].clone())?};
             let running:BTreeSet<String>=serde_json::from_value(v["running"].clone())?;
             let now=n(v,"now")?;
             match &request {
@@ -223,7 +223,11 @@ pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
             json!(entry.sha1())
         }
         "app_image_source"=>APP.with(|app|{let app=app.borrow();let p=app.library.posts.get(s(v,"id")?).context("Own post not found")?;if p.revision!=n(v,"revision")?{bail!("Draft changed; reload it before continuing");}Ok::<_,anyhow::Error>(json!(feedtorrent_core::images::draft_source(&p.draft,n(v,"page")?,s(v,"path")?)?))})?,
-        "app_backup"=>{if v["full"].as_bool()==Some(true){bail!("Full backups are not supported by this backend");}APP.with(|app|Ok::<_,anyhow::Error>(json!(serde_json::to_string(&feedtorrent_core::backup::Manifest{version:2,full:false,library:feedtorrent_core::backup::export_library(&app.borrow().library,false)?,creation:None})?)))?},
+        "app_backup"=>{
+            if v["full"].as_bool()==Some(true){bail!("Author backups are only supported by the native app");}
+            APP.with(|app|Ok::<_,anyhow::Error>(json!(hex(&feedtorrent_core::backup::archive::export_keys(&app.borrow().library)?))))?
+        }
+        "app_read_backup"=>json!(feedtorrent_core::backup::archive::keys_header(&unhex(s(v,"archive")?)?)?),
         "image_mime"=>{feedtorrent_core::images::relative(s(v,"path")?)?;json!(feedtorrent_core::images::mime(&data(v,"data")?))},
         "preview_content"=>{let bytes=data(v,"data")?;let meta=inspect(&bytes)?;let description=feedtorrent_core::content::Description{id:s(&meta,"id")?.into(),name:s(&meta,"name")?.into(),total:n(&meta,"total")?,error:String::new(),is_private:false,creation_date:meta["creation_date"].as_u64(),files:super::describe_metadata(&meta).context("Invalid torrent")?.files};feedtorrent_core::content::preview(&bytes,description)?},
         _=>return Ok(None)
