@@ -8,6 +8,8 @@ const output = (command, args) =>
   execFileSync(command, args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim();
 const notices = join(root, 'target/release/licenses');
 await mkdir(notices, { recursive: true });
+await copyFile(join(root, 'LICENSE'), join(notices, 'FEEDTORRENT-LICENSE'));
+await copyFile(join(root, 'lib/bep/LICENSE'), join(notices, 'FEEDTORRENT-BEP-LICENSE'));
 for (const name of ['BASECOAT-LICENSE.md', 'LUCIDE-LICENSE'])
   await copyFile(join(root, 'app/ui/vendor', name), join(notices, name));
 await copyFile(
@@ -122,6 +124,11 @@ for (const p of metadata.packages.sort(
 )) {
   if (metadata.workspace_members.includes(p.id)) continue;
   packages.push({ name: p.name, version: p.version, license: p.license });
+  // bendy 0.6.1 omits the repository's LICENSE-BSD3 (P3KI/bendy@aa55b38a).
+  if (p.name === 'bendy') {
+    const file = `bendy-${p.version}-LICENSE`;
+    await copyFile(join(root, 'dev/licenses', file), join(notices, file));
+  }
   for (const item of await readdir(dirname(p.manifest_path), {
     withFileTypes: true,
   })) {

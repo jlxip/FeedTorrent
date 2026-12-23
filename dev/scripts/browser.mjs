@@ -1,5 +1,6 @@
+import { webLicenses } from './web-licenses.mjs';
 import { build } from 'esbuild';
-import { readFile, readdir, mkdir, cp, writeFile, rm, rename } from 'node:fs/promises';
+import { readFile, mkdir, cp, writeFile, rm, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,6 +85,7 @@ try {
     "export {default as process} from 'process/browser.js';export {Buffer} from 'buffer';\n",
   );
   const result = await build({
+    absWorkingDir: root,
     stdin: {
       contents:
         "import WebTorrent from 'webtorrent';export default WebTorrent;export {prepareOffers} from 'bittorrent-tracker/websocket-tracker';export {default as parseTorrent} from 'parse-torrent';export {Buffer} from 'buffer';export {default as bencode} from 'bencode';",
@@ -131,73 +133,7 @@ try {
     throw Error('Unexpected default filesystem store in browser bundle');
   await rm(injection);
   await rm(resolve(temp, 'browser/vendor'), { recursive: true });
-  const licenses = [];
-  const visited = new Set();
-  for (const path of Object.keys(result.metafile.inputs)) {
-    const parts = path.split('node_modules/');
-    if (parts.length < 2) continue;
-    const sub = parts.at(-1).split('/'),
-      name = sub[0].startsWith('@') ? sub.slice(0, 2).join('/') : sub[0];
-    if (visited.has(name)) continue;
-    visited.add(name);
-    const dir = resolve(root, 'dev/node_modules', name);
-    try {
-      const info = JSON.parse(await readFile(resolve(dir, 'package.json'), 'utf8'));
-      let text;
-      for (const file of ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'license', 'COPYING'])
-        try {
-          text = await readFile(resolve(dir, file), 'utf8');
-          break;
-        } catch {}
-      if (!text && !info.license) throw Error('Missing license for ' + name);
-      licenses.push(
-        `${name}@${info.version}\nLicense: ${info.license}\nSource: ${typeof info.repository === 'string' ? info.repository : info.repository?.url || info.homepage || ''}\n${text || ''}`,
-      );
-    } catch (error) {
-      throw Error('Cannot collect browser license: ' + name, { cause: error });
-    }
-  }
-  for (const entry of manifest.sources)
-    licenses.push(
-      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'app/browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
-    );
-  const cargo = JSON.parse(
-    execFileSync(
-      'cargo',
-      [
-        'metadata',
-        '--locked',
-        '--offline',
-        '--format-version',
-        '1',
-        '--filter-platform',
-        'wasm32-unknown-unknown',
-      ],
-      { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
-    ),
-  );
-  const nodes = new Map(cargo.resolve.nodes.map((node) => [node.id, node])),
-    used = new Set();
-  const visit = (id) => {
-    if (used.has(id)) return;
-    used.add(id);
-    for (const dep of nodes.get(id)?.dependencies || []) visit(dep);
-  };
-  visit(cargo.packages.find((p) => p.name === 'feedtorrent-browser').id);
-  for (const pkg of cargo.packages.filter(
-    (p) => used.has(p.id) && !cargo.workspace_members.includes(p.id),
-  )) {
-    let text = `${pkg.name}@${pkg.version}\nLicense: ${pkg.license}\nSource: ${pkg.source || pkg.repository || ''}`;
-    for (const name of await readdir(dirname(pkg.manifest_path)))
-      if (/^(license|licence|copying|notice)/i.test(name))
-        try {
-          text += '\n' + (await readFile(resolve(dirname(pkg.manifest_path), name), 'utf8'));
-        } catch {}
-    licenses.push(text);
-  }
-  for (const file of ['BASECOAT-LICENSE.md', 'LUCIDE-LICENSE'])
-    licenses.push(file + '\n' + (await readFile(resolve(root, 'app/ui/vendor', file), 'utf8')));
-  await writeFile(resolve(temp, 'THIRD-PARTY-LICENSES.txt'), licenses.join('\n\n'));
+  await webLicenses(temp, 'feedtorrent-browser', result.metafile.inputs, manifest);
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   const dirty = !!execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], {
     cwd: root,
@@ -210,6 +146,8 @@ try {
         version: (await readFile(resolve(root, 'Cargo.toml'), 'utf8')).match(
           /^version = "([^"]+)"/m,
         )[1],
+        license: 'GPL-3.0-only',
+        mit: ['feedtorrent-bep', 'WebTorrent modifications'],
         commit,
         dirty,
         inputs: result.metafile.inputs,

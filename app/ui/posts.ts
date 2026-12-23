@@ -611,9 +611,9 @@ export class PostsUI {
     this.content.leave();
     this.draw();
     const nextSignature = JSON.stringify([this.postId, target, this.offset, c, connected]);
-    if (target && connected && !this.loading && nextSignature !== this.signature) {
+    if (target && connected && nextSignature !== this.signature) {
       this.signature = nextSignature;
-      void this.load();
+      if (!this.loading) void this.load();
     }
   }
   private prepare(id: string, name: string, reset = false, sequence?: string | null) {
@@ -627,6 +627,7 @@ export class PostsUI {
   }
   private async load() {
     const request = ++this.request,
+      signature = this.signature,
       post = this.postId,
       catalog = this.catalogId,
       offset = this.offset,
@@ -665,6 +666,8 @@ export class PostsUI {
       if (current()) {
         this.loading = false;
         this.draw();
+        // A live update can make the catalog readable while its pending page is in flight.
+        if (this.signature !== signature && this.connected && this.post()) void this.load();
       }
     }
   }

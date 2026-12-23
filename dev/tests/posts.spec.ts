@@ -28,6 +28,14 @@ test('follow real post, catalog item, settings, 320px, reload and Unfollow', asy
     });
     await page.goto(app.url);
     await expect(page.locator('#open-button')).toBeEnabled();
+    // A failed outgoing handshake can defer reconnection beyond the UI deadline.
+    const { listen_port: port } = await app.api();
+    const offerCatalog = (peer, hash) => {
+      if (peer.port !== port || Buffer.from(hash).toString('hex') !== fx.head.id) return;
+      for (const node of fx.nodes) node.off('announce', offerCatalog);
+      fx.head.torrent.addPeer(`127.0.0.1:${port}`);
+    };
+    for (const node of fx.nodes) node.on('announce', offerCatalog);
     await page.locator('#open-button').click();
     await page.locator('#magnet').fill(fx.postMagnet);
     await page.locator('#magnet-form button[type=submit]').click();
@@ -101,6 +109,7 @@ test('follow real post, catalog item, settings, 320px, reload and Unfollow', asy
     });
     expect(indexed.entries[0].source_name).toBe('film.torrent');
     expect(indexed.entries[0].name).toBe('source');
+    fx.head.torrent.pause(); // Stop WebTorrent dialing back after the verified download.
     expect(fx.contentRequests).toBe(0);
     await expect(page.locator('#entry-detail')).toHaveCount(0);
     await page.locator('#post-settings').click();

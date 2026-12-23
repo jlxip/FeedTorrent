@@ -270,6 +270,7 @@ export async function packageRelease() {
     }
     const info = {
       version: reported,
+      license: 'GPL-3.0-only',
       commit: revision,
       tag,
       dirty: !!command('git', ['status', '--porcelain']),

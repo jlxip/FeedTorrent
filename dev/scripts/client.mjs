@@ -1,3 +1,4 @@
+import { webLicenses } from './web-licenses.mjs';
 import { clientSources } from '../ci/client.mjs';
 import { build } from 'esbuild';
 import { readFile, mkdir, cp, rm, rename, writeFile, readdir } from 'node:fs/promises';
@@ -49,12 +50,14 @@ try {
       throw Error('Review browser transport sources before upgrading ' + entry.package);
     sources.set(path, resolve(root, 'app/browser/vendor', entry.local));
   }
+  // The JS emitted for the client (platform, entry and store) is MIT under lib/client/LICENSE.
   const injection = resolve(temp, 'platform.js');
   await writeFile(
     injection,
     "export {default as process} from 'process/browser.js';export {Buffer} from 'buffer';\n",
   );
   const result = await build({
+    absWorkingDir: root,
     stdin: {
       contents: "import WebTorrent from 'webtorrent';export default WebTorrent;",
       resolveDir: resolve(root, 'dev'),
@@ -98,66 +101,7 @@ try {
     ],
   });
   await rm(injection);
-  const licenses = [];
-  const visited = new Set();
-  for (const path of Object.keys(result.metafile.inputs)) {
-    const parts = path.split('node_modules/');
-    if (parts.length < 2) continue;
-    const sub = parts.at(-1).split('/'),
-      name = sub[0].startsWith('@') ? sub.slice(0, 2).join('/') : sub[0];
-    if (visited.has(name)) continue;
-    visited.add(name);
-    const dir = resolve(root, 'dev/node_modules', name),
-      info = JSON.parse(await readFile(resolve(dir, 'package.json'), 'utf8'));
-    let text;
-    for (const file of ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'license', 'COPYING'])
-      try {
-        text = await readFile(resolve(dir, file), 'utf8');
-        break;
-      } catch {}
-    if (!text && !info.license) throw Error('Missing license for ' + name);
-    licenses.push(`${name}@${info.version}\nLicense: ${info.license}\n${text || ''}`);
-  }
-  for (const entry of manifest.sources)
-    licenses.push(
-      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'app/browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
-    );
-  const cargo = JSON.parse(
-    execFileSync(
-      'cargo',
-      [
-        'metadata',
-        '--locked',
-        '--offline',
-        '--format-version',
-        '1',
-        '--filter-platform',
-        'wasm32-unknown-unknown',
-      ],
-      { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
-    ),
-  );
-  const nodes = new Map(cargo.resolve.nodes.map((node) => [node.id, node])),
-    used = new Set();
-  const visit = (id) => {
-    if (used.has(id)) return;
-    used.add(id);
-    for (const dep of nodes.get(id)?.dependencies || []) visit(dep);
-  };
-  visit(cargo.packages.find((p) => p.name === 'feedtorrent-client').id);
-  for (const pkg of cargo.packages.filter(
-    (p) => used.has(p.id) && !cargo.workspace_members.includes(p.id),
-  )) {
-    let text = `${pkg.name}@${pkg.version}\nLicense: ${pkg.license}\nSource: ${pkg.source || pkg.repository || ''}`;
-    for (const name of await readdir(dirname(pkg.manifest_path)))
-      if (/^(license|licence|copying|notice)/i.test(name))
-        try {
-          text += '\n' + (await readFile(resolve(dirname(pkg.manifest_path), name), 'utf8'));
-        } catch {}
-    licenses.push(text);
-  }
-  await cp(resolve(root, 'LICENSE'), resolve(temp, 'LICENSE'));
-  await writeFile(resolve(temp, 'THIRD-PARTY-LICENSES.txt'), licenses.join('\n\n'));
+  await webLicenses(temp, 'feedtorrent-client', result.metafile.inputs, manifest);
   const files = await readdir(temp);
   const hashes = {};
   for (const file of files)
@@ -166,7 +110,11 @@ try {
       .digest('hex');
   await writeFile(
     resolve(temp, 'client-build.json'),
-    JSON.stringify({ format: 1, ...(await clientSources(root)), sha256: hashes }, null, 2) + '\n',
+    JSON.stringify(
+      { format: 1, license: 'MIT', ...(await clientSources(root)), sha256: hashes },
+      null,
+      2,
+    ) + '\n',
   );
   await mkdir(dirname(out), { recursive: true });
   await rm(out, { recursive: true, force: true });

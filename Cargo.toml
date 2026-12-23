@@ -2,7 +2,12 @@
 members = ["lib/bep", "lib/posts", "lib/backends/libtorrent", "lib/backends/pubsub-udp", "app/native", "lib/keys", "app/browser/wasm", "lib/core", "lib/client/wasm"]
 resolver = "2"
 
+# FeedTorrent (LICENSE): GPL-3.0-only
+# MIT: lib/bep/ and lib/client/ (see each directory's LICENSE).
+# WebTorrent sources and local changes: app/browser/vendor/source.json (MIT).
+# Other third-party code retains its own licenses.
 [workspace.package]
+license = "GPL-3.0-only"
 version = "0.0.13-alpha"
 edition = "2021"
 

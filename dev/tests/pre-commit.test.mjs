@@ -188,6 +188,35 @@ test('the hook honors the selected index and checks staged bytes', async () => {
   });
 });
 
+test('staged docs and nested attachments run only the documentation check', async () => {
+  await fixture(async ({ project, git, put, invoke, validate, calls }) => {
+    await mkdir(join(project, 'docs/img'), { recursive: true });
+    await put('docs/why.md', '# Why\n');
+    await put('docs/img/Feed view.png', Buffer.from([0, 1, 2]));
+    git(['add', 'docs']);
+    const first = invoke();
+    assert.equal(first.status, 0, first.stderr);
+    assert.match(first.stdout, /docs: 0 current, 1 pending/);
+    assert.match(first.stdout, /0 reused, 1 passed/);
+    assert.match(invoke().stdout, /1 reused, 0 passed/);
+
+    const draft = 'docs/extra.md';
+    await put(draft, 'trailing space \n');
+    const untracked = validate();
+    assert.equal(untracked.status, 1);
+    assert.match(untracked.stdout, /docs\/extra\.md:1:/);
+    git(['add', draft]);
+    const invalid = invoke();
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stdout, /docs\/extra\.md:1:/);
+
+    await put(draft, 'corrected\n');
+    git(['add', draft]);
+    assert.match(invoke().stdout, /0 reused, 1 passed/);
+    assert.equal(await calls(), 0);
+  });
+});
+
 test('a real commit validates a submodule without borrowing the selected index', async () => {
   await fixture(
     async ({ project, foreign, git, put, commit, commitWithHook, invoke, calls, validate }) => {
@@ -335,7 +364,14 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
   await fixture(async ({ git, project, put, commit, invoke, validate, usePlatform }) => {
     // The stub UI runner must be scheduled for its concurrent edits to happen.
     if (process.platform === 'openbsd') await usePlatform('linux');
-    for (const dir of ['dev/tests', 'app/ui', 'target/release', 'dist/browser', 'dist/client'])
+    for (const dir of [
+      'dev/tests',
+      'app/ui',
+      'docs',
+      'target/release',
+      'dist/browser',
+      'dist/client',
+    ])
       await mkdir(join(project, dir), { recursive: true });
     for (const path of [
       'target/release/feedtorrent',
@@ -344,6 +380,7 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
     ])
       await put(path, 'fixture');
     await put('app/ui/services.ts', 'export {};\n');
+    await put('docs/why.md', 'original');
     const first = 'dev/tests/first.spec.ts',
       second = 'dev/tests/second.spec.ts';
     await put(first, 'first');
@@ -373,10 +410,10 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
     assert.match(tooling.stdout, /test-build: 0 current, 1 pending/);
     assert.doesNotMatch(tooling.stdout, /ui:|native:/);
     const edit = (EDIT) => invoke({ UI_FIXTURE: '1', EDIT });
-    const docs = edit('README.md');
+    const docs = edit('docs/why.md');
     assert.equal(docs.status, 1);
     assert.match(docs.stderr, /unstaged changes/);
-    git(['add', 'README.md']);
+    git(['add', 'docs/why.md']);
     const reused = invoke();
     assert.equal(reused.status, 0, reused.stderr);
     assert.match(reused.stdout, /ui: 2 current, 0 pending/);

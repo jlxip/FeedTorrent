@@ -130,12 +130,13 @@ class Packages(unittest.TestCase):
         root = f"feedtorrent-{COMMIT[:12]}-{target}"
         path = self.packages / (root + ".tar.gz")
         binary = b"foreign executable: never run during promotion " + target.encode()
-        info = dict(commit=COMMIT, version=self.plan["tag"], tag=None, dirty=False, target=target,
+        info = dict(commit=COMMIT, version=self.plan["tag"], tag=None, dirty=False, target=target, license="GPL-3.0-only",
                     binary_sha256=p.sha(binary), source_sha256="c" * 64, tools={"rustc": "original"},
                     dependencies=["original base library"], native={"webtorrent": True})
         info.update(info_changes or {})
         files = {"feedtorrent": binary + (b"corrupt" if corrupt_binary else b""),
                  "BUILD-INFO.json": json.dumps(info).encode(), "THIRD_PARTY.json": b'{"license":"same"}',
+                 "licenses/FEEDTORRENT-LICENSE": b"GPLv3", "licenses/FEEDTORRENT-BEP-LICENSE": b"MIT",
                  "licenses/MIT.txt": b"original license"}
         with tarfile.open(path, "w:gz") as tar:
             directory = tarfile.TarInfo(root)
@@ -173,6 +174,8 @@ class Packages(unittest.TestCase):
                 root = path.name.removesuffix(".tar.gz")
                 self.assertEqual(tar.extractfile(root + "/feedtorrent").read(), b"foreign executable: never run during promotion " + target.encode())
                 self.assertEqual(stat.S_IMODE(tar.getmember(root + "/feedtorrent").mode), 0o755)
+                self.assertEqual(tar.extractfile(root + "/licenses/FEEDTORRENT-LICENSE").read(), b"GPLv3")
+                self.assertEqual(tar.extractfile(root + "/licenses/FEEDTORRENT-BEP-LICENSE").read(), b"MIT")
                 self.assertEqual(tar.extractfile(root + "/licenses/MIT.txt").read(), b"original license")
                 self.assertEqual(tar.extractfile(root + "/THIRD_PARTY.json").read(), b'{"license":"same"}')
                 info = json.load(tar.extractfile(root + "/BUILD-INFO.json"))
@@ -183,7 +186,7 @@ class Packages(unittest.TestCase):
 
     def test_metadata_binary_and_mode_mismatch_leave_no_publishable_output(self):
         for change in [dict(commit=OTHER), dict(version="v9.9.9"), dict(target="wrong"), dict(dirty=True),
-                       dict(tag="v1.2.3-rc47"), dict(source_sha256="d" * 64)]:
+                       dict(license="MIT"), dict(tag="v1.2.3-rc47"), dict(source_sha256="d" * 64)]:
             self.archive(p.TARGETS[-1], info_changes=change)
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 self.promote()
@@ -284,7 +287,7 @@ class Web(unittest.TestCase):
         self.files = {name: (b"\0asm\1\0\0\0" if name.endswith('.wasm') else name.encode())
                       for name in p.WEB_REQUIRED}
         self.files["browser-build.json"] = json.dumps(dict(commit=COMMIT, version=self.plan["version"],
-                                                         dirty=False, inputs={})).encode()
+                                                         dirty=False, license="GPL-3.0-only", inputs={})).encode()
         self.files["images/example.bin"] = bytes(range(256))
         for name, data in self.files.items():
             path = self.web / name
@@ -312,7 +315,7 @@ class Web(unittest.TestCase):
 
     def test_wrong_commit_version_dirty_missing_wasm_and_links_never_create_a_package(self):
         info = json.loads(self.files['browser-build.json'])
-        for change in [dict(commit=OTHER), dict(version='9.9.9'), dict(dirty=True)]:
+        for change in [dict(commit=OTHER), dict(version='9.9.9'), dict(dirty=True), dict(license='MIT')]:
             (self.web / 'browser-build.json').write_text(json.dumps(dict(info, **change)))
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 self.package()

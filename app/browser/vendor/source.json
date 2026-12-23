@@ -1,4 +1,8 @@
 {
+  "modifications": {
+    "license": "MIT",
+    "licenseFile": "../../../lib/client/LICENSE"
+  },
   "sources": [
     {
       "package": "@thaunknown/simple-peer",

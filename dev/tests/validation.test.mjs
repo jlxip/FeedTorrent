@@ -83,7 +83,6 @@ test('known impacts are combined and unknown shared changes require full coverag
     'new/module.ts',
   ])
     assert.equal(impact([ui, changed], options).all, true, changed);
-  assert.deepEqual([...impact(['README.md']).blocks], ['docs']);
   for (const path of [
     'dev/scripts/validate.mjs',
     'dev/scripts/validation-results.mjs',
@@ -97,7 +96,6 @@ test('known impacts are combined and unknown shared changes require full coverag
     assert(usesSource('test-build', path, undefined, options.nativeCatalog));
     for (const group of ['ui', 'native', 'browser', 'test-unit', 'build']) {
       assert(!usesSource(group, path, undefined, options.nativeCatalog));
-      assert(!usesSource(group, 'README.md', undefined, options.nativeCatalog));
     }
   }
   assert(!usesSource('ui', 'dev/tests/posts.mjs', ui, options.nativeCatalog));
@@ -141,6 +139,42 @@ test('known impacts are combined and unknown shared changes require full coverag
   );
   assert.equal(usesSource('ui', ui, 'dev/tests/reader.spec.ts', options.nativeCatalog), false);
   assert.equal(usesSource('ui', 'dev/tests/helpers.mjs', ui, options.nativeCatalog), true);
+});
+
+test('documentation has its own check and never expands the scope of source changes', () => {
+  const docs = ['README.md', 'docs/why.md', 'docs/img/Feed view.png', 'docs/examples/main.rs'];
+  const plan = impact(docs);
+  assert(!plan.all && !plan.uiAll && !plan.uiFiles.size && !plan.native.size);
+  assert.deepEqual([...plan.blocks], ['docs']);
+  for (const path of docs) {
+    assert(usesSource('docs', path), path);
+    for (const group of [
+      'check-fmt',
+      'ui',
+      'native',
+      'browser',
+      'test-unit',
+      'build',
+      'test-build',
+    ])
+      assert(!usesSource(group, path), path);
+  }
+
+  const ui = 'dev/tests/content.spec.ts';
+  const mixed = impact([ui, ...docs]);
+  assert(!mixed.all && !mixed.uiAll);
+  assert.deepEqual(mixed.uiFiles, new Set([ui]));
+  assert.deepEqual(mixed.blocks, new Set(['check-fmt', 'docs']));
+  for (const path of ['docs-extra/why.md', 'dev/docs/why.md', 'Cargo.toml', 'app/ui/services.ts']) {
+    assert(!usesSource('docs', path));
+    for (const paths of [
+      [path, ...docs],
+      [...docs, path],
+    ]) {
+      const full = impact(paths);
+      assert(full.all && full.blocks.has('docs'), path);
+    }
+  }
 });
 
 test('results are individual, input-specific and ignored after failure or corruption', () => {

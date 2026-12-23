@@ -2,6 +2,7 @@
 name = "feedtorrent-posts"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 [dependencies]
 feedtorrent-bep = { path = "../bep" }
 serde = { version = "=1.0.229", features = ["derive"] }

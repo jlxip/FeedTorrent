@@ -2,6 +2,7 @@
 name = "feedtorrent-libtorrent"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 build = "build.rs"
 [dependencies]
 feedtorrent-bep = { path = "../../bep" }

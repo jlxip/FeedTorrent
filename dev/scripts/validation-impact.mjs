@@ -1,7 +1,7 @@
 import { formatInput, formatTooling } from './format-scope.mjs';
 
 export const uiSpec = (path) => /^dev\/tests\/[^/]+\.spec\.ts$/.test(path);
-const documentation = (path) => path === 'README.md';
+export const isDocumentation = (path) => path === 'README.md' || path.startsWith('docs/');
 
 // These files schedule checks and persist their results. They are exercised by
 // test-build, but are not inputs to the application or its test cases.
@@ -50,15 +50,18 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
   let uiAll = false;
   const add = (...items) => items.forEach((item) => blocks.add(item));
   const requireFull = (reason) => ({ all: true, reason, blocks, native, uiFiles, uiAll: true });
+  const sources = [];
+  for (const path of paths) {
+    if (isDocumentation(path)) add('docs');
+    else sources.push(path);
+  }
   if (all) return requireFull('complete validation requested');
   if (dirtySubmodules) return requireFull('submodule has local changes');
-  for (const path of paths) {
+  for (const path of sources) {
     if (formatInput(path)) add('check-fmt');
     if (formatTooling.has(path)) continue;
     const suite = nativeCatalog.find((name) => path === `dev/tests/${name}.mjs`);
-    if (documentation(path)) {
-      add('docs');
-    } else if (validationTooling.has(path)) {
+    if (validationTooling.has(path)) {
       add('test-build');
     } else if (suite) {
       native.add(suite);
@@ -83,9 +86,9 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
 }
 
 export function usesSource(block, source, ownSpec, nativeCatalog = []) {
-  if (block === 'check-fmt') return formatInput(source);
-  if (documentation(source)) return block === 'docs';
+  if (isDocumentation(source)) return block === 'docs';
   if (block === 'docs') return false;
+  if (block === 'check-fmt') return formatInput(source);
   if (formatTooling.has(source)) return false;
   if (validationTooling.has(source)) return block === 'test-build';
   if (uiSpec(source)) return ownSpec === source;

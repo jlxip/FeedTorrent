@@ -93,14 +93,14 @@ def inspect_package(path, commit, version, target):
                     and (member.isfile() or member.isdir()) and name not in names,
                     f"Unsafe or duplicate archive entry: {member.name}")
             names.add(name)
-        for name in ("feedtorrent", "BUILD-INFO.json", "THIRD_PARTY.json"):
+        for name in ("feedtorrent", "BUILD-INFO.json", "THIRD_PARTY.json",
+                     "licenses/FEEDTORRENT-LICENSE", "licenses/FEEDTORRENT-BEP-LICENSE"):
             require(root + "/" + name in names and archive.getmember(root + "/" + name).isfile(),
                     f"Missing package file: {name}")
-        require(any(m.isfile() and m.name.startswith(root + "/licenses/") for m in members),
-                "Missing package licenses")
         binary = archive.getmember(root + "/feedtorrent")
         require(stat.S_IMODE(binary.mode) == 0o755, "Executable permissions differ from the tested package")
         info = json.load(archive.extractfile(root + "/BUILD-INFO.json"))
+        require(info.get("license") == "GPL-3.0-only", "Wrong native license")
         require(info["commit"] == commit and info["version"] == version and info["target"] == target
                 and info["tag"] is None and info["dirty"] is False, "Package commit/version/target/clean state mismatch")
         require(re.fullmatch(r"[0-9a-f]{64}", info["source_sha256"]), "Invalid source hash")
@@ -152,7 +152,7 @@ def promote_packages(packages, output, plan):
 
 WEB_REQUIRED = ("index.html", "main.js", "browser/entry.js", "browser/feedtorrent.wasm",
                 "browser/worker.js", "browser/webtorrent.js", "browser-build.json",
-                "THIRD-PARTY-LICENSES.txt")
+                "LICENSE", "LICENSE-MIT", "THIRD-PARTY-LICENSES.txt")
 
 
 def web_name(name):
@@ -165,6 +165,7 @@ def verify_web(files, commit, version):
     require(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid Web commit")
     require(all(files.get(name) for name in WEB_REQUIRED), "Incomplete Web distribution")
     info = json.loads(files["browser-build.json"])
+    require(info.get("license") == "GPL-3.0-only", "Wrong Web license")
     require(info["commit"] == commit and info["version"] == version and info["dirty"] is False,
             "Web commit/version/clean state mismatch")
     require(files["browser/feedtorrent.wasm"].startswith(b"\0asm"), "Invalid WebAssembly module")

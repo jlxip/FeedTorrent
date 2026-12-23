@@ -8,7 +8,7 @@ FeedTorrent is a post-driven Torrent client. You can follow posts which update a
 1. Follow blogs and receive automatic updates, like RSS.
 2. Automatically mirror large amounts of organized files.
 
-Blogs and mirrors are the same thing: posts that link to other posts. Posts peers are discovered over DHT, so no need for trackers. However, mirrors for existing torrents should use torrent files instead of magnets if they are available, to preserve the full torrent metadata.
+Blogs and mirrors are the same thing: posts that link to other posts or torrents. Posts peers are discovered over DHT, so no need for trackers. However, mirrors for existing torrents should use torrent files instead of magnets if they are available, to preserve the full torrent metadata.
 
 FeedTorrent can also act as a regular Torrent client, for regular non-post torrents. You can create those too from the webui.
 
@@ -25,7 +25,7 @@ Download the latest release for your platform [here](https://github.com/jlxip/Fe
 
 > [!TIP]
 > All your instance files and encrypted private keys are stored in `user/`.
-> All posts and torrents, including downloaded and published, are in `torrent/`.
+> All posts and torrents, including downloaded and published, are in `torrents/`.
 
 ## Technology
 

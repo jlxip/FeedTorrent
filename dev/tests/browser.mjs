@@ -937,7 +937,15 @@ try {
       });
       const received = await until(
         () => snapshot(receiver),
-        (v) => v.posts[0]?.available && v.transfers.some((t) => t.progress === 1),
+        // Cached bytes can reach 100% while the catalog is still being checked.
+        (v) => {
+          const head = v.posts[0]?.head;
+          return (
+            head &&
+            v.posts[0].available === head &&
+            v.transfers.some((t) => t.id === head && t.progress === 1 && t.state === 'Seeding')
+          );
+        },
         'followed publication',
         60000,
       );

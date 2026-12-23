@@ -35,6 +35,7 @@ export function verifyClient(manifest, files, expected) {
   assert.equal(manifest.format, 1, 'Unknown client manifest');
   for (const key of ['version', 'commit', 'dirty', 'source_sha256'])
     assert.equal(manifest[key], expected[key], 'Client source mismatch: ' + key);
+  assert.equal(manifest.license, 'MIT', 'Wrong client license');
   const actual = { ...files };
   delete actual['client-build.json'];
   assert.deepEqual(manifest.sha256, actual, 'Client artifact bytes differ');
@@ -58,7 +59,13 @@ export async function verifyClientTree(root = process.cwd()) {
     expected = await clientSources(root);
   if (process.env.GITHUB_ACTIONS === 'true')
     assert(!expected.dirty, 'Client source tree must be clean');
-  verifyClient(manifest, await fileTree(join(root, 'dist/client')), expected);
+  const files = await fileTree(join(root, 'dist/client'));
+  verifyClient(manifest, files, expected);
+  assert.equal(
+    files.LICENSE,
+    sha(await readFile(join(root, 'lib/client/LICENSE'))),
+    'Wrong client license text',
+  );
   return manifest;
 }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

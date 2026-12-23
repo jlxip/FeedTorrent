@@ -1118,8 +1118,11 @@ test('automatic first reading switches past a superseded pending catalog and pin
     x.snapshot.initial_post = x.f.id;
     x.f.available = null;
     let waiting = false;
+    let refreshed: Promise<unknown>;
     await page.route('**/api/commands', async (route) => {
       const c = route.request().postDataJSON();
+      if (c.type === 'news_page')
+        return route.fulfill({ json: { entries: [], offset: 0, total: 0, anchor: '0' } });
       if (c.type === 'take_initial_post') {
         x.snapshot.initial_post = null;
         return route.fulfill({ json: { id: x.f.id } });
@@ -1129,6 +1132,16 @@ test('automatic first reading switches past a superseded pending catalog and pin
         await gate;
         return route.fulfill({ status: 503, json: { error: 'Superseded catalog' } });
       }
+      if (c.type === 'catalog_page' && c.catalog === second.id && !second.ready) {
+        const pending = { ...second };
+        // Finish the mark-as-read refresh before the last live update overtakes this page.
+        await refreshed;
+        second.ready = true;
+        second.state = 'Seeding';
+        x.f.available = second.id;
+        await x.publish();
+        return route.fulfill({ json: { catalog: pending, entries: [], offset: 0, total: 0 } });
+      }
       await route.fallback();
     });
     await page.goto(x.app.url);
@@ -1136,10 +1149,9 @@ test('automatic first reading switches past a superseded pending catalog and pin
     await expect.poll(() => waiting).toBe(true);
     x.f.head = second.id;
     x.f.sequence = '43';
-    await x.publish();
-    second.ready = true;
-    second.state = 'Seeding';
-    x.f.available = second.id;
+    refreshed = page.waitForResponse(
+      async (r) => r.url().endsWith('/api/snapshot') && (await r.json()).posts[0].sequence === '43',
+    );
     await x.publish();
     const body = page.locator('#post-reader .reader-body');
     await expect(body).toContainText('New text', { timeout: 5000 });

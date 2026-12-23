@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
@@ -11,11 +11,18 @@ import {
   fingerprint,
   input,
   sources,
+  split,
   stamp,
   treeFiles,
   withoutRepositoryEnvironment,
 } from './validation-inputs.mjs';
-import { impact, uiSpec, usesSource, validationTooling } from './validation-impact.mjs';
+import {
+  impact,
+  isDocumentation,
+  uiSpec,
+  usesSource,
+  validationTooling,
+} from './validation-impact.mjs';
 import { formatTooling, webFormatSource } from './format-scope.mjs';
 import { previous, readResult, record } from './validation-results.mjs';
 import {
@@ -200,7 +207,7 @@ function legacySources(snapshot, group) {
     .filter(
       ([path]) =>
         !restore.includes(path) &&
-        path !== 'README.md' &&
+        !isDocumentation(path) &&
         !uiSpec(path) &&
         !(group === 'native' && nativeCatalog.some((name) => path === `dev/tests/${name}.mjs`)),
     )
@@ -433,6 +440,29 @@ function verify(snapshot) {
     throw Error('Validation inputs changed during execution. Run validation again.');
 }
 
+function checkDocumentation(snapshot) {
+  const options = { env: originalEnv, stdio: 'inherit' };
+  const flags = staged ? ['--cached'] : [];
+  const paths = snapshot.changed.filter(isDocumentation);
+  execFileSync(
+    'git',
+    ['--literal-pathspecs', 'diff', '--check', ...flags, snapshot.head, '--', ...paths],
+    options,
+  );
+  if (staged) return;
+
+  const untracked = split(git('ls-files', '--others', '--exclude-standard', '-z'));
+  for (const path of untracked.filter(isDocumentation)) {
+    const diff = spawnSync(
+      'git',
+      ['diff', '--no-index', '--check', '--', '/dev/null', path],
+      options,
+    );
+    if (diff.error) throw diff.error;
+    if (diff.status !== 0 && diff.status !== 1) throw Error(`Documentation check failed: ${path}`);
+  }
+}
+
 async function execute(snapshot, group, items, platform, allNative) {
   const { pending, keys, stamps, ownStamps } = estimates(snapshot, group, items, platform);
   if (status || !pending.length) return;
@@ -485,10 +515,7 @@ async function execute(snapshot, group, items, platform, allNative) {
         writeFileSync(files, JSON.stringify(paths));
         await run(item.command, { FEEDTORRENT_FORMAT_FILES: files });
       } else if (item.command) await run(item.command, item.env);
-      else {
-        const flags = staged ? ['--cached'] : [];
-        git('diff', '--check', ...flags, snapshot.head);
-      }
+      else checkDocumentation(snapshot);
       if (
         snapshot.entries.some(
           ([path, value]) =>

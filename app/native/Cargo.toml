@@ -2,6 +2,7 @@
 name = "feedtorrent"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 [dependencies]
 feedtorrent-core = { path = "../../lib/core" }
 feedtorrent-posts = { path = "../../lib/posts" }
