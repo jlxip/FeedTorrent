@@ -97,7 +97,10 @@ export class UpdatesUI {
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 500));
       try {
-        const next = await execute<View>({ kind: 'updates_query' }, AbortSignal.timeout(3000));
+        const next = await execute<View>(
+          { kind: 'updates_query', reconnect: true },
+          AbortSignal.timeout(3000),
+        );
         if (next.instance === previous.instance) {
           this.receive(next);
           if (!active(next) && next.operation === previous.operation) {

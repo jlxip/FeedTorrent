@@ -80,6 +80,7 @@ async function fixture(run) {
       `#!${process.execPath}
 const assert=require('node:assert/strict'),fs=require('node:fs'),cp=require('node:child_process');
 const [target]=process.argv.slice(2);
+if(target==='build' && process.env.UI_FIXTURE)process.exit(0);
 assert(['check-fmt','check-clippy'].includes(target),'Unexpected target: '+target);
 cp.execFileSync('git',['-C','.runtime/foreign','diff','--exit-code'],{stdio:'pipe'});
 assert.equal(cp.execFileSync('git',['-C','.runtime/foreign','rev-parse','--absolute-git-dir'],{encoding:'utf8'}).trim(),process.env.EXPECTED_FOREIGN_GIT_DIR);
@@ -286,6 +287,72 @@ test('a spec changed in the alternate index invalidates format before UI collect
     assert.equal(await readFile(join(project, spec), 'utf8'), 'export   const value=1\n');
     assert.deepEqual(await readFile(join(project, '.runtime/index')), index);
     assert.equal(await calls(), 2);
+  });
+});
+
+test('the hook retains only unaffected UI results across concurrent edits', async () => {
+  await fixture(async ({ git, project, put, commit, invoke, validate }) => {
+    for (const dir of ['dev/tests', 'target/release', 'dist/browser', 'dist/client'])
+      await mkdir(join(project, dir), { recursive: true });
+    for (const path of [
+      'target/release/feedtorrent',
+      'dist/browser/index.html',
+      'dist/client/index.js',
+    ])
+      await put(path, 'fixture');
+    const first = 'dev/tests/first.spec.ts',
+      second = 'dev/tests/second.spec.ts';
+    await put(first, 'first');
+    await put(second, 'second');
+    await put(
+      'dev/scripts/ui.mjs',
+      `
+      import { appendFileSync } from 'node:fs';
+      import { journal, recordTest } from './validation-results.mjs';
+      if (process.argv.includes('--list')) {
+        for (const name of ['first', 'second'])
+          console.log('[chrome] › ' + name + '.spec.ts › sample');
+      } else {
+        for (const id of Object.keys(journal.items)) recordTest(id, false, 0);
+        if (process.env.EDIT) appendFileSync(process.env.EDIT, ' edit');
+        for (const id of Object.keys(journal.items)) recordTest(id, true, 1);
+      }
+    `,
+    );
+    git(['add', '.']);
+    commit();
+    await put(first, 'first modified');
+    await put(second, 'second modified');
+    git(['add', first, second]);
+    const tooling = validate(['--status', '--only=hook']);
+    assert.equal(tooling.status, 0, tooling.stderr);
+    assert.match(tooling.stdout, /test-build: 0 current, 1 pending/);
+    assert.doesNotMatch(tooling.stdout, /ui:|native:/);
+    const edit = (EDIT) => invoke({ UI_FIXTURE: '1', EDIT });
+    const docs = edit('README.md');
+    assert.equal(docs.status, 1);
+    assert.match(docs.stderr, /unstaged changes/);
+    git(['add', 'README.md']);
+    const reused = invoke();
+    assert.equal(reused.status, 0, reused.stderr);
+    assert.match(reused.stdout, /ui: 2 current, 0 pending/);
+
+    await put(first, 'first changed again');
+    await put(second, 'second changed again');
+    git(['add', first, second]);
+    const own = edit(first);
+    assert.equal(own.status, 1);
+    assert.match(own.stderr, /unstaged changes/);
+    await put(first, 'first changed again');
+    const status = validate(['--status']);
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /ui: 1 current, 1 pending/);
+    assert.match(status.stdout, /first.spec.ts .*last attempt did not pass/);
+    assert.doesNotMatch(status.stdout, /second.spec.ts/);
+    const shared = edit('source.txt');
+    assert.equal(shared.status, 1);
+    assert.match(shared.stderr, /unstaged changes/);
+    assert.match(validate(['--status']).stdout, /ui: 0 current, 2 pending/);
   });
 });
 

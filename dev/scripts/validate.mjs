@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { assertPortsAvailable } from './test-ports.mjs';
 import { resources } from './native.mjs';
 import {
+  digest,
   fingerprint,
   input,
   sources,
@@ -14,8 +15,8 @@ import {
   treeFiles,
   withoutRepositoryEnvironment,
 } from './validation-inputs.mjs';
-import { impact, usesSource } from './validation-impact.mjs';
-import { webFormatSource } from './format-scope.mjs';
+import { impact, uiSpec, usesSource, validationTooling } from './validation-impact.mjs';
+import { formatTooling, webFormatSource } from './format-scope.mjs';
 import { previous, readResult, record } from './validation-results.mjs';
 import {
   commandOutput,
@@ -173,36 +174,92 @@ function artifacts(group) {
   return [];
 }
 
+// Older results included the validator itself. Reconstruct the exact old key
+// from this HEAD's tooling and the current application, suite and artifacts.
+// Never rewrite the journal or promote a failed result during the transition.
+const originalSources = new Map();
+function legacySources(snapshot, group) {
+  const unrelated = new Set([...validationTooling, ...formatTooling]);
+  if (group !== 'native') {
+    for (const suite of nativeCatalog) unrelated.add(`dev/tests/${suite}.mjs`);
+  }
+  const restore = snapshot.changed.filter((path) => unrelated.has(path));
+  const missing = restore.filter((path) => !originalSources.has(path));
+  if (missing.length) {
+    for (const path of missing) originalSources.set(path, null);
+    for (const line of git('ls-tree', snapshot.head, '--', ...missing).split('\n')) {
+      if (!line) continue;
+      const [meta, path] = line.split('\t');
+      const [mode, type, object] = meta.split(' ');
+      if (type !== 'blob') continue;
+      const bytes = execFileSync('git', ['cat-file', 'blob', object], { env: originalEnv });
+      originalSources.set(path, [path, '::' + parseInt(mode, 8), digest(bytes)]);
+    }
+  }
+  return snapshot.entries
+    .filter(
+      ([path]) =>
+        !restore.includes(path) &&
+        path !== 'README.md' &&
+        !uiSpec(path) &&
+        !(group === 'native' && nativeCatalog.some((name) => path === `dev/tests/${name}.mjs`)),
+    )
+    .concat(restore.map((path) => originalSources.get(path)).filter(Boolean))
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
 function estimates(snapshot, group, items, platform, { report = true } = {}) {
   const built = [...new Set(artifacts(group))].sort().map(input);
   const canReuse = built.every(([, stamp]) => stamp !== null) && !snapshot.dirtySubmodules;
   const keys = new Map(),
     pending = [],
     reasons = new Map();
-  const common = snapshot.entries.filter(([path]) =>
-    usesSource(group, path, undefined, nativeCatalog),
-  );
+  const common = [],
+    nativeInputs = [];
+  for (const entry of snapshot.entries) {
+    if (usesSource(group, entry[0], undefined, nativeCatalog)) common.push(entry);
+    else if (group === 'native') nativeInputs.push(entry);
+  }
+  const dependencies = dependencyStamps(group);
+  const ownStamps = new Map();
+  let legacy;
   for (const item of items) {
     const own = item.spec ? snapshot.entries.find(([path]) => item.spec === path) : undefined;
-    const inputs = own ? [...common, own] : common;
-    const key = fingerprint([
-      3,
+    const spec = own ? [own] : [];
+    const scoped =
+      group === 'native'
+        ? nativeInputs.filter(([path]) => usesSource(group, path, item.spec, nativeCatalog))
+        : spec;
+    ownStamps.set(
       item.id,
-      platform,
-      (group === 'check-fmt' ? formatEnvironment : null) ??
-        (usesBuildEnvironment(group, item.id) ? buildEnvironment : null),
-      dependencyStamps(group),
-      inputs.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
-      built.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
-    ]);
+      scoped.map(([path, value]) => [path, value]),
+    );
+    const makeKey = (version, sources, specific) =>
+      fingerprint([
+        version,
+        item.id,
+        platform,
+        (group === 'check-fmt' ? formatEnvironment : null) ??
+          (usesBuildEnvironment(group, item.id) ? buildEnvironment : null),
+        dependencies,
+        [...sources, ...specific].map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
+        built.map(([path, stat, hash]) => [path, stat?.split(':')[2], hash]),
+      ]);
+    const key = '4:' + makeKey(4, common, scoped);
     keys.set(item.id, key);
     const result = readResult(directory, item.id);
     let reason;
     if (capture) reason = 'explicit run';
     else if (!canReuse) reason = 'missing artifacts or local submodule changes';
     else if (!result) reason = 'no valid result in this HEAD cycle';
-    else if (result.key !== key) reason = 'inputs changed';
     else if (!result.passed) reason = 'last attempt did not pass';
+    else if (
+      result.key !== key &&
+      (result.key.startsWith('4:') ||
+        ['check-fmt', 'test-build', 'docs'].includes(group) ||
+        result.key !== makeKey(3, (legacy ??= legacySources(snapshot, group)), spec))
+    )
+      reason = 'inputs changed';
     if (reason) {
       pending.push(item);
       reasons.set(item.id, reason);
@@ -214,10 +271,10 @@ function estimates(snapshot, group, items, platform, { report = true } = {}) {
     if (status) for (const item of pending) console.log(`  ${item.id} (${reasons.get(item.id)})`);
     totals.reused += reused;
   }
-  const stamps = [...snapshot.entries, ...built, ...dependencyStamps(group)]
+  const stamps = [...common, ...built, ...dependencies]
     .filter(([, identity]) => identity !== null)
     .map(([path, identity]) => [path, identity]);
-  return { keys, pending, stamps };
+  return { keys, pending, stamps, ownStamps };
 }
 
 function dependencyStamps(group) {
@@ -297,13 +354,17 @@ function browserCases() {
 }
 
 function select(snapshot, allNative) {
+  if (focused === '--only=hook') {
+    const groups = new Map([...impact(validationTooling).blocks].map((id) => [id, [block(id)]]));
+    return { groups, ui: null, reason: 'validation tooling' };
+  }
   const plan = impact(snapshot.changed, {
     all,
     dirtySubmodules: snapshot.dirtySubmodules,
     nativeCatalog: allNative,
   });
   if (focused && !/^(?:ui:[^/]+\.spec\.ts|native:[\w-]+)$/.test(focused.slice(7)))
-    throw Error('Use --only=ui:file.spec.ts or --only=native:suite');
+    throw Error('Use --only=hook, --only=ui:file.spec.ts or --only=native:suite');
   const set = (name) => plan.all || plan.blocks.has(name);
   const groups = new Map();
   for (const id of [
@@ -373,10 +434,12 @@ function verify(snapshot) {
 }
 
 async function execute(snapshot, group, items, platform, allNative) {
-  const { pending, keys, stamps } = estimates(snapshot, group, items, platform);
+  const { pending, keys, stamps, ownStamps } = estimates(snapshot, group, items, platform);
   if (status || !pending.length) return;
   if (group === 'native' || group === 'ui') {
-    const tests = Object.fromEntries(pending.map(({ id }) => [id, keys.get(id)]));
+    const tests = Object.fromEntries(
+      pending.map(({ id }) => [id, { key: keys.get(id), stamps: ownStamps.get(id) }]),
+    );
     const journal = join(work, 'journal.json');
     writeFileSync(journal, JSON.stringify({ directory, attempt: work, items: tests, stamps }));
     const argv =
@@ -426,7 +489,15 @@ async function execute(snapshot, group, items, platform, allNative) {
         const flags = staged ? ['--cached'] : [];
         git('diff', '--check', ...flags, snapshot.head);
       }
-      verify(snapshot);
+      if (
+        snapshot.entries.some(
+          ([path, value]) =>
+            value !== null &&
+            usesSource(group, path, undefined, nativeCatalog) &&
+            stamp(path) !== value,
+        )
+      )
+        throw Error(`Validation inputs changed while running ${item.id}`);
       if (
         artifacts(group).some(
           (path) => !stamps.some(([f, original]) => f === path && stamp(path) === original),
@@ -441,6 +512,7 @@ async function execute(snapshot, group, items, platform, allNative) {
       record(directory, item.id, key, false, (performance.now() - started) / 1000);
       throw error;
     }
+    verify(snapshot);
   }
 }
 

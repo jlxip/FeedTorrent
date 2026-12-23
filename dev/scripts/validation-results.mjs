@@ -45,6 +45,7 @@ export function recordTest(id, passed, seconds) {
   if (!journal) return;
   const item = journal.items[id];
   if (!item) throw Error(`Unexpected validation result: ${id}`);
-  const stable = journal.stamps.every(([path, value]) => stamp(path) === value);
-  record(journal.directory, id, item, passed && stable, seconds, journal.attempt);
+  const stable =
+    passed && [...journal.stamps, ...item.stamps].every(([path, value]) => stamp(path) === value);
+  record(journal.directory, id, item.key, stable, seconds, journal.attempt);
 }

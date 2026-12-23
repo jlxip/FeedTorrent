@@ -66,7 +66,7 @@ export type AppOperation =
   | { kind: 'backup_prepare'; full: boolean }
   | { kind: 'backup_import'; file: Blob; password: string }
   | { kind: 'image_load'; resource: ImageRef }
-  | { kind: 'updates_query' }
+  | { kind: 'updates_query'; reconnect?: boolean }
   | { kind: 'updates_command'; command: object };
 export interface AppServices {
   capabilities: Capabilities | null;
@@ -251,6 +251,12 @@ const native: AppServices = {
       case 'updates_query':
         path = './api/updates';
         init.cache = 'no-store';
+        if (op.reconnect) {
+          const response = await fetch(path, init);
+          if (response.status !== 401) return json<T>(response);
+          const root = await fetch('./', init);
+          if (!root.ok) throw Error('FeedTorrent unavailable');
+        }
         break;
       case 'updates_command':
         path = './api/updates';

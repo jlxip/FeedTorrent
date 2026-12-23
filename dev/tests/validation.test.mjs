@@ -58,6 +58,45 @@ test('known impacts are combined and unknown shared changes require full coverag
   ])
     assert.equal(impact([ui, changed], options).all, true, changed);
   assert.deepEqual([...impact(['README.md']).blocks], ['docs']);
+  for (const path of [
+    'dev/scripts/validate.mjs',
+    'dev/scripts/validation-results.mjs',
+    'dev/scripts/validation-impact.mjs',
+    'dev/tests/pre-commit.test.mjs',
+    'dev/tests/validation.test.mjs',
+  ]) {
+    const plan = impact([path]);
+    assert.equal(plan.all, false);
+    assert.deepEqual([...plan.blocks], ['check-fmt', 'test-build']);
+    assert(usesSource('test-build', path, undefined, options.nativeCatalog));
+    for (const group of ['ui', 'native', 'browser', 'test-unit', 'build']) {
+      assert(!usesSource(group, path, undefined, options.nativeCatalog));
+      assert(!usesSource(group, 'README.md', undefined, options.nativeCatalog));
+    }
+  }
+  assert(!usesSource('ui', 'dev/tests/posts.mjs', ui, options.nativeCatalog));
+  assert(usesSource('native', 'web/post-version.ts', 'dev/tests/posts.mjs', options.nativeCatalog));
+  assert(
+    !usesSource(
+      'native',
+      'web/post-version.ts',
+      'dev/tests/organization.mjs',
+      options.nativeCatalog,
+    ),
+  );
+  assert(usesSource('native', 'web/services.ts', undefined, options.nativeCatalog));
+  assert(
+    usesSource('native', 'app/src/organization.rs', 'dev/tests/posts.mjs', options.nativeCatalog),
+  );
+  assert(
+    !usesSource(
+      'native',
+      'app/src/organization.rs',
+      'dev/tests/network.mjs',
+      options.nativeCatalog,
+    ),
+  );
+  assert(usesSource('native', 'dev/tests/posts.mjs', 'dev/tests/posts.mjs', options.nativeCatalog));
   assert.equal(
     usesSource(
       'native',

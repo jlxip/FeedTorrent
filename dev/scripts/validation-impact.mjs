@@ -3,6 +3,16 @@ import { formatInput, formatTooling } from './format-scope.mjs';
 export const uiSpec = (path) => /^dev\/tests\/[^/]+\.spec\.ts$/.test(path);
 const documentation = (path) => path === 'README.md';
 
+// These files schedule checks and persist their results. They are exercised by
+// test-build, but are not inputs to the application or its test cases.
+export const validationTooling = new Set([
+  'dev/scripts/validate.mjs',
+  'dev/scripts/validation-impact.mjs',
+  'dev/scripts/validation-results.mjs',
+  'dev/tests/validation.test.mjs',
+  'dev/tests/pre-commit.test.mjs',
+]);
+
 const domains = [
   {
     paths:
@@ -48,6 +58,8 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
     const suite = nativeCatalog.find((name) => path === `dev/tests/${name}.mjs`);
     if (documentation(path)) {
       add('docs');
+    } else if (validationTooling.has(path)) {
+      add('test-build');
     } else if (suite) {
       native.add(suite);
     } else if (uiSpec(path)) {
@@ -70,12 +82,17 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
   return { all: false, reason: 'known dependencies', blocks, native, uiFiles, uiAll };
 }
 
-export function usesSource(block, source, ownSpec, nativeCatalog) {
+export function usesSource(block, source, ownSpec, nativeCatalog = []) {
   if (block === 'check-fmt') return formatInput(source);
   if (documentation(source)) return block === 'docs';
   if (block === 'docs') return false;
-  if (uiSpec(source)) return ownSpec === source || block === 'test-build';
-  if (block === 'native' && nativeCatalog.some((name) => source === `dev/tests/${name}.mjs`))
-    return ownSpec === source;
+  if (formatTooling.has(source)) return false;
+  if (validationTooling.has(source)) return block === 'test-build';
+  if (uiSpec(source)) return ownSpec === source;
+  if (nativeCatalog.some((name) => source === `dev/tests/${name}.mjs`)) return ownSpec === source;
+  if (block === 'native') {
+    const plan = impact([source]);
+    return plan.all || [...plan.native].some((name) => ownSpec === `dev/tests/${name}.mjs`);
+  }
   return true;
 }

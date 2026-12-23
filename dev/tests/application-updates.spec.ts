@@ -173,7 +173,15 @@ test('restart reloads only for the selected operation and version from a new ins
     await wait(async () => (await app.api()).ready);
     const value: any = initial();
     let polls = 0,
-      navigations = 0;
+      navigations = 0,
+      installs = 0,
+      rejected = 0,
+      renewals = 0,
+      restarted = false;
+    const url = app.url + '/#/library';
+    page.on('request', (request) => {
+      if (request.url() === app.url + '/' && !request.isNavigationRequest()) renewals++;
+    });
     await page.addInitScript(() => {
       (window as any).EventSource = class extends EventTarget {
         close() {}
@@ -181,15 +189,23 @@ test('restart reloads only for the selected operation and version from a new ins
     });
     await page.route('**/api/updates', async (route) => {
       if (route.request().method() === 'POST') {
+        installs++;
         Object.assign(value, { phase: 'restarting', operation: 'wanted' });
         await route.fulfill({ json: { operation: 'wanted' } });
       } else {
+        if (restarted) {
+          const response = await route.fetch();
+          if (!response.ok()) {
+            if (response.status() === 401) rejected++;
+            return route.fulfill({ response });
+          }
+        }
         polls++;
         await route.fulfill({ json: value });
       }
     });
     page.on('load', () => navigations++);
-    await page.goto(app.url);
+    await page.goto(url);
     await page.locator('#application-update-install').click();
     await expect(page.locator('#application-update-status')).toContainText('Restarting');
     Object.assign(value, {
@@ -200,10 +216,17 @@ test('restart reloads only for the selected operation and version from a new ins
     let before = polls;
     await expect.poll(() => polls).toBeGreaterThan(before + 1);
     expect(navigations).toBe(1);
+    const port = new URL(app.url).port;
+    await app.stop();
+    app = await startApp(join(root, 'app'), ['--http-port', port]);
+    restarted = true;
     Object.assign(value, {
       instance: 'foreign',
       completed: { operation: 'other', status: 'installed', version: 'v99.0.0', recovery: '' },
     });
+    await expect.poll(() => rejected).toBeGreaterThan(0);
+    await expect.poll(() => renewals + rejected).toBeGreaterThan(1);
+    expect(renewals).toBe(1);
     before = polls;
     await expect.poll(() => polls).toBeGreaterThan(before + 1);
     expect(navigations).toBe(1);
@@ -218,6 +241,81 @@ test('restart reloads only for the selected operation and version from a new ins
     Object.assign(value, { current: 'v99.0.0', phase: 'idle', offer: null, operation: null });
     await expect.poll(() => navigations).toBe(2);
     await expect(page.locator('#application-version-current')).toHaveText('FeedTorrent v99.0.0');
+    await expect(page).toHaveURL(url);
+    await expect(page.locator('#application-update-error')).toBeEmpty();
+    expect({ navigations, installs, rejected, renewals }).toEqual({
+      navigations: 2,
+      installs: 1,
+      rejected: 1,
+      renewals: 1,
+    });
+  } finally {
+    await page.unrouteAll({ behavior: 'wait' });
+    await cleanup(root, app);
+  }
+});
+
+test('restart reports recovery and releases the interface without reloading', async ({ page }) => {
+  const root = await temporary();
+  let app: any;
+  try {
+    app = await startApp(join(root, 'app'));
+    const view: any = initial();
+    let loads = 0;
+    page.on('load', () => loads++);
+    await mock(page, view, async () => {
+      view.instance = 'restored';
+      view.completed = {
+        operation: 'wanted',
+        status: 'recovered',
+        version: offer.version,
+        recovery: '',
+      };
+      return { operation: 'wanted' };
+    });
+    await page.goto(app.url);
+    await page.locator('#application-update-install').click();
+    await expect(page.locator('#application-update-error')).toContainText(
+      'restored the previous executable',
+    );
+    await page.locator('#settings-open').click();
+    await expect(page.locator('#settings-dialog')).toBeVisible();
+    expect(loads).toBe(1);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('restart times out when the session cannot be renewed', async ({ page }) => {
+  const root = await temporary();
+  let app: any;
+  try {
+    app = await startApp(join(root, 'app'));
+    let installs = 0,
+      loads = 0,
+      renewals = 0;
+    page.on('load', () => loads++);
+    await mock(page, initial(), async () => {
+      installs++;
+      return { operation: 'wanted' };
+    });
+    await page.goto(app.url);
+    const start = Date.now();
+    await page.clock.setFixedTime(start);
+    await page.route('**/api/updates', (route) =>
+      route.request().method() === 'GET'
+        ? route.fulfill({ status: 401, json: { error: 'Session expired' } })
+        : route.fallback(),
+    );
+    await page.route(app.url + '/', (route) => {
+      renewals++;
+      return route.fulfill({ status: 503 });
+    });
+    await page.locator('#application-update-install').click();
+    await expect.poll(() => renewals).toBeGreaterThan(1);
+    await page.clock.setFixedTime(start + 91000);
+    await expect(page.locator('#application-update-error')).toContainText('did not reconnect');
+    expect({ loads, installs }).toEqual({ loads: 1, installs: 1 });
   } finally {
     await cleanup(root, app);
   }
