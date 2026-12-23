@@ -104,27 +104,44 @@ export function sources({ staged = false, originalEnv = process.env } = {}) {
       ...untracked,
     ]),
   ].sort();
-  const ordinary = [
-    ...new Set([
-      ...index.filter((entry) => entry.mode !== '160000').map((entry) => entry.path),
-      ...untracked,
-    ]),
-  ];
+  const ordinary = new Set([
+    ...index.filter((entry) => entry.mode !== '160000').map((entry) => entry.path),
+    ...untracked,
+  ]);
   const gitlinks = index.filter((entry) => entry.mode === '160000');
   const submoduleEnv = gitlinks.length ? withoutRepositoryEnvironment(originalEnv) : null;
+  const modulePaths = (...args) =>
+    split(git('config', '-z', ...args, '--get-regexp', '^submodule[.].*[.]path$')).map((line) => {
+      const separator = line.indexOf('\n');
+      return [line.slice(0, separator), line.slice(separator + 1)];
+    });
+  const modules = gitlinks.length && new Map(modulePaths('--file', '.gitmodules'));
   const submodules = gitlinks.map(({ path, object }) => {
-    const status = git('submodule', 'status', '--recursive', '--', path);
-    if (!status || /^[-U]/.test(status) || /^U/m.test(status))
+    // Until a move is staged Git lists the old gitlink and an untracked directory.
+    // Match the registered name, never treat an arbitrary new repository as its replacement.
+    if (!staged && !existsSync(path) && changed.includes('.gitmodules')) {
+      const name = modulePaths('--blob', ':.gitmodules').find(([, old]) => old === path)?.[0];
+      const moved = modules.get(name);
+      if (moved && ordinary.delete(moved + '/')) path = moved;
+    }
+    if (![...modules.values()].includes(path) || !existsSync(join(path, '.git')))
       throw Error(`Cannot validate an unavailable submodule: ${path}`);
-    const dirty = execFileSync(
-      'git',
-      ['-C', path, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'],
-      { ...subprocess, env: submoduleEnv },
+    const submodule = (...args) =>
+      execFileSync('git', ['-C', path, ...args], { ...subprocess, env: submoduleEnv });
+    const revision = submodule('rev-parse', 'HEAD').trim();
+    const status = submodule('submodule', 'status', '--recursive');
+    if (/^U/m.test(status)) throw Error(`Unmerged submodule in ${path}`);
+    const dirty = submodule(
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--ignore-submodules=none',
     );
-    if (staged && dirty) throw Error(`Commit blocked: submodule has local changes: ${path}`);
-    return [path, null, fingerprint([object, status, dirty]), Boolean(dirty)];
+    if (staged && (dirty || revision !== object))
+      throw Error(`Commit blocked: submodule has local changes: ${path}`);
+    return [path, null, fingerprint([object, revision, status, dirty]), Boolean(dirty)];
   });
-  const physical = ordinary.map(input);
+  const physical = [...ordinary].map(input);
   if (staged) {
     const format = git('rev-parse', '--show-object-format').trim();
     const stagedFiles = new Map(index.map((entry) => [entry.path, entry]));
@@ -146,7 +163,9 @@ export function sources({ staged = false, originalEnv = process.env } = {}) {
         throw Error(`Commit blocked: staged bytes differ for ${path}`);
     }
   }
-  const entries = [...physical, ...submodules].sort((a, b) => a[0].localeCompare(b[0]));
+  const entries = [...physical.filter(([, identity]) => identity !== null), ...submodules].sort(
+    (a, b) => a[0].localeCompare(b[0]),
+  );
   const signature = fingerprint([head, staged ? index : null, changed, entries]);
   return {
     head,

@@ -27,10 +27,10 @@ try {
     'dev/scripts',
     'dev/tests',
     'dev/cmake',
-    'backends/libtorrent/src/native/include/libtorrent/aux_',
+    'lib/backends/libtorrent/src/native/include/libtorrent/aux_',
     'dev/node_modules/typescript/bin',
-    'app',
-    'web/vendor',
+    'app/native',
+    'app/ui/vendor',
     '.runtime',
   ])
     await mkdir(join(project, dir), { recursive: true });
@@ -51,16 +51,16 @@ try {
   );
   for (const file of [
     'Cargo.toml',
-    'app/Cargo.toml',
+    'app/native/Cargo.toml',
     '.gitmodules',
     'dev/cmake/native.cmake',
     'dev/cmake/webtorrent-admission.cmake',
-    'backends/libtorrent/src/native/websocket_tracker_connection.cpp',
-    'backends/libtorrent/src/native/include/libtorrent/aux_/websocket_tracker_connection.hpp',
-    'backends/libtorrent/src/native/include/libtorrent/aux_/rtc_offer_admission.hpp',
-    'backends/libtorrent/src/native/ice_ports.h',
-    'backends/libtorrent/src/native/ice_budget.h',
-    'backends/libtorrent/src/native/metadata_gate.h',
+    'lib/backends/libtorrent/src/native/websocket_tracker_connection.cpp',
+    'lib/backends/libtorrent/src/native/include/libtorrent/aux_/websocket_tracker_connection.hpp',
+    'lib/backends/libtorrent/src/native/include/libtorrent/aux_/rtc_offer_admission.hpp',
+    'lib/backends/libtorrent/src/native/ice_ports.h',
+    'lib/backends/libtorrent/src/native/ice_budget.h',
+    'lib/backends/libtorrent/src/native/metadata_gate.h',
     'dev/cmake/openbsd.cmake',
     'dev/cmake/openbsd-multicast.h',
     'dev/cmake/openbsd-webrtc.cmake',
@@ -69,17 +69,17 @@ try {
     'dev/package-lock.json',
   ])
     await writeFile(join(project, file), '{}\n');
-  await writeFile(join(project, 'app/Cargo.toml'), '[package]\nname = "feedtorrent"\n');
+  await writeFile(join(project, 'app/native/Cargo.toml'), '[package]\nname = "feedtorrent"\n');
   await writeFile(
-    join(project, 'web/tsconfig.json'),
+    join(project, 'app/ui/tsconfig.json'),
     JSON.stringify({
       compilerOptions: { target: 'ES2022', module: 'ES2022', strict: true },
       include: ['*.ts'],
     }),
   );
-  await writeFile(join(project, 'web/main.ts'), 'export const value = 1;\n');
+  await writeFile(join(project, 'app/ui/main.ts'), 'export const value = 1;\n');
   for (const file of ['index.html', 'app.css', 'theme.js'])
-    await writeFile(join(project, 'web', file), file);
+    await writeFile(join(project, 'app/ui', file), file);
   for (const file of [
     'basecoat-vega-1.0.2.min.css',
     'lucide-0.468.0.min.js',
@@ -88,7 +88,7 @@ try {
     'basecoat-sidebar-1.0.2.min.js',
     'basecoat-dropdown-menu-1.0.2.min.js',
   ])
-    await writeFile(join(project, 'web/vendor', file), file);
+    await writeFile(join(project, 'app/ui/vendor', file), file);
   await writeFile(
     join(project, 'dev/tests/rtc-admission.mjs'),
     '// Native policy is covered by its own suite.\n',
@@ -185,7 +185,7 @@ try {
   });
   await writeFile(
     join(project, 'dev/scripts/native-deps.sh'),
-    '#!/bin/sh\nif [ "${1:-}" = --verify-source ]; then printf "verify\\n" >> "$BUILD_LOG"; else mkdir -p .tools/native; printf "native:%s\\n" "$NATIVE_JOBS" >> "$BUILD_LOG"; fi\n',
+    '#!/bin/sh\nif [ "${1:-}" = --verify-source ] || [ "${1:-}" = --ensure ]; then printf "verify\\n" >> "$BUILD_LOG"; else mkdir -p .tools/native; touch .tools/native/.ready; printf "native:%s\\n" "$NATIVE_JOBS" >> "$BUILD_LOG"; fi\n',
   );
   await writeFile(
     join(project, 'dev/scripts/licenses.mjs'),
@@ -253,33 +253,33 @@ fi
   // Restore a fresh preparation state for the existing incremental-build checks.
   await rm(join(project, '.tools'), { recursive: true, force: true });
   await rm(join(project, 'dev/node_modules/.feedtorrent-ready'), { force: true });
-  await rm(join(project, 'web/dist'), { recursive: true, force: true });
+  await rm(join(project, 'app/ui/dist'), { recursive: true, force: true });
   await writeFile(log, '');
   make(['NATIVE_JOBS=2']);
   assert.equal(await count('npm'), 1);
   assert.equal(await count('native:2'), 1);
-  const original = await readFile(join(project, 'web/dist/main.js')),
-    emitted = await stamp('web/dist/main.js'),
-    web = await stamp('web/dist/.ready');
+  const original = await readFile(join(project, 'app/ui/dist/main.js')),
+    emitted = await stamp('app/ui/dist/main.js'),
+    web = await stamp('app/ui/dist/.ready');
   make(['build']);
   assert.equal(await count('npm'), 1);
   assert.equal(await count('native:'), 1);
-  assert.equal(await stamp('web/dist/.ready'), web);
+  assert.equal(await stamp('app/ui/dist/.ready'), web);
   await writeFile(
     join(project, 'Makefile'),
     (await readFile(join(project, 'Makefile'), 'utf8')) + '\n# test recipe edit\n',
   );
   make(['build']);
-  assert.equal(await stamp('web/dist/.ready'), web);
+  assert.equal(await stamp('app/ui/dist/.ready'), web);
   assert.equal(await count('native:'), 1);
   // GNU Make 3.81 can compare timestamps at second resolution. Make the
   // intended invalidations explicit rather than relying on how fast this runs.
   await age('dev/node_modules/.feedtorrent-ready');
-  await age('web/dist/.ready');
+  await age('app/ui/dist/.ready');
   await writeFile(join(project, 'dev/package.json'), '{}\n\n');
   make(['build']);
   assert.equal(await count('npm'), 2);
-  assert.equal(await stamp('web/dist/main.js'), emitted);
+  assert.equal(await stamp('app/ui/dist/main.js'), emitted);
   await writeFile(log, '');
   const output = make([
     '-j2',
@@ -304,16 +304,16 @@ fi
   assert.equal(await count('cargo:clippy'), 0);
   assert.equal(await count('cargo:test'), 0);
   delete env.FORMAT_RESULT;
-  await age('web/dist/.ready');
-  const ready = await stamp('web/dist/.ready');
-  await writeFile(join(project, 'web/main.ts'), 'not valid TypeScript ???');
+  await age('app/ui/dist/.ready');
+  const ready = await stamp('app/ui/dist/.ready');
+  await writeFile(join(project, 'app/ui/main.ts'), 'not valid TypeScript ???');
   assert.throws(() => make(['web-assets']));
-  assert.deepEqual(await readFile(join(project, 'web/dist/main.js')), original);
-  assert.equal(await stamp('web/dist/.ready'), ready);
+  assert.deepEqual(await readFile(join(project, 'app/ui/dist/main.js')), original);
+  assert.equal(await stamp('app/ui/dist/.ready'), ready);
   assert(!(await readdir(join(project, '.tools'))).some((x) => x.startsWith('web.')));
-  await writeFile(join(project, 'web/main.ts'), 'export const value = 2;\n');
+  await writeFile(join(project, 'app/ui/main.ts'), 'export const value = 2;\n');
   make(['web-assets']);
-  assert.notDeepEqual(await readFile(join(project, 'web/dist/main.js')), original);
+  assert.notDeepEqual(await readFile(join(project, 'app/ui/dist/main.js')), original);
   await writeFile(join(project, '.runtime/fail-cargo'), '');
   const licenses = await count('licenses');
   assert.throws(() => make(['run']));
@@ -335,7 +335,7 @@ fi
   );
   // Removing an input must invalidate the web stage even though it no longer
   // appears in Make's wildcard list. Keep other prerequisites older than ready.
-  for (const dir of ['web', 'web/vendor']) {
+  for (const dir of ['app/ui', 'app/ui/vendor']) {
     for (const name of await readdir(join(project, dir))) {
       const file = join(dir, name);
       if ((await stat(join(project, file))).isFile())
@@ -350,41 +350,41 @@ fi
     'dev/node_modules/.feedtorrent-ready',
   ])
     await utimes(join(project, file), new Date(1000000), new Date(1000000));
-  await utimes(join(project, 'web/dist/.ready'), new Date(2000000), new Date(2000000));
-  const missingReady = await stamp('web/dist/.ready'),
-    current = await readFile(join(project, 'web/dist/main.js'));
-  await rm(join(project, 'web/vendor/lucide-0.468.0.min.js'));
+  await utimes(join(project, 'app/ui/dist/.ready'), new Date(2000000), new Date(2000000));
+  const missingReady = await stamp('app/ui/dist/.ready'),
+    current = await readFile(join(project, 'app/ui/dist/main.js'));
+  await rm(join(project, 'app/ui/vendor/lucide-0.468.0.min.js'));
   assert.throws(() => make(['web-assets']));
-  assert.equal(await stamp('web/dist/.ready'), missingReady);
-  assert.deepEqual(await readFile(join(project, 'web/dist/main.js')), current);
-  await writeFile(join(project, 'web/vendor/lucide-0.468.0.min.js'), 'lucide-0.468.0.min.js');
-  for (const path of ['downloads', 'dist/pkg', '.runtime/state']) {
+  assert.equal(await stamp('app/ui/dist/.ready'), missingReady);
+  assert.deepEqual(await readFile(join(project, 'app/ui/dist/main.js')), current);
+  await writeFile(join(project, 'app/ui/vendor/lucide-0.468.0.min.js'), 'lucide-0.468.0.min.js');
+  for (const path of ['downloads', 'torrents', 'user', 'dist/pkg', '.runtime/state']) {
     await mkdir(join(project, path), { recursive: true });
     await writeFile(join(project, path, 'keep'), 'keep');
   }
   make(['-n', 'clean']);
-  assert((await stat(join(project, 'web/dist'))).isDirectory());
+  assert((await stat(join(project, 'app/ui/dist'))).isDirectory());
   await mkdir(join(elsewhere, 'target'));
   await writeFile(join(elsewhere, 'target/keep'), 'keep');
   // A different Rust/web project must not satisfy the root guard either.
-  await mkdir(join(elsewhere, 'app'));
-  await mkdir(join(elsewhere, 'web'));
+  await mkdir(join(elsewhere, 'app/native'), { recursive: true });
+  await mkdir(join(elsewhere, 'app/ui'));
   await writeFile(join(elsewhere, 'Makefile'), '# unrelated project\n');
   await writeFile(join(elsewhere, 'Cargo.toml'), '[workspace]\n');
-  await writeFile(join(elsewhere, 'app/Cargo.toml'), '[package]\nname = "unrelated"\n');
-  await writeFile(join(elsewhere, 'web/tsconfig.json'), '{}\n');
+  await writeFile(join(elsewhere, 'app/native/Cargo.toml'), '[package]\nname = "unrelated"\n');
+  await writeFile(join(elsewhere, 'app/ui/tsconfig.json'), '{}\n');
   assert.throws(() => make(['-f', join(project, 'Makefile'), 'clean'], elsewhere));
   assert.equal(await readFile(join(elsewhere, 'target/keep'), 'utf8'), 'keep');
   make(['clean']);
-  for (const path of ['target', 'web/dist'])
+  for (const path of ['target', 'app/ui/dist'])
     await assert.rejects(stat(join(project, path)), { code: 'ENOENT' });
-  for (const path of ['downloads', 'dist/pkg', '.runtime/state'])
+  for (const path of ['downloads', 'torrents', 'user', 'dist/pkg', '.runtime/state'])
     assert.equal(await readFile(join(project, path, 'keep'), 'utf8'), 'keep');
   assert((await stat(join(project, '.tools/native'))).isDirectory());
   assert((await stat(join(project, 'dev/node_modules'))).isDirectory());
   make(['build']);
   assert.deepEqual(
-    await readFile(join(project, 'web/dist/main.js')),
+    await readFile(join(project, 'app/ui/dist/main.js')),
     Buffer.from('export const value = 2;\n'),
   );
   // Focused entries keep Cargo filters, never hide an empty selection, and
@@ -465,15 +465,25 @@ fi
     process.platform === 'openbsd' ? 0 : 1,
     'UI and browser journeys share their Web build',
   );
+  const vendor = join(project, 'lib/backends/libtorrent/vendor/libtorrent');
+  await mkdir(vendor, { recursive: true });
   const beforeSource = sourceHash(project);
+  await writeFile(join(vendor, 'not-a-source.cpp'), 'ignored');
+  await writeFile(join(project, 'app/ui/dist/not-a-source.js'), 'ignored');
   await writeFile(join(project, 'downloads/not-a-source.bin'), Buffer.alloc(4096));
   assert.equal(
     sourceHash(project),
     beforeSource,
     'ignored application data must not enter source identity',
   );
-  await writeFile(join(project, 'web/main.ts'), 'export const value = 3;\n');
+  await writeFile(join(project, 'app/ui/main.ts'), 'export const value = 3;\n');
   assert.notEqual(sourceHash(project), beforeSource, 'real source edits must change identity');
+  for (const dir of ['app/native', 'app/browser', 'lib/core', 'lib/client', 'lib/backends']) {
+    await mkdir(join(project, dir), { recursive: true });
+    const before = sourceHash(project);
+    await writeFile(join(project, dir, 'source.txt'), dir);
+    assert.notEqual(sourceHash(project), before, dir);
+  }
   const managed = join(root, 'managed'),
     mirror = join(managed, 'workspace');
   await mkdir(mirror, { recursive: true });

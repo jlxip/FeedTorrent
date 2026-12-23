@@ -15,7 +15,7 @@ try {
   await copyFile('dev/tests/core-trace.rs', join(dir, 'src/main.rs'));
   await writeFile(
     join(dir, 'Cargo.toml'),
-    `[package]\nname="core-conformance"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\ncrate-type=["cdylib"]\n[dependencies]\nfeedtorrent-core={path=${JSON.stringify(join(repo, 'core'))}}\nfeedtorrent-bep={path=${JSON.stringify(join(repo, 'bep'))}}\nfeedtorrent-posts={path=${JSON.stringify(join(repo, 'posts'))}}\nserde_json="1"\n`,
+    `[package]\nname="core-conformance"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\ncrate-type=["cdylib"]\n[dependencies]\nfeedtorrent-core={path=${JSON.stringify(join(repo, 'lib/core'))}}\nfeedtorrent-bep={path=${JSON.stringify(join(repo, 'lib/bep'))}}\nfeedtorrent-posts={path=${JSON.stringify(join(repo, 'lib/posts'))}}\nserde_json="1"\n`,
   );
   await copyFile(join(repo, 'Cargo.lock'), join(dir, 'Cargo.lock'));
   const options = {

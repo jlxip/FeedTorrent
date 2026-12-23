@@ -21,7 +21,7 @@ function(feedtorrent_ice_ports)
       string(REPLACE "${needle}"
         "rtc::Configuration config;\n\tauto const ice_ports = ft::ice_port_range();\n\tconfig.portRangeBegin = ice_ports.first;\n\tconfig.portRangeEnd = ice_ports.second;"
         content "${content}")
-      set(header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../backends/libtorrent/src/native/ice_ports.h")
+      set(header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../lib/backends/libtorrent/src/native/ice_ports.h")
       set(content "#include \"${header}\"\n${content}")
 
       set(needle "m_offer_batches.emplace(count, std::move(handler));")
@@ -46,7 +46,7 @@ function(feedtorrent_ice_ports)
       string(REPLACE "${needle}" "[weak_this = weak_from_this(), weak_pc = make_weak_ptr(pc), offer_id, handler, ice_slot]" content "${content}")
       set(needle "if (is_complete()) m_handler(ec, m_offers);")
       string(REPLACE "${needle}" "if (is_complete()) m_handler(m_offers.empty() ? ec : error_code{}, m_offers);" content "${content}")
-      set(budget_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../backends/libtorrent/src/native/ice_budget.h")
+      set(budget_header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../lib/backends/libtorrent/src/native/ice_budget.h")
       set(content "#include \"${budget_header}\"\n#include <libtorrent/torrent_status.hpp>\n${content}")
 
       set(generated "${CMAKE_CURRENT_BINARY_DIR}/feedtorrent-rtc_signaling.cpp")
@@ -86,7 +86,7 @@ function(feedtorrent_metadata_gate)
       string(REPLACE "if (m_upload_only_id == 0) return;"
         "if (m_upload_only_id == 0) return;\n\t\tif (enabled) {\n\t\t\tauto owner = associated_torrent().lock();\n\t\t\tif (owner && ft::awaiting_metadata_validation(owner->get_userdata())) return;\n\t\t}"
         content "${content}")
-      set(header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../backends/libtorrent/src/native/metadata_gate.h")
+      set(header "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../lib/backends/libtorrent/src/native/metadata_gate.h")
       set(content "#include \"${header}\"\n${content}")
       string(APPEND content "\nnamespace ft {\nvoid restore_metadata_peer_cleanup(libtorrent::peer_connection_handle const& peer) {\n  if (auto native = peer.native_handle()) native->disconnect_if_redundant();\n}\n}\n")
       set(generated "${CMAKE_CURRENT_BINARY_DIR}/feedtorrent-bt_peer_connection.cpp")

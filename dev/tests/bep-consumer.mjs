@@ -19,7 +19,7 @@ version = "0.0.0"
 edition = "2021"
 [workspace]
 [dependencies]
-feedtorrent-bep = { path = ${JSON.stringify(join(repo, 'bep'))} }
+feedtorrent-bep = { path = ${JSON.stringify(join(repo, 'lib/bep'))} }
 `,
   );
   await writeFile(

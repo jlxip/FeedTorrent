@@ -240,16 +240,16 @@ try {
         { cwd: sandbox },
       );
     await cp(join(repo, 'Makefile'), join(sandbox, 'Makefile'));
-    await mkdir(join(sandbox, 'app'));
-    await mkdir(join(sandbox, 'web'));
-    for (const file of ['Cargo.toml', 'app/Cargo.toml', 'web/tsconfig.json'])
+    await mkdir(join(sandbox, 'app/native'), { recursive: true });
+    await mkdir(join(sandbox, 'app/ui'));
+    for (const file of ['Cargo.toml', 'app/native/Cargo.toml', 'app/ui/tsconfig.json'])
       await writeFile(join(sandbox, file), '{}\n');
-    await writeFile(join(sandbox, 'app/Cargo.toml'), '[package]\nname = "feedtorrent"\n');
+    await writeFile(join(sandbox, 'app/native/Cargo.toml'), '[package]\nname = "feedtorrent"\n');
     for (const p of [
       'downloads',
       'torrents',
       'user',
-      'web/dist',
+      'app/ui/dist',
       'dist/pkg',
       '.tools/native',
       'dev/node_modules',
@@ -270,7 +270,7 @@ try {
       '.runtime/state',
     ])
       assert.equal(await readFile(join(sandbox, p, 'keep'), 'utf8'), 'fixture');
-    for (const p of ['target', 'web/dist'])
+    for (const p of ['target', 'app/ui/dist'])
       await assert.rejects(() => stat(join(sandbox, p)), { code: 'ENOENT' });
     pass('gitignore and clean preserve torrents, state, dependencies and historical assets');
   }

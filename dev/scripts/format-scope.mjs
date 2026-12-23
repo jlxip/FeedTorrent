@@ -1,4 +1,4 @@
-export const webFormatRoots = ['web', 'browser', 'client', 'dev'];
+export const webFormatRoots = ['app/ui', 'app/browser', 'lib/client', 'dev'];
 export const prettierConfig = '.prettierrc.json';
 export const formatTooling = new Set([
   prettierConfig,

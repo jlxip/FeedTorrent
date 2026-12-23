@@ -96,6 +96,15 @@ process.exit(Number(process.env.MAKE_RESULT||23));
 `,
       { mode: 0o755 },
     );
+    // Only the child validator needs to select a different host's checks.
+    const usePlatform = async (platform) => {
+      if (process.platform === platform) return;
+      await put(
+        '.runtime/platform.cjs',
+        `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });\n`,
+      );
+      env.NODE_OPTIONS = '--require=./.runtime/platform.cjs';
+    };
     const options = (extra) => ({
       cwd: project,
       env: {
@@ -147,6 +156,7 @@ process.exit(Number(process.env.MAKE_RESULT||23));
       commitWithHook,
       invoke,
       validate,
+      usePlatform,
       status,
       calls,
     });
@@ -179,51 +189,65 @@ test('the hook honors the selected index and checks staged bytes', async () => {
 });
 
 test('a real commit validates a submodule without borrowing the selected index', async () => {
-  await fixture(async ({ project, foreign, git, put, commit, commitWithHook, invoke, calls }) => {
-    git(
-      [
+  await fixture(
+    async ({ project, foreign, git, put, commit, commitWithHook, invoke, calls, validate }) => {
+      git(
+        [
+          '-c',
+          'user.name=FeedTorrent Test',
+          '-c',
+          'user.email=tests@localhost',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-qm',
+          'Submodule fixture',
+        ],
+        foreign,
+      );
+      git([
         '-c',
-        'user.name=FeedTorrent Test',
-        '-c',
-        'user.email=tests@localhost',
-        '-c',
-        'commit.gpgsign=false',
-        'commit',
-        '-qm',
-        'Submodule fixture',
-      ],
-      foreign,
-    );
-    git([
-      '-c',
-      'protocol.file.allow=always',
-      'submodule',
-      'add',
-      '--quiet',
-      foreign,
-      'vendor/dependency',
-    ]);
-    commit();
+        'protocol.file.allow=always',
+        'submodule',
+        'add',
+        '--quiet',
+        foreign,
+        'vendor/dependency',
+      ]);
+      commit();
 
-    await put('README.md', 'documentation\n');
-    await copyFile(join(project, '.git/index'), join(project, '.runtime/index'));
-    const alternate = { GIT_INDEX_FILE: '.runtime/index' };
-    git(['add', 'README.md'], project, alternate);
-    const valid = commitWithHook(alternate);
-    assert.equal(valid.status, 0, valid.stderr);
-    assert.match(git(['show', 'HEAD:README.md']), /documentation/);
+      await put('README.md', 'documentation\n');
+      await copyFile(join(project, '.git/index'), join(project, '.runtime/index'));
+      const alternate = { GIT_INDEX_FILE: '.runtime/index' };
+      git(['add', 'README.md'], project, alternate);
+      const valid = commitWithHook(alternate);
+      assert.equal(valid.status, 0, valid.stderr);
+      assert.match(git(['show', 'HEAD:README.md']), /documentation/);
 
-    await put('README.md', 'documentation with the default index\n');
-    git(['add', 'README.md']);
-    const standard = commitWithHook();
-    assert.equal(standard.status, 0, standard.stderr);
+      await put('README.md', 'documentation with the default index\n');
+      git(['add', 'README.md']);
+      const standard = commitWithHook();
+      assert.equal(standard.status, 0, standard.stderr);
 
-    await put('vendor/dependency/new.txt', 'dirty submodule\n');
-    const dirty = invoke();
-    assert.equal(dirty.status, 1, dirty.stderr);
-    assert.match(dirty.stderr, /unstaged changes|submodule has local changes/);
-    assert.equal(await calls(), 0);
-  });
+      assert.equal(await calls(), 0);
+      // Keep the original index until after the working-tree checks.
+      await mkdir(join(project, 'lib/vendor'), { recursive: true });
+      await copyFile(join(project, '.git/index'), join(project, '.runtime/index'));
+      git(['mv', 'vendor/dependency', 'lib/vendor/dependency'], project, alternate);
+      const working = validate([], { MAKE_RESULT: '0' });
+      assert.match(working.stderr, /check-web failed/, working.stderr);
+      const moved = invoke(alternate);
+      assert.match(moved.stdout, /check-clippy: 1 current, 0 pending/, moved.stderr);
+      assert.match(moved.stderr, /check-web failed/);
+      await put('lib/vendor/dependency/new.txt', 'dirty submodule\n');
+      const status = validate(['--status']);
+      assert.match(status.stdout, /submodule has local changes/, status.stderr);
+      assert.match(status.stdout, /check-clippy: 0 current, 1 pending/);
+      const dirty = invoke(alternate);
+      assert.equal(dirty.status, 1, dirty.stderr);
+      assert.match(dirty.stderr, /unstaged changes|submodule has local changes/);
+    },
+  );
 });
 
 test('hidden index entries and new sources block the hook', async () => {
@@ -290,9 +314,28 @@ test('a spec changed in the alternate index invalidates format before UI collect
   });
 });
 
+test('the OpenBSD hook formats UI specs without running Playwright', async () => {
+  await fixture(async ({ git, project, put, invoke, validate, usePlatform }) => {
+    await usePlatform('openbsd');
+    await mkdir(join(project, 'dev/tests'));
+    const spec = 'dev/tests/fixture.spec.ts';
+    await put(spec, 'export const value = 1;\n');
+    git(['add', spec]);
+    const staged = invoke({ EXPECT_FORMAT_FILE: spec });
+    assert.equal(staged.status, 0, staged.stderr);
+    assert.match(staged.stdout, /check-fmt: 0 current, 1 pending/);
+    assert.doesNotMatch(staged.stdout, /ui:/);
+    const focused = validate(['--status', '--only=ui:fixture.spec.ts']);
+    assert.equal(focused.status, 1);
+    assert.match(focused.stderr, /Playwright UI tests are unavailable on OpenBSD/);
+  });
+});
+
 test('the hook retains only unaffected UI results across concurrent edits', async () => {
-  await fixture(async ({ git, project, put, commit, invoke, validate }) => {
-    for (const dir of ['dev/tests', 'target/release', 'dist/browser', 'dist/client'])
+  await fixture(async ({ git, project, put, commit, invoke, validate, usePlatform }) => {
+    // The stub UI runner must be scheduled for its concurrent edits to happen.
+    if (process.platform === 'openbsd') await usePlatform('linux');
+    for (const dir of ['dev/tests', 'app/ui', 'target/release', 'dist/browser', 'dist/client'])
       await mkdir(join(project, dir), { recursive: true });
     for (const path of [
       'target/release/feedtorrent',
@@ -300,6 +343,7 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
       'dist/client/index.js',
     ])
       await put(path, 'fixture');
+    await put('app/ui/services.ts', 'export {};\n');
     const first = 'dev/tests/first.spec.ts',
       second = 'dev/tests/second.spec.ts';
     await put(first, 'first');
@@ -349,7 +393,7 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
     assert.match(status.stdout, /ui: 1 current, 1 pending/);
     assert.match(status.stdout, /first.spec.ts .*last attempt did not pass/);
     assert.doesNotMatch(status.stdout, /second.spec.ts/);
-    const shared = edit('source.txt');
+    const shared = edit('app/ui/services.ts');
     assert.equal(shared.status, 1);
     assert.match(shared.stderr, /unstaged changes/);
     assert.match(validate(['--status']).stdout, /ui: 0 current, 2 pending/);

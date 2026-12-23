@@ -20,9 +20,14 @@ test('known impacts are combined and unknown shared changes require full coverag
   assert.deepEqual([...spec.native], ['posts']);
   assert.deepEqual([...spec.blocks], ['check-fmt']);
   assert.equal(spec.uiAll, false);
-  assert.equal(impact(['web/app.css']).uiAll, true);
-  assert(impact(['web/app.css']).blocks.has('browser'));
-  for (const path of ['web/index.html', 'web/app.css', 'web/theme.js', '.prettierrc.json']) {
+  assert.equal(impact(['app/ui/app.css']).uiAll, true);
+  assert(impact(['app/ui/app.css']).blocks.has('browser'));
+  for (const path of [
+    'app/ui/index.html',
+    'app/ui/app.css',
+    'app/ui/theme.js',
+    '.prettierrc.json',
+  ]) {
     assert(impact([path]).blocks.has('check-fmt'));
   }
   const tooling = impact([
@@ -35,25 +40,46 @@ test('known impacts are combined and unknown shared changes require full coverag
   for (const path of [
     ui,
     'dev/tests/posts.mjs',
+    'app/ui/main.ts',
+    'app/browser/runtime.js',
+    'lib/client/index.d.ts',
     'dev/package-lock.json',
     'dev/scripts/format-scope.mjs',
   ]) {
     assert(usesSource('check-fmt', path));
   }
   for (const path of [
-    'web/vendor/third-party.js',
-    'browser/dist/output.js',
+    'app/ui/vendor/third-party.js',
+    'app/browser/dist/output.js',
+    'app/ui/dist/main.js',
+    'app/browser/vendor/peer.js',
+    'lib/client/target/output.js',
+    'lib/backends/libtorrent/vendor/libtorrent/example.rs',
     'dev/node_modules/pkg/index.js',
     'dev/README.md',
   ]) {
     assert(!usesSource('check-fmt', path));
   }
-  assert(impact(['keys/src/lib.rs']).native.has('key-vault'));
+  for (const path of [
+    'lib/keys/src/lib.rs',
+    'lib/core/src/publishing.rs',
+    'app/native/src/publishing/queue.rs',
+  ]) {
+    const plan = impact([path]);
+    assert(!plan.all, path);
+    assert(plan.native.has('key-vault'), path);
+    assert(!plan.native.has('network'), path);
+  }
+  assert(impact(['lib/core/src/organization.rs']).native.has('organization'));
+  assert(impact(['app/ui/index.html']).native.has('dht-gateway'));
+  assert(impact([], { dirtySubmodules: true }).all);
   for (const changed of [
-    'backends/libtorrent/src/lib.rs',
+    'lib/backends/libtorrent/src/lib.rs',
+    'lib/backends/libtorrent/vendor/libtorrent',
+    'app/ui/services.ts',
     'dev/tests/helpers.mjs',
     'Cargo.lock',
-    'web/types.ts',
+    'app/ui/types.ts',
     'new/module.ts',
   ])
     assert.equal(impact([ui, changed], options).all, true, changed);
@@ -75,23 +101,30 @@ test('known impacts are combined and unknown shared changes require full coverag
     }
   }
   assert(!usesSource('ui', 'dev/tests/posts.mjs', ui, options.nativeCatalog));
-  assert(usesSource('native', 'web/post-version.ts', 'dev/tests/posts.mjs', options.nativeCatalog));
+  assert(
+    usesSource('native', 'app/ui/post-version.ts', 'dev/tests/posts.mjs', options.nativeCatalog),
+  );
   assert(
     !usesSource(
       'native',
-      'web/post-version.ts',
+      'app/ui/post-version.ts',
       'dev/tests/organization.mjs',
       options.nativeCatalog,
     ),
   );
-  assert(usesSource('native', 'web/services.ts', undefined, options.nativeCatalog));
+  assert(usesSource('native', 'app/ui/services.ts', undefined, options.nativeCatalog));
   assert(
-    usesSource('native', 'app/src/organization.rs', 'dev/tests/posts.mjs', options.nativeCatalog),
+    usesSource(
+      'native',
+      'app/native/src/organization.rs',
+      'dev/tests/posts.mjs',
+      options.nativeCatalog,
+    ),
   );
   assert(
     !usesSource(
       'native',
-      'app/src/organization.rs',
+      'app/native/src/organization.rs',
       'dev/tests/network.mjs',
       options.nativeCatalog,
     ),

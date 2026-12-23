@@ -1,9 +1,10 @@
 SHELL = /bin/sh
 NPM_READY = dev/node_modules/.feedtorrent-ready
+NATIVE_SRC = lib/backends/libtorrent/src/native
 NATIVE_READY = .tools/native/.ready
-WEB_READY = web/dist/.ready
-WEB_SOURCES = web/. web/vendor web/*.ts web/theme.js web/app.css web/index.html web/tsconfig.json web/vendor/*
-CHECK_ROOT = test -f Makefile && test -f Cargo.toml && grep -q '^name = "feedtorrent"$$' app/Cargo.toml && test -f web/tsconfig.json || { echo 'Run make from the FeedTorrent repository root.' >&2; exit 1; }
+WEB_READY = app/ui/dist/.ready
+WEB_SOURCES = app/ui/. app/ui/vendor app/ui/*.ts app/ui/theme.js app/ui/app.css app/ui/index.html app/ui/tsconfig.json app/ui/vendor/*
+CHECK_ROOT = test -f Makefile && test -f Cargo.toml && grep -q '^name = "feedtorrent"$$' app/native/Cargo.toml && test -f app/ui/tsconfig.json || { echo 'Run make from the FeedTorrent repository root.' >&2; exit 1; }
 WASM_CHECK = cargo check --locked --offline -p feedtorrent-bep -p feedtorrent-posts -p feedtorrent-core -p feedtorrent-browser --target wasm32-unknown-unknown && node dev/tests/bep-consumer.mjs && node dev/tests/posts-consumer.mjs && node dev/tests/core-conformance.mjs
 BROWSER_TEST = FEEDTORRENT_BROWSER_EXTENDED=1 FEEDTORRENT_BROWSER_NATIVE=1 node dev/tests/browser.mjs && FEEDTORRENT_BROWSER_CROSS=1 node dev/tests/browser.mjs
 UI_TEST = node dev/scripts/ui.mjs
@@ -56,12 +57,11 @@ $(NPM_READY): dev/package.json dev/package-lock.json
 
 verify-source: root
 	sh dev/scripts/native-deps.sh --verify-source
-native-deps: $(NATIVE_READY)
-	sh dev/scripts/native-deps.sh --verify-source
-$(NATIVE_READY): dev/cmake/webtorrent-admission.cmake backends/libtorrent/src/native/websocket_tracker_connection.cpp backends/libtorrent/src/native/include/libtorrent/aux_/websocket_tracker_connection.hpp backends/libtorrent/src/native/include/libtorrent/aux_/rtc_offer_admission.hpp dev/scripts/native-deps.sh dev/cmake/native.cmake backends/libtorrent/src/native/ice_ports.h backends/libtorrent/src/native/ice_budget.h backends/libtorrent/src/native/metadata_gate.h dev/cmake/openbsd.cmake dev/cmake/openbsd-multicast.h dev/cmake/openbsd-webrtc.cmake dev/cmake/openbsd-ice.h .gitmodules
+native-deps: root $(NATIVE_READY)
+	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/native-deps.sh --ensure
+$(NATIVE_READY): dev/cmake/webtorrent-admission.cmake $(NATIVE_SRC)/websocket_tracker_connection.cpp $(NATIVE_SRC)/include/libtorrent/aux_/websocket_tracker_connection.hpp $(NATIVE_SRC)/include/libtorrent/aux_/rtc_offer_admission.hpp dev/scripts/native-deps.sh dev/cmake/native.cmake $(NATIVE_SRC)/ice_ports.h $(NATIVE_SRC)/ice_budget.h $(NATIVE_SRC)/metadata_gate.h dev/cmake/openbsd.cmake dev/cmake/openbsd-multicast.h dev/cmake/openbsd-webrtc.cmake dev/cmake/openbsd-ice.h .gitmodules
 	@$(CHECK_ROOT)
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/native-deps.sh
-	touch "$@"
 
 web-assets: $(WEB_READY)
 $(WEB_READY): $(WEB_SOURCES) $(NPM_READY) dev/scripts/web.sh
@@ -147,7 +147,7 @@ check-rust: check-rust-fmt
 check-clippy: web-assets native-deps
 	sh dev/scripts/clippy.sh
 check-web: $(NPM_READY) root
-	node dev/node_modules/typescript/bin/tsc -p web/tsconfig.json --noEmit
+	node dev/node_modules/typescript/bin/tsc -p app/ui/tsconfig.json --noEmit
 
 check-wasm: root
 	$(WASM_CHECK)
@@ -162,7 +162,7 @@ host-ui: host-web
 test-safari: build test-deps
 	node dev/tests/safari.mjs
 clean: root
-	rm -rf -- target web/dist
+	rm -rf -- target app/ui/dist
 
 .PHONY: host-web host-browser validate validate-status validation-examples test-ui-raw
 host-browser: host-web

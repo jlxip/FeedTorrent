@@ -9,7 +9,7 @@ playwright-report/
 /torrents/
 /user/
 
-/web/dist/
+/app/ui/dist/
 .DS_Store
 .obsidian/
 

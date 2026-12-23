@@ -586,12 +586,20 @@ function render() {
   creationUI.render(state, connected);
   readerSettingsState(state, connected);
 }
-async function sync(signal?: AbortSignal) {
-  const snapshot = await execute<Snapshot>({ kind: 'snapshot' }, signal);
-  if (signal?.aborted) return;
-  state = snapshot;
-  connected = true;
+let snapshotSequence = 0,
+  appliedSequence = 0;
+function applySnapshot(snapshot: Snapshot | null, sequence = ++snapshotSequence) {
+  if (sequence < appliedSequence) return;
+  appliedSequence = sequence;
+  if (snapshot) state = snapshot;
+  connected = snapshot !== null;
   render();
+}
+async function sync(signal?: AbortSignal) {
+  // Order refreshes when requested, so a late reply cannot undo a live update.
+  const sequence = ++snapshotSequence;
+  const snapshot = await execute<Snapshot>({ kind: 'snapshot' }, signal);
+  if (!signal?.aborted) applySnapshot(snapshot, sequence);
 }
 let magnetRequest = 0;
 let linkedOpen: number | null = null;
@@ -1174,16 +1182,11 @@ function boot() {
     updatesUI.receive(JSON.parse((event as MessageEvent).data)),
   );
   stream.addEventListener('snapshot', (event) => {
-    state = JSON.parse((event as MessageEvent).data);
-    connected = true;
-    render();
+    applySnapshot(JSON.parse((event as MessageEvent).data));
     void openInitialPost();
     void openURLMagnet();
   });
-  stream.onerror = () => {
-    connected = false;
-    render();
-  };
+  stream.onerror = () => applySnapshot(null);
 }
 
 // Field help is visible on hover, keyboard focus and touch/click.

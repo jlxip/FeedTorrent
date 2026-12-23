@@ -1,6 +1,6 @@
 # Reviewed fork of the pinned WebSocket tracker. Fail closed on upstream changes.
 function(feedtorrent_webtorrent_admission)
-  set(native "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../backends/libtorrent/src/native")
+  set(native "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../lib/backends/libtorrent/src/native")
   set(original "${CMAKE_CURRENT_SOURCE_DIR}/src/websocket_tracker_connection.cpp")
   set(header "${CMAKE_CURRENT_SOURCE_DIR}/include/libtorrent/aux_/websocket_tracker_connection.hpp")
   file(SHA256 "${original}" source_sha)

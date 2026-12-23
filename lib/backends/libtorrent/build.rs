@@ -1,6 +1,6 @@
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let prefix = root.join("../../.tools/native/lib/pkgconfig");
+    let prefix = root.join("../../../.tools/native/lib/pkgconfig");
     let extra = std::env::var("PKG_CONFIG_PATH").unwrap_or_default();
     std::env::set_var("PKG_CONFIG_PATH", format!("{}:{}", prefix.display(), extra));
     let mut lib = pkg_config::Config::new()
@@ -60,7 +60,7 @@ fn main() {
     // Relink when the separately built static library changes.
     println!(
         "cargo:rerun-if-changed={}",
-        root.join("../../.tools/native/lib/libtorrent-rasterbar.a")
+        root.join("../../../.tools/native/lib/libtorrent-rasterbar.a")
             .display()
     );
     println!("cargo:rerun-if-changed=src/bridge.rs");
@@ -70,5 +70,5 @@ fn main() {
     println!("cargo:rerun-if-changed=src/native/metadata_gate.h");
     println!("cargo:rerun-if-changed=src/native/replica_identity.h");
     println!("cargo:rerun-if-changed=src/native/dht_bridge.h");
-    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    println!("cargo:rerun-if-changed=../../../Cargo.toml");
 }

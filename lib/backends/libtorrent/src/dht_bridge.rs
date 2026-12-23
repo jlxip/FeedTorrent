@@ -9,7 +9,7 @@ use feedtorrent_bep::{
 };
 use std::{collections::BTreeMap, time::Duration};
 
-const METAINFO: &[u8] = include_bytes!("../../../browser/dht-control.torrent");
+const METAINFO: &[u8] = include_bytes!("../../../../app/browser/dht-control.torrent");
 const MAX_PENDING: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(120);
 

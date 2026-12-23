@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import bencode from 'bencode';
-import { PublicationReplicas } from '../../client/replicas.js';
+import { PublicationReplicas } from '../../lib/client/replicas.js';
 
 const root = 'ab'.repeat(20);
 const fullReceipt = (id) =>

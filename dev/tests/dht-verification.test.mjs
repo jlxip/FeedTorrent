@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PublicationVerification } from '../../browser/publication-verification.js';
+import { PublicationVerification } from '../../app/browser/publication-verification.js';
 
 const record = (sequence) => ({
   sequence: String(sequence),

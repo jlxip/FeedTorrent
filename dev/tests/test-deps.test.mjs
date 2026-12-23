@@ -57,6 +57,61 @@ printf binary > build/Release/node_datachannel.node
     await rm(root, { recursive: true, force: true });
   }
 }
+test('a restored native stamp cannot mask a relocated CMake source', async () => {
+  await fixture(async ({ root }) => {
+    const build = join(root, '.tools/libtorrent-build'),
+      ready = join(root, '.tools/native/.ready'),
+      cache = join(build, 'CMakeCache.txt'),
+      stale = join(build, 'build.ninja');
+    await mkdir(build, { recursive: true });
+    await mkdir(join(root, '.tools/native'));
+    await copyFile('dev/scripts/native-deps.sh', join(root, 'dev/scripts/native-deps.sh'));
+    await writeFile(cache, 'CMAKE_HOME_DIRECTORY:INTERNAL=/other/checkout\n');
+    await writeFile(stale, 'old');
+    await writeFile(ready, 'old');
+    await writeFile(
+      join(root, 'bin/git'),
+      '#!/bin/sh\nif [ "$3" = rev-parse ]; then echo 6da363d2994f17c0b3c0450d124cf73a31a73847; fi\n',
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(root, 'bin/cmake'),
+      `#!/bin/sh
+set -eu
+test ! -e .tools/native/.ready
+case "$1" in
+  -S)
+    test ! -e .tools/libtorrent-build/build.ninja
+    test "$2" = "$PWD/lib/backends/libtorrent/vendor/libtorrent"
+    mkdir -p "$4"
+    echo "CMAKE_HOME_DIRECTORY:INTERNAL=$2" > "$4/CMakeCache.txt"
+    ;;
+  --install) test "$FAIL_INSTALL" = 0 ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const run = (flag, fail) =>
+      spawnSync('sh', ['dev/scripts/native-deps.sh', flag], {
+        cwd: root,
+        env: {
+          ...process.env,
+          PATH: join(root, 'bin') + ':' + process.env.PATH,
+          FAIL_INSTALL: fail,
+        },
+        encoding: 'utf8',
+      });
+    assert.equal(run('--verify-source', '1').status, 0);
+    assert.equal(await readFile(stale, 'utf8'), 'old');
+    assert.notEqual(run('--ensure', '1').status, 0);
+    await assert.rejects(readFile(ready), { code: 'ENOENT' });
+    await assert.rejects(readFile(stale), { code: 'ENOENT' });
+    const rebuilt = run('--ensure', '0');
+    assert.equal(rebuilt.status, 0, rebuilt.stderr);
+    assert.equal(await readFile(ready, 'utf8'), '');
+    assert.equal(run('--ensure', '1').status, 0);
+  });
+});
 test('a transient prebuild timeout recovers without repeating successful preparation', async () => {
   await fixture(async ({ invoke, count, sleeps }) => {
     const result = invoke(2);

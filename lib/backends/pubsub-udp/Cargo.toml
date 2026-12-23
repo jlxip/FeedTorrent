@@ -11,4 +11,4 @@ zeroize = "=1.9.1"
 serde_json = "1"
 [[example]]
 name = "bep50-peer"
-path = "../../dev/fixtures/bep50-peer.rs"
+path = "../../../dev/fixtures/bep50-peer.rs"

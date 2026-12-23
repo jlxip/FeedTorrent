@@ -24,7 +24,7 @@ const out = resolve(root, 'dist/client'),
   temp = resolve(root, '.tools/client-build-' + process.pid);
 await mkdir(temp, { recursive: true });
 try {
-  await cp(resolve(root, 'client'), temp, {
+  await cp(resolve(root, 'lib/client'), temp, {
     recursive: true,
     filter: (path) => !path.includes('/wasm'),
   });
@@ -32,7 +32,9 @@ try {
     resolve(root, 'target/wasm32-unknown-unknown/release/feedtorrent_client.wasm'),
     resolve(temp, 'protocol.wasm'),
   );
-  const manifest = JSON.parse(await readFile(resolve(root, 'browser/vendor/source.json'), 'utf8')),
+  const manifest = JSON.parse(
+      await readFile(resolve(root, 'app/browser/vendor/source.json'), 'utf8'),
+    ),
     sources = new Map();
   for (const entry of manifest.sources) {
     const path = resolve(root, 'dev/node_modules', entry.package, entry.module),
@@ -45,7 +47,7 @@ try {
       createHash('sha256').update(bytes).digest('hex') !== entry.upstream_sha256
     )
       throw Error('Review browser transport sources before upgrading ' + entry.package);
-    sources.set(path, resolve(root, 'browser/vendor', entry.local));
+    sources.set(path, resolve(root, 'app/browser/vendor', entry.local));
   }
   const injection = resolve(temp, 'platform.js');
   await writeFile(
@@ -118,7 +120,7 @@ try {
   }
   for (const entry of manifest.sources)
     licenses.push(
-      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
+      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'app/browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
     );
   const cargo = JSON.parse(
     execFileSync(

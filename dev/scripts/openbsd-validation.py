@@ -16,6 +16,13 @@ PACKAGES={
  'nghttp3-1.18.0.tgz':'bb5149f4c1559d3e3d6dfdcee5739171c7b27fde0a156d13324de93c7b93e002',
  'node-24.21.0v0.tgz':'74126bb294a3225337adec282ee358d77fee26e8496a2ea37a68a12dee30de74'}
 PIN='6da363d2994f17c0b3c0450d124cf73a31a73847'
+BACKEND=Path('lib/backends/libtorrent')
+VENDOR=BACKEND/'vendor/libtorrent'
+PREVIOUS_VENDOR=VENDOR.relative_to('lib')
+NATIVE_INPUTS={str(BACKEND/'src/native'/name) for name in (
+ 'ice_ports.h','ice_budget.h','metadata_gate.h','websocket_tracker_connection.cpp',
+ 'include/libtorrent/aux_/websocket_tracker_connection.hpp',
+ 'include/libtorrent/aux_/rtc_offer_admission.hpp')}
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def output(args,**kw):return subprocess.check_output(args,text=True,**kw).strip()
 def write(p,value):p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(value,indent=2)+'\n')
@@ -40,7 +47,12 @@ def prepare(root):
  if not (root/'local').exists():(root/'local').symlink_to(prefix,target_is_directory=True)
  env=environment(root)
  write(root/'environment.json',{'platform':platform.platform(),'packages':PACKAGES,'rustc':output(['rustc','--version']),'cxx':output(['c++','--version']),'node':output([str(prefix/'bin/node'),'--version'],env=env),'python':sys.version})
- vendor=root/'workspace/backends/libtorrent/vendor/libtorrent';vendor.parent.mkdir(parents=True,exist_ok=True)
+ workspace=root/'workspace';vendor=source_path(workspace,VENDOR);vendor.parent.mkdir(parents=True,exist_ok=True)
+ previous=source_path(workspace,PREVIOUS_VENDOR)
+ if not vendor.exists() and (previous/'.git').is_dir():
+  if output(['git','-C',str(previous),'rev-parse','HEAD'])!=PIN:raise RuntimeError('Unexpected cached libtorrent revision')
+  subprocess.run(['git','-C',str(previous),'diff','--exit-code','HEAD'],check=True)
+  previous.rename(vendor)
  if not (vendor/'.git').exists():
   subprocess.run(['git','clone','--no-checkout','--depth','1','https://github.com/arvidn/libtorrent.git',str(vendor)],check=True)
   subprocess.run(['git','-C',str(vendor),'fetch','--depth','1','origin',PIN],check=True)
@@ -59,7 +71,7 @@ def sync(root,archive):
  with tarfile.open(archive) as tar:
   for m in tar:
    path=Path(m.name)
-   if not m.isfile() or path.is_absolute() or '..' in path.parts or any(x in path.parts for x in ['.git','.runtime','.tools','node_modules','target','dist']) or not path.parts or path.parts[0] in ['user','torrents','downloads'] or str(path).startswith('backends/libtorrent/vendor/'):raise RuntimeError('Not a source-only archive: '+m.name)
+   if not m.isfile() or path.is_absolute() or '..' in path.parts or any(x in path.parts for x in ['.git','.runtime','.tools','node_modules','target','dist']) or not path.parts or path.parts[0] in ['user','torrents','downloads'] or path.is_relative_to(VENDOR.parent) or path.is_relative_to(PREVIOUS_VENDOR.parent):raise RuntimeError('Not a source-only archive: '+m.name)
    value=tar.extractfile(m).read();name=str(path);current[name]=hashlib.sha256(value).hexdigest();dest=source_path(workspace,path)
    if not dest.exists() or sha(dest)!=current[name]:dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(value)
  for name in set(previous)-set(current):
@@ -76,7 +88,7 @@ def refresh(root):
   assert (root/'prefix'/(name+'.ready')).read_text()==digest,name
   assert sha(root/'downloads'/name)==digest,name
  for name,digest in sources.items():assert sha(source_path(workspace,name))==digest,'Source changed without sync: '+name
- native={'cxx':output(['c++','--version']),'platform':platform.platform(),'packages':PACKAGES,'script':sources['dev/scripts/native-deps.sh'],'cmake':{name:digest for name,digest in sources.items() if name.startswith('dev/cmake/') or name in {'backends/libtorrent/src/native/ice_ports.h','backends/libtorrent/src/native/ice_budget.h','backends/libtorrent/src/native/metadata_gate.h'}}}
+ native={'cxx':output(['c++','--version']),'platform':platform.platform(),'packages':PACKAGES,'script':sources['dev/scripts/native-deps.sh'],'cmake':{name:digest for name,digest in sources.items() if name.startswith('dev/cmake/') or name in NATIVE_INPUTS or name=='.gitmodules'}}
  flags={k:env[k] for k in ['CC','CXX','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS','CMAKE_PREFIX_PATH','OPENSSL_ROOT_DIR','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET'] if env.get(k)}
  if flags:native['flags']=flags
  addon={**native,'node_abi':output([str(root/'prefix/bin/node'),'-p','process.versions.modules'],env=env),'script':sources['dev/scripts/test-deps.sh']}

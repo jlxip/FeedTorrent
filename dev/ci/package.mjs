@@ -221,7 +221,7 @@ export async function packageRelease() {
     ).match(/^Version: (.+)$/m)?.[1],
     libtorrent_commit: command('git', [
       '-C',
-      'backends/libtorrent/vendor/libtorrent',
+      'lib/backends/libtorrent/vendor/libtorrent',
       'rev-parse',
       'HEAD',
     ]),
@@ -233,7 +233,7 @@ export async function packageRelease() {
   native.webtorrent = true;
   native.libdatachannel_commit = command('git', [
     '-C',
-    'backends/libtorrent/vendor/libtorrent/deps/libdatachannel',
+    'lib/backends/libtorrent/vendor/libtorrent/deps/libdatachannel',
     'rev-parse',
     'HEAD',
   ]);

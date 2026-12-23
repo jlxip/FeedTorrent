@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const run = (program, args) => execFileSync(program, args, { cwd: root, stdio: 'inherit' });
-if (process.argv[2] === '--assets-prepared') await readFile(resolve(root, 'web/dist/.ready'));
+if (process.argv[2] === '--assets-prepared') await readFile(resolve(root, 'app/ui/dist/.ready'));
 else run('sh', ['dev/scripts/web.sh']);
 run('cargo', [
   'build',
@@ -22,9 +22,9 @@ const out = resolve(root, 'dist/browser'),
   temp = resolve(root, '.tools/browser-build-' + process.pid);
 await mkdir(temp, { recursive: true });
 try {
-  await cp(resolve(root, 'web/dist'), temp, { recursive: true });
+  await cp(resolve(root, 'app/ui/dist'), temp, { recursive: true });
   await rm(resolve(temp, '.ready'), { force: true });
-  await cp(resolve(root, 'browser'), resolve(temp, 'browser'), {
+  await cp(resolve(root, 'app/browser'), resolve(temp, 'browser'), {
     recursive: true,
     filter: (path) => !path.includes('/wasm'),
   });
@@ -32,19 +32,19 @@ try {
     resolve(root, 'target/wasm32-unknown-unknown/release/feedtorrent_browser.wasm'),
     resolve(temp, 'browser/feedtorrent.wasm'),
   );
-  const source = await readFile(resolve(root, 'web/index.html'), 'utf8');
+  const source = await readFile(resolve(root, 'app/ui/index.html'), 'utf8');
   // Keep the early navigation listener and the reviewed transport as singletons.
   // The UI can be fetched while the Worker restores state, then evaluated on demand.
   const modules = { bundle: true, format: 'esm', platform: 'browser', target: 'es2022' };
   await build({
     ...modules,
-    entryPoints: [resolve(root, 'web/dist/main.js')],
+    entryPoints: [resolve(root, 'app/ui/dist/main.js')],
     external: ['./initial-post.js'],
     outfile: resolve(temp, 'main.js'),
   });
   await build({
     ...modules,
-    entryPoints: [resolve(root, 'browser/runtime.js')],
+    entryPoints: [resolve(root, 'app/browser/runtime.js')],
     external: ['./webtorrent.js'],
     outfile: resolve(temp, 'browser/runtime.js'),
   });
@@ -61,7 +61,9 @@ try {
       "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* http://[::1]:* ws://[::1]:*;",
     );
   await writeFile(resolve(temp, 'index.html'), html);
-  const manifest = JSON.parse(await readFile(resolve(root, 'browser/vendor/source.json'), 'utf8')),
+  const manifest = JSON.parse(
+      await readFile(resolve(root, 'app/browser/vendor/source.json'), 'utf8'),
+    ),
     sources = new Map();
   for (const entry of manifest.sources) {
     const path = resolve(root, 'dev/node_modules', entry.package, entry.module),
@@ -74,7 +76,7 @@ try {
       createHash('sha256').update(bytes).digest('hex') !== entry.upstream_sha256
     )
       throw Error('Review browser transport sources before upgrading ' + entry.package);
-    sources.set(path, resolve(root, 'browser/vendor', entry.local));
+    sources.set(path, resolve(root, 'app/browser/vendor', entry.local));
   }
   const injection = resolve(temp, 'browser/platform.js');
   await writeFile(
@@ -157,7 +159,7 @@ try {
   }
   for (const entry of manifest.sources)
     licenses.push(
-      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
+      `${entry.package}@${entry.version} (reviewed source)\n${await readFile(resolve(root, 'app/browser/vendor', entry.local.replace('.js', '-LICENSE.txt')), 'utf8')}`,
     );
   const cargo = JSON.parse(
     execFileSync(
@@ -194,7 +196,7 @@ try {
     licenses.push(text);
   }
   for (const file of ['BASECOAT-LICENSE.md', 'LUCIDE-LICENSE'])
-    licenses.push(file + '\n' + (await readFile(resolve(root, 'web/vendor', file), 'utf8')));
+    licenses.push(file + '\n' + (await readFile(resolve(root, 'app/ui/vendor', file), 'utf8')));
   await writeFile(resolve(temp, 'THIRD-PARTY-LICENSES.txt'), licenses.join('\n\n'));
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   const dirty = !!execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], {

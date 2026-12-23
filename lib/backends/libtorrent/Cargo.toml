@@ -15,4 +15,4 @@ feedtorrent-pubsub-udp = { path = "../pubsub-udp" }
 serde_json = "1"
 [[example]]
 name = "bep44-peer"
-path = "../../dev/fixtures/bep44-peer.rs"
+path = "../../../dev/fixtures/bep44-peer.rs"

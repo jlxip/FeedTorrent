@@ -1322,7 +1322,7 @@ async fn guard(State(app): State<Arc<App>>, request: Request<Body>, next: Next) 
 async fn index(State(app): State<Arc<App>>) -> Response {
     let mut response = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("../../web/dist/index.html"),
+        include_str!("../../ui/dist/index.html"),
     )
         .into_response();
     response.headers_mut().insert(
@@ -1570,121 +1570,112 @@ async fn command(
 }
 async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
     let (content_type, bytes): (&str, &[u8]) = match name.as_str() {
-        "peers.js" => ("text/javascript", include_bytes!("../../web/dist/peers.js")),
+        "peers.js" => ("text/javascript", include_bytes!("../../ui/dist/peers.js")),
         "creation.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/creation.js"),
+            include_bytes!("../../ui/dist/creation.js"),
         ),
         "actions.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/actions.js"),
+            include_bytes!("../../ui/dist/actions.js"),
         ),
         "file-imports.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/file-imports.js"),
+            include_bytes!("../../ui/dist/file-imports.js"),
         ),
         "storage.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/storage.js"),
+            include_bytes!("../../ui/dist/storage.js"),
         ),
         "updates.js" => (
             "text/javascript; charset=utf-8",
-            include_bytes!("../../web/dist/updates.js"),
+            include_bytes!("../../ui/dist/updates.js"),
         ),
         "capabilities.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/capabilities.js"),
+            include_bytes!("../../ui/dist/capabilities.js"),
         ),
         "initial-post.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/initial-post.js"),
+            include_bytes!("../../ui/dist/initial-post.js"),
         ),
         "services.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/services.js"),
+            include_bytes!("../../ui/dist/services.js"),
         ),
         "source-preview.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/source-preview.js"),
+            include_bytes!("../../ui/dist/source-preview.js"),
         ),
         "magnet-url.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/magnet-url.js"),
+            include_bytes!("../../ui/dist/magnet-url.js"),
         ),
-        "main.js" => ("text/javascript", include_bytes!("../../web/dist/main.js")),
+        "main.js" => ("text/javascript", include_bytes!("../../ui/dist/main.js")),
         "publisher.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/publisher.js"),
+            include_bytes!("../../ui/dist/publisher.js"),
         ),
         "publishing.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/publishing.js"),
+            include_bytes!("../../ui/dist/publishing.js"),
         ),
-        "images.js" => (
-            "text/javascript",
-            include_bytes!("../../web/dist/images.js"),
-        ),
+        "images.js" => ("text/javascript", include_bytes!("../../ui/dist/images.js")),
         "markdown.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/markdown.js"),
+            include_bytes!("../../ui/dist/markdown.js"),
         ),
         "organization.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/organization.js"),
+            include_bytes!("../../ui/dist/organization.js"),
         ),
-        "posts.js" => ("text/javascript", include_bytes!("../../web/dist/posts.js")),
+        "posts.js" => ("text/javascript", include_bytes!("../../ui/dist/posts.js")),
         "post-read.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/post-read.js"),
+            include_bytes!("../../ui/dist/post-read.js"),
         ),
         "post-version.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/post-version.js"),
+            include_bytes!("../../ui/dist/post-version.js"),
         ),
-        "news.js" => ("text/javascript", include_bytes!("../../web/dist/news.js")),
+        "news.js" => ("text/javascript", include_bytes!("../../ui/dist/news.js")),
         "library.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/library.js"),
+            include_bytes!("../../ui/dist/library.js"),
         ),
         "content.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/content.js"),
+            include_bytes!("../../ui/dist/content.js"),
         ),
-        "reader.js" => (
-            "text/javascript",
-            include_bytes!("../../web/dist/reader.js"),
-        ),
-        "types.js" => ("text/javascript", include_bytes!("../../web/dist/types.js")),
-        "app.css" => ("text/css", include_bytes!("../../web/dist/app.css")),
-        "basecoat.css" => ("text/css", include_bytes!("../../web/dist/basecoat.css")),
+        "reader.js" => ("text/javascript", include_bytes!("../../ui/dist/reader.js")),
+        "types.js" => ("text/javascript", include_bytes!("../../ui/dist/types.js")),
+        "app.css" => ("text/css", include_bytes!("../../ui/dist/app.css")),
+        "basecoat.css" => ("text/css", include_bytes!("../../ui/dist/basecoat.css")),
         "basecoat-runtime.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/basecoat-runtime.js"),
+            include_bytes!("../../ui/dist/basecoat-runtime.js"),
         ),
         "basecoat-tabs.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/basecoat-tabs.js"),
+            include_bytes!("../../ui/dist/basecoat-tabs.js"),
         ),
         "basecoat-dropdown-menu.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/basecoat-dropdown-menu.js"),
+            include_bytes!("../../ui/dist/basecoat-dropdown-menu.js"),
         ),
         "basecoat-sidebar.js" => (
             "text/javascript",
-            include_bytes!("../../web/dist/basecoat-sidebar.js"),
+            include_bytes!("../../ui/dist/basecoat-sidebar.js"),
         ),
-        "theme.js" => ("text/javascript", include_bytes!("../../web/dist/theme.js")),
-        "lucide.js" => (
-            "text/javascript",
-            include_bytes!("../../web/dist/lucide.js"),
-        ),
+        "theme.js" => ("text/javascript", include_bytes!("../../ui/dist/theme.js")),
+        "lucide.js" => ("text/javascript", include_bytes!("../../ui/dist/lucide.js")),
         "BASECOAT-LICENSE.md" => (
             "text/plain",
-            include_bytes!("../../web/vendor/BASECOAT-LICENSE.md"),
+            include_bytes!("../../ui/vendor/BASECOAT-LICENSE.md"),
         ),
         "LUCIDE-LICENSE" => (
             "text/plain",
-            include_bytes!("../../web/vendor/LUCIDE-LICENSE"),
+            include_bytes!("../../ui/vendor/LUCIDE-LICENSE"),
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };

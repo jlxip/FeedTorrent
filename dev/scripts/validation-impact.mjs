@@ -16,7 +16,7 @@ export const validationTooling = new Set([
 const domains = [
   {
     paths:
-      /^(?:keys\/src\/|app\/src\/(?:publishing\/|publishing_keys\.rs$)|core\/src\/(?:publishing|backup|restoration)\.rs$)/,
+      /^(?:lib\/keys\/src\/|app\/native\/src\/(?:publishing\/|publishing_keys\.rs$)|lib\/core\/src\/(?:publishing|backup|restoration)\.rs$)/,
     native: [
       'posts',
       'publishing',
@@ -30,7 +30,7 @@ const domains = [
     ],
   },
   {
-    paths: /^(?:app|core)\/src\/organization\.rs$/,
+    paths: /^(?:app\/native|lib\/core)\/src\/organization\.rs$/,
     native: [
       'posts',
       'publishing',
@@ -64,13 +64,13 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
       native.add(suite);
     } else if (uiSpec(path)) {
       uiFiles.add(path);
-    } else if (['web/services.ts', 'web/types.ts'].includes(path)) {
+    } else if (['app/ui/services.ts', 'app/ui/types.ts'].includes(path)) {
       return requireFull(`shared application contract: ${path}`);
-    } else if (/^web\/(?:[^/]+\.(?:ts|css|html|js)|vendor\/[^/]+\.(?:css|js))$/.test(path)) {
+    } else if (/^app\/ui\/(?:[^/]+\.(?:ts|css|html|js)|vendor\/[^/]+\.(?:css|js))$/.test(path)) {
       add('check-web', 'build', 'browser', 'test-build');
       uiAll = true;
-      if (path === 'web/index.html') native.add('dht-gateway');
-      if (path === 'web/post-version.ts') native.add('posts');
+      if (path === 'app/ui/index.html') native.add('dht-gateway');
+      if (path === 'app/ui/post-version.ts') native.add('posts');
     } else {
       const domain = domains.find((entry) => entry.paths.test(path));
       if (!domain) return requireFull(`unclassified change: ${path}`);

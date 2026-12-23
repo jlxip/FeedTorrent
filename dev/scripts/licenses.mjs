@@ -9,14 +9,14 @@ const output = (command, args) =>
 const notices = join(root, 'target/release/licenses');
 await mkdir(notices, { recursive: true });
 for (const name of ['BASECOAT-LICENSE.md', 'LUCIDE-LICENSE'])
-  await copyFile(join(root, 'web/vendor', name), join(notices, name));
+  await copyFile(join(root, 'app/ui/vendor', name), join(notices, name));
 await copyFile(
-  join(root, 'backends/libtorrent/vendor/libtorrent/LICENSE'),
+  join(root, 'lib/backends/libtorrent/vendor/libtorrent/LICENSE'),
   join(notices, 'LIBTORRENT-LICENSE'),
 );
 await copyFile(join(root, 'dev/licenses/Boost-LICENSE'), join(notices, 'BOOST-LICENSE'));
 await copyFile(
-  join(root, 'backends/libtorrent/vendor/libtorrent/deps/try_signal/LICENSE'),
+  join(root, 'lib/backends/libtorrent/vendor/libtorrent/deps/try_signal/LICENSE'),
   join(notices, 'TRY-SIGNAL-LICENSE'),
 );
 // Record the OpenSSL implementation selected by CMake.
@@ -47,47 +47,49 @@ if (!tlsLicense)
   throw Error('TLS license not found; set TLS_LICENSE_FILE to its installed license');
 await copyFile(tlsLicense, join(notices, 'OPENSSL-LICENSE'));
 const metadata = JSON.parse(output('cargo', ['metadata', '--locked', '--format-version', '1']));
-const geoip = JSON.parse(await readFile(join(root, 'app/data/dbip-country-lite.json'), 'utf8'));
+const geoip = JSON.parse(
+  await readFile(join(root, 'app/native/data/dbip-country-lite.json'), 'utf8'),
+);
 if (
   createHash('sha256')
-    .update(await readFile(join(root, 'app/data', geoip.file)))
+    .update(await readFile(join(root, 'app/native/data', geoip.file)))
     .digest('hex') !== geoip.sha256
 )
   throw Error('DB-IP database checksum mismatch');
 for (const name of ['DB-IP-NOTICE', 'CC-BY-4.0.txt', 'dbip-country-lite.json'])
-  await copyFile(join(root, 'app/data', name), join(notices, name));
+  await copyFile(join(root, 'app/native/data', name), join(notices, name));
 const nativeSources = [
   [
     'libtorrent',
-    'backends/libtorrent/vendor/libtorrent',
+    'lib/backends/libtorrent/vendor/libtorrent',
     'LICENSE',
     'BSD-3-Clause',
     'https://github.com/arvidn/libtorrent',
   ],
   [
     'libdatachannel',
-    'backends/libtorrent/vendor/libtorrent/deps/libdatachannel',
+    'lib/backends/libtorrent/vendor/libtorrent/deps/libdatachannel',
     'LICENSE',
     'MPL-2.0',
     'https://github.com/paullouisageneau/libdatachannel',
   ],
   [
     'libjuice',
-    'backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/libjuice',
+    'lib/backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/libjuice',
     'LICENSE',
     'MPL-2.0',
     'https://github.com/paullouisageneau/libjuice',
   ],
   [
     'usrsctp',
-    'backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/usrsctp',
+    'lib/backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/usrsctp',
     'LICENSE.md',
     'BSD-3-Clause',
     'https://github.com/sctplab/usrsctp',
   ],
   [
     'plog',
-    'backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/plog',
+    'lib/backends/libtorrent/vendor/libtorrent/deps/libdatachannel/deps/plog',
     'LICENSE',
     'MIT',
     'https://github.com/SergiusTheBest/plog',

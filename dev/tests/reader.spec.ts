@@ -850,11 +850,21 @@ test('the primary reader state follows resolution, approval and the live transfe
     await expect(primary).toHaveText('Awaiting approval');
     await expect(warning).toHaveText('Tracker unavailable');
     await expect(approve).toBeEnabled();
-    await approve.click();
+    // Deliver live progress while the approval refresh still holds the old snapshot.
+    await page.route(
+      '**/api/snapshot',
+      async (route) => {
+        const previous = structuredClone(x.snapshot);
+        Object.assign(transfer, { state: 'Downloading', progress: 0.34, held: false });
+        await x.publish();
+        await route.fulfill({ json: previous });
+      },
+      { times: 1 },
+    );
+    await Promise.all([page.waitForResponse('**/api/snapshot'), approve.click()]);
+    await expect(page.locator('#post-toggle')).toBeEnabled();
     expect(x.commands.at(-1)).toMatchObject({ type: 'approve_transfer', id: catalog.id });
 
-    Object.assign(transfer, { state: 'Downloading', progress: 0.34, held: false });
-    await x.publish();
     await expect(primary).toHaveText('Downloading');
     await expect(reader.locator('.content-totals')).toContainText('34%');
     await expect(reader.getByRole('progressbar')).toBeVisible();

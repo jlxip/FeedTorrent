@@ -10,8 +10,8 @@ import {
   verifyCatalogItem,
   metadataInfoHash,
   verifyCatalogSource,
-} from '../../client/protocol.js';
-import { createClient } from '../../client/worker.js';
+} from '../../lib/client/protocol.js';
+import { createClient } from '../../lib/client/worker.js';
 const privateKey = createPrivateKey({
   key: Buffer.concat([
     Buffer.from('302e020100300506032b657004220420', 'hex'),

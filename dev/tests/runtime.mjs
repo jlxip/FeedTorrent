@@ -83,15 +83,14 @@ export function sourceHash(directory = '.') {
             'downloads',
             'user',
           ].includes(d.name) ||
-          p === 'backends/libtorrent/vendor'
+          p === 'lib/backends/libtorrent/vendor'
         )
           continue;
         if (d.isDirectory()) walk(p);
         else if (d.isFile()) files.push(p);
       }
     }
-    for (const name of ['app', 'bep', 'posts', 'backends', 'dev', 'web'])
-      if (existsSync(join(base, name))) walk(name);
+    for (const name of ['app', 'lib', 'dev']) if (existsSync(join(base, name))) walk(name);
     for (const name of [
       'Makefile',
       'Cargo.toml',
@@ -99,6 +98,7 @@ export function sourceHash(directory = '.') {
       'rust-toolchain.toml',
       '.gitignore',
       '.gitmodules',
+      '.prettierrc.json',
       'README.md',
     ])
       if (existsSync(join(base, name))) files.push(name);

@@ -10,8 +10,8 @@ try {
   await writeFile(
     join(root, 'Cargo.toml'),
     `[package]\nname="posts-consumer"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[dependencies]\nfeedtorrent-posts={path=${JSON.stringify(
-      resolve('posts'),
-    )}}\nfeedtorrent-bep={path=${JSON.stringify(resolve('bep'))}}\n`,
+      resolve('lib/posts'),
+    )}}\nfeedtorrent-bep={path=${JSON.stringify(resolve('lib/bep'))}}\n`,
   );
   await writeFile(
     join(root, 'src/main.rs'),

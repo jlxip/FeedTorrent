@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import bencode from 'bencode';
-import { WindowTorrentPort } from '../../client/port.js';
-import { metadataInfoHash } from '../../client/protocol.js';
+import { WindowTorrentPort } from '../../lib/client/port.js';
+import { metadataInfoHash } from '../../lib/client/protocol.js';
 const metadata = (name) =>
   new Uint8Array(
     bencode.encode({ info: { name, length: 1, 'piece length': 16384, pieces: Buffer.alloc(20) } }),

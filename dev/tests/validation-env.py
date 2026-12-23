@@ -17,11 +17,11 @@ class EnvironmentTests(unittest.TestCase):
  def sync(self,files):
   with patch.object(module,'refresh'),contextlib.redirect_stdout(io.StringIO()):module.sync(self.root,self.archive(files))
  def test_sync_preserves_unchanged_and_unowned_files(self):
-  self.sync({'Makefile':'one','web/main.ts':'a'});stamp=(self.workspace/'Makefile').stat().st_mtime_ns
-  (self.workspace/'shared-cache').write_text('keep');self.sync({'Makefile':'one','web/next.ts':'b'})
-  self.assertEqual((self.workspace/'Makefile').stat().st_mtime_ns,stamp);self.assertFalse((self.workspace/'web/main.ts').exists());self.assertEqual((self.workspace/'shared-cache').read_text(),'keep')
+  self.sync({'Makefile':'one','app/ui/main.ts':'a'});stamp=(self.workspace/'Makefile').stat().st_mtime_ns
+  (self.workspace/'shared-cache').write_text('keep');self.sync({'Makefile':'one','app/ui/next.ts':'b'})
+  self.assertEqual((self.workspace/'Makefile').stat().st_mtime_ns,stamp);self.assertFalse((self.workspace/'app/ui/main.ts').exists());self.assertEqual((self.workspace/'shared-cache').read_text(),'keep')
  def test_unsafe_archive_is_rejected(self):
-  for name in ['../escape','/absolute','.git/config','.tools/native/file','backends/libtorrent/vendor/x']:
+  for name in ['../escape','/absolute','.git/config','.tools/native/file','lib/backends/libtorrent/vendor/x',str(module.PREVIOUS_VENDOR/'x')]:
    with self.subTest(name=name),patch.object(module,'refresh'),self.assertRaises(RuntimeError):module.sync(self.root,self.archive({name:'bad'}))
   self.assertFalse((self.root.parent/'escape').exists())
  def test_previous_manifest_cannot_remove_unowned_files(self):
@@ -48,6 +48,10 @@ class EnvironmentTests(unittest.TestCase):
    for rel in paths:p=self.workspace/rel;p.mkdir(parents=True,exist_ok=True);(p/'cached').write_text('cache')
   with patch.object(module,'PACKAGES',{'deps.tgz':digest}),patch.object(module,'output',side_effect=output):
    module.refresh(self.root);seed();module.refresh(self.root);self.assertTrue(all((self.workspace/p/'cached').exists() for p in paths))
+   for path in ['ice_budget.h','websocket_tracker_connection.cpp','include/libtorrent/aux_/rtc_offer_admission.hpp']:
+    name='lib/backends/libtorrent/src/native/'+path;files[name]='changed'
+    p=self.workspace/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(files[name]);record()
+    module.refresh(self.root);self.assertFalse((self.workspace/'.tools/native').exists());seed()
    versions['abi']='2';module.refresh(self.root);self.assertTrue((self.workspace/'target/cached').exists());self.assertFalse((self.workspace/'.tools/node-datachannel').exists())
    seed();versions['cxx']='compiler-b';module.refresh(self.root);self.assertFalse((self.workspace/'target').exists());self.assertFalse((self.workspace/'.tools/native').exists())
    seed();versions['build']='tools-b';module.refresh(self.root);self.assertFalse((self.workspace/'target').exists());self.assertFalse((self.workspace/'.tools/node-datachannel').exists())
@@ -60,9 +64,14 @@ class EnvironmentTests(unittest.TestCase):
  def test_verified_cache_reuse_requires_no_network(self):
   archive=self.root/'downloads/deps.tgz';archive.parent.mkdir();archive.write_bytes(b'package');digest=module.sha(archive)
   prefix=self.root/'prefix';prefix.mkdir();(prefix/'deps.tgz.ready').write_text(digest)
-  (self.workspace/'backends/libtorrent/vendor/libtorrent/.git').mkdir(parents=True)
+  (self.workspace/module.PREVIOUS_VENDOR/'.git').mkdir(parents=True)
+  (self.workspace/module.PREVIOUS_VENDOR/'keep').write_text('clean checkout')
   with patch.object(module,'PACKAGES',{'deps.tgz':digest}),patch.object(module.platform,'system',return_value='OpenBSD'),patch.object(module.platform,'release',return_value='8.0'),patch.object(module.platform,'machine',return_value='amd64'),patch.object(module.urllib.request,'urlopen',side_effect=AssertionError('unexpected network')),patch.object(module,'output',return_value=module.PIN),patch.object(module.subprocess,'run'):
    module.prepare(self.root)
+   module.prepare(self.root)
+   self.assertEqual((self.workspace/'lib/backends/libtorrent/vendor/libtorrent/keep').read_text(),'clean checkout')
+   self.assertFalse((self.workspace/module.PREVIOUS_VENDOR).exists())
+   self.assertFalse(any('clone' in call.args[0] for call in module.subprocess.run.call_args_list))
  def test_unowned_directory_is_not_adopted(self):
   sentinel=self.root/'user-file';sentinel.write_text('keep');r=subprocess.run([sys.executable,'dev/scripts/openbsd-validation.py','--root',str(self.root),'status'],capture_output=True)
   self.assertNotEqual(r.returncode,0);self.assertEqual(sentinel.read_text(),'keep');self.assertFalse((self.root/'OWNER').exists())

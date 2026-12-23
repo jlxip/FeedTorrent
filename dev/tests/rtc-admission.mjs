@@ -9,7 +9,7 @@ execFileSync(
     '-Wall',
     '-Wextra',
     '-Werror',
-    '-I' + resolve('backends/libtorrent/src/native/include'),
+    '-I' + resolve('lib/backends/libtorrent/src/native/include'),
     'dev/tests/rtc-admission.cpp',
     '-o',
     binary,
