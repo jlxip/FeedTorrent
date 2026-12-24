@@ -1,7 +1,8 @@
-import { runRoot } from './runtime.mjs';
+import { runRoot, testedBinary } from './runtime.mjs';
+import { stopWindows } from './windows-stop.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname } from 'node:path';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import WebTorrent from 'webtorrent';
@@ -31,13 +32,17 @@ export async function temporary() {
   return mkdtemp(join(runRoot, 'data/native-'));
 }
 export async function startApp(root, extra = [], options = {}) {
+  const binary = resolve(options.binary || testedBinary);
   await mkdir(root, { recursive: true });
   if (!options.freshStart) {
     // Ordinary fixtures model an existing empty installation; first-run cases opt in.
     const state = extra.includes('--data-dir')
       ? extra[extra.indexOf('--data-dir') + 1]
       : options.defaultData
-        ? resolve(options.cwd || process.cwd(), 'user')
+        ? resolve(
+            process.platform === 'win32' ? dirname(binary) : options.cwd || process.cwd(),
+            'user',
+          )
         : join(root, 'state');
     await mkdir(state, { recursive: true });
     try {
@@ -79,9 +84,6 @@ export async function startApp(root, extra = [], options = {}) {
     defaults.splice(defaults.indexOf('--download-dir'), 2);
   if (options.defaultData && defaults.includes('--data-dir'))
     defaults.splice(defaults.indexOf('--data-dir'), 2);
-  const binary = resolve(
-    options.binary || process.env.FEEDTORRENT_TEST_BINARY || 'target/release/feedtorrent',
-  );
   const args = [...defaults, ...extra];
   const limits = options.descriptorLimits;
   // Apply limits immediately before exec: Node/libuv raises its own soft limit
@@ -91,7 +93,14 @@ export async function startApp(root, extra = [], options = {}) {
   const child = spawn(
     limits ? 'python3' : binary,
     limits ? ['-c', launcher, String(limits.soft), String(limits.hard), binary, ...args] : args,
-    { stdio: ['ignore', 'pipe', 'pipe'], cwd: options.cwd, env: options.env },
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: options.cwd,
+      env:
+        process.platform === 'win32' && options.isolated === false
+          ? { ...(options.env ?? process.env), FEEDTORRENT_TEST_QUIT: '1' }
+          : options.env,
+    },
   );
   let logs = '';
   child.stdout.on('data', (b) => {
@@ -149,7 +158,17 @@ export async function stopApp(child, logs) {
   // A signal leaves exitCode null even after the only exit event has fired.
   if (child.exitCode === null && child.signalCode === null) {
     const end = once(child, 'exit');
-    child.kill('SIGTERM');
+    if (process.platform === 'win32') {
+      try {
+        await stopWindows(child.pid);
+      } catch (error) {
+        if (child.exitCode === null) {
+          child.kill('SIGKILL');
+          await end;
+          throw error;
+        }
+      }
+    } else child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     try {
       await end;

@@ -26,6 +26,7 @@ export class UpdatesUI {
   private view: View | null = null;
   private error = '';
   private starting = false;
+  private unconfirmed = false;
   private poll: Promise<void> | null = null;
   private frozen = new Map<HTMLElement, boolean>();
   constructor(private flush: () => Promise<void>) {
@@ -46,11 +47,12 @@ export class UpdatesUI {
         .catch(() => {});
   }
   receive(value: View) {
+    if (this.unconfirmed) return;
     this.view = value;
+    if (value.phase === 'restarting' || value.phase === 'preparing') this.freeze();
     if (active(value) && value.operation && !this.poll) {
       // Reconnect to this operation and program version, never merely a
       // listener that happened to claim the old HTTP port.
-      if (value.phase === 'restarting' || value.phase === 'preparing') this.freeze();
       this.poll = this.reconnect(value);
     }
     if (value.phase === 'idle' && !this.starting && !this.poll) this.thaw();
@@ -70,7 +72,7 @@ export class UpdatesUI {
   }
   private async install() {
     const offer = this.view?.offer;
-    if (!offer || this.starting) return;
+    if (!offer || this.starting || this.poll || this.unconfirmed) return;
     this.starting = true;
     this.error = '';
     this.freeze();
@@ -80,7 +82,12 @@ export class UpdatesUI {
       // Keep in-memory drafts until every save and the install request succeed.
       const accepted = await call({ action: 'install', offer: offer.id });
       if (this.view && !this.poll)
-        this.poll = this.reconnect({ ...this.view, operation: accepted.operation, offer });
+        this.poll = this.reconnect({
+          ...this.view,
+          operation: accepted.operation,
+          recovery: accepted.recovery || '',
+          offer,
+        });
       for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[open]'))
         dialog.close();
     } catch (e) {
@@ -93,6 +100,7 @@ export class UpdatesUI {
   }
   private async reconnect(previous: View) {
     let deadline = Infinity,
+      recovery = previous.recovery,
       detail = '';
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 500));
@@ -102,6 +110,7 @@ export class UpdatesUI {
           AbortSignal.timeout(3000),
         );
         if (next.instance === previous.instance) {
+          if (next.operation === previous.operation && next.recovery) recovery = next.recovery;
           this.receive(next);
           if (!active(next) && next.operation === previous.operation) {
             this.poll = null;
@@ -109,20 +118,29 @@ export class UpdatesUI {
             this.draw();
             return;
           }
-          if (next.phase === 'restarting' && deadline === Infinity) deadline = Date.now() + 90000;
+          // A transient disconnect during a long publication must not start
+          // the restart timeout while the same operation is still progressing.
+          if (next.phase !== 'restarting' && next.operation === previous.operation) {
+            deadline = Infinity;
+            detail = '';
+          } else if (deadline === Infinity) deadline = Date.now() + 90000;
           continue;
         }
         if (next.completed?.operation !== previous.operation) {
+          if (deadline === Infinity) deadline = Date.now() + 90000;
           detail = 'A different FeedTorrent instance answered on this port.';
           continue;
         }
+        if (deadline === Infinity) deadline = Date.now() + 90000;
         if (
+          next.completed.version.replace(/^v/, '') === previous.offer?.version.replace(/^v/, '') &&
           next.current.replace(/^v/, '') === previous.offer?.version.replace(/^v/, '') &&
           next.completed.status === 'installed'
         ) {
           location.reload();
           return;
         }
+        detail = 'FeedTorrent could not confirm the requested version.';
         if (next.completed.status === 'recovered') {
           this.view = next;
           this.error = 'The update failed. FeedTorrent restored the previous executable.';
@@ -135,13 +153,28 @@ export class UpdatesUI {
         if (deadline === Infinity) deadline = Date.now() + 90000;
       }
     }
+    // Never submit an old offer or draft to an unconfirmed listener.
+    this.unconfirmed = true;
+    this.poll = null;
+    this.freeze();
     this.error = detail || 'FeedTorrent did not reconnect. Restart it manually.';
-    if (previous.recovery) this.error += ` Previous executable: ${previous.recovery}`;
+    if (recovery)
+      this.error +=
+        ' Previous executable: ' + recovery + '. Check profile compatibility before using it.';
     this.draw();
   }
   private draw() {
     const v = this.view;
     if (!v) return;
+    if (this.unconfirmed) {
+      $('application-update').hidden = false;
+      $('application-update-title').textContent = 'Update not confirmed';
+      for (const id of ['status', 'progress', 'install', 'cancel'])
+        $('application-update-' + id).hidden = true;
+      $('application-update-error').textContent = this.error;
+      $('application-update-error').hidden = false;
+      return;
+    }
     const busy = active(v) || this.starting;
     $('application-version-current').textContent = `FeedTorrent ${v.current}`;
     const checked = v.last_check

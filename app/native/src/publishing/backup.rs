@@ -5,10 +5,7 @@ use feedtorrent_posts::publishing::{Entry, SourceFile, StoredMetainfo};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::io::Cursor;
-use std::{
-    io::{self, Seek},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-};
+use std::io::{self, Seek};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 mod export;
@@ -42,7 +39,7 @@ impl Drop for Scratch {
 }
 fn scratch(dir: &Path) -> Result<Scratch> {
     let path = dir.join(format!(".restore-{}", nonce()?));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    platform_fs::private_dir(&path)?;
     Ok(Scratch(path))
 }
 
@@ -53,11 +50,7 @@ fn nonce() -> Result<String> {
 }
 
 fn create(path: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?)
+    Ok(platform_fs::private_file(path)?)
 }
 
 fn digest_name(name: &str) -> bool {

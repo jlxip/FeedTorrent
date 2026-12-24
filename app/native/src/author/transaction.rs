@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::DirBuilderExt;
 
 const JOURNAL: &str = ".author-transaction";
 const PLAN: &str = "undo.json";
@@ -20,7 +19,10 @@ fn path(dir: &Path, relative: &Path) -> Result<PathBuf> {
             bail!("Invalid author transaction path");
         };
         result.push(name);
-        if fs::symlink_metadata(&result).is_ok_and(|m| m.is_symlink()) {
+        if fs::symlink_metadata(&result).is_ok_and(|m| {
+            platform_fs::is_link(&m)
+                || (m.is_file() && !platform_fs::single_link(&result, &m).unwrap_or(false))
+        }) {
             bail!("Unsafe author path: {}", result.display());
         }
     }
@@ -29,15 +31,12 @@ fn path(dir: &Path, relative: &Path) -> Result<PathBuf> {
 
 pub(super) fn folder(dir: &Path, target: &Path) -> Result<()> {
     path(dir, target.strip_prefix(dir)?)?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(target)?;
+    platform_fs::private_dir_all(target)?;
     Ok(())
 }
 
 pub(super) fn sync(path: &Path) -> Result<()> {
-    File::open(path)?.sync_all()?;
+    platform_fs::sync_dir(path)?;
     Ok(())
 }
 
@@ -82,7 +81,12 @@ fn validate_journal(journal: &Path) -> Result<()> {
                             .strip_prefix("tmp-")
                             .is_some_and(|n| n.parse::<u64>().is_ok())
             });
-        if !known || !entry.file_type()?.is_file() {
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !known
+            || !metadata.is_file()
+            || platform_fs::is_link(&metadata)
+            || !platform_fs::single_link(&entry.path(), &metadata)?
+        {
             bail!("Unrecognized author transaction file; data preserved")
         }
     }
@@ -106,7 +110,7 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
                     bail!("Ambiguous draft binding; files preserved")
                 }
                 if to.try_exists()? {
-                    fs::rename(&to, &from)?;
+                    platform_fs::move_new(&to, &from)?;
                     sync(from.parent().unwrap())?;
                     sync(to.parent().unwrap())?;
                 }
@@ -115,7 +119,7 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
             let previous = journal.join(format!("{index}.previous"));
             if step.previous {
                 if previous.try_exists()? {
-                    fs::rename(previous, &target)?;
+                    platform_fs::replace(&previous, &target)?;
                 }
             } else if !step.remove && target.try_exists()? {
                 fs::remove_file(&target)?;
@@ -177,7 +181,7 @@ impl<'a> Transaction<'a> {
             folder(self.dir, file.parent().unwrap())?;
         }
         if self.undo.is_empty() {
-            fs::DirBuilder::new().mode(0o700).create(&self.journal)?;
+            platform_fs::private_dir(&self.journal)?;
             sync(self.dir)?;
         }
         if let Some(bytes) = &data {
@@ -217,7 +221,7 @@ impl<'a> Transaction<'a> {
         let target = checked_target(self.dir, &step.target)?;
         if let Some(token) = &step.binding {
             let (from, to) = binding_paths(self.dir, token, &step.target)?;
-            fs::rename(&from, &to)?;
+            platform_fs::move_new(&from, &to)?;
             sync(from.parent().unwrap())?;
             sync(to.parent().unwrap())?;
             return Ok(());
@@ -225,7 +229,7 @@ impl<'a> Transaction<'a> {
         if step.previous {
             let old = self.journal.join(format!("{index}.previous"));
             if step.remove {
-                fs::rename(&target, old)?;
+                platform_fs::move_new(&target, &old)?;
                 sync(&self.journal)?;
             } else {
                 // Readers must see either the old or the new manifest.
@@ -233,7 +237,7 @@ impl<'a> Transaction<'a> {
             }
         }
         if !step.remove {
-            fs::rename(self.journal.join(format!("{index}.new")), &target)?;
+            platform_fs::replace(&self.journal.join(format!("{index}.new")), &target)?;
         }
         sync(target.parent().unwrap())?;
         Ok(())
@@ -268,8 +272,10 @@ impl<'a> Transaction<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::fs::hard_link as link;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link;
 
     struct Directory(PathBuf);
     impl Directory {
@@ -300,7 +306,7 @@ mod tests {
             folder(dir, &original).unwrap();
             let input = original.join("payload");
             fs::write(&input, b"unchanged").unwrap();
-            let inode = fs::metadata(&input).unwrap().ino();
+            let inode = platform_fs::identity(&File::open(&input).unwrap()).unwrap();
             let draft = original.with_file_name("draft.json");
             let index = dir.join("author.json");
             publishing::save(&draft, b"draft").unwrap();
@@ -338,20 +344,23 @@ mod tests {
             } else {
                 input
             };
-            assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+            assert_eq!(
+                platform_fs::identity(&File::open(&kept).unwrap()).unwrap(),
+                inode
+            );
             assert_eq!(fs::read(kept).unwrap(), b"unchanged");
             assert!(!tx.journal.exists());
         }
     }
 
     #[test]
-    fn bad_journal_or_symlink_never_removes_an_unrelated_file() {
+    fn bad_journal_or_link_never_removes_an_unrelated_file() {
         let root = Directory::new();
         let dir = &root.0;
         let outside = dir.join("outside");
         fs::write(&outside, b"keep").unwrap();
         let mut tx = Transaction::new(dir).unwrap();
-        symlink(&outside, dir.join("author.json")).unwrap();
+        link(&outside, dir.join("author.json")).unwrap();
         assert!(tx.write(dir.join("author.json"), &1).is_err());
         let journal = dir.join(JOURNAL);
         fs::create_dir(&journal).unwrap();
@@ -359,7 +368,7 @@ mod tests {
         assert!(recover(dir).is_err());
         assert_eq!(fs::read(journal.join("mine")).unwrap(), b"private");
         fs::remove_file(journal.join("mine")).unwrap();
-        symlink(&outside, journal.join(PLAN)).unwrap();
+        link(&outside, journal.join(PLAN)).unwrap();
         assert!(recover(dir).is_err());
         assert_eq!(fs::read(outside).unwrap(), b"keep");
     }

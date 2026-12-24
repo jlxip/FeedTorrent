@@ -1,11 +1,15 @@
 use super::*;
 use moves::{Movement, Plan};
-use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Layout {
     pub profile: PathBuf,
+    // Only the default sibling travels with a portable installation. It may
+    // have become a previous location after the user chose another drive.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable: Option<PathBuf>,
     pub current: PathBuf,
     pub previous: BTreeSet<PathBuf>,
     pub pending_move: bool,
@@ -14,15 +18,12 @@ pub(crate) struct Layout {
 }
 
 #[derive(Default)]
-pub(crate) struct Locks(BTreeMap<PathBuf, File>);
+pub(crate) struct Locks(BTreeMap<PathBuf, platform_fs::DirectoryLock>);
 impl Locks {
     // A disconnected location can return while another profile has it
     // locked. Compare the open directory with the path before sidecar writes.
     pub fn holds(&self, root: &Path) -> bool {
-        self.0.get(root).is_some_and(|lock| {
-            matches!((lock.metadata(), fs::symlink_metadata(root)), (Ok(a), Ok(b))
-                if b.is_dir() && a.ino() == b.ino() && a.dev() == b.dev())
-        })
+        self.0.get(root).is_some_and(|lock| lock.holds(root))
     }
 
     pub fn acquire(&mut self, root: &Path) -> Result<()> {
@@ -36,12 +37,11 @@ impl Locks {
             }
             bail!("Torrent directory was replaced; restart to reopen it")
         }
-        let lock = File::open(&path)?;
-        if !lock.metadata()?.is_dir() {
-            bail!("Not a torrent directory")
-        }
-        lock.try_lock()
+        let lock = platform_fs::DirectoryLock::acquire(&path)
             .with_context(|| format!("Torrent directory already in use: {}", path.display()))?;
+        if !lock.holds(&path) {
+            bail!("Torrent directory was replaced; restart to reopen it")
+        }
         self.0.insert(path, lock);
         Ok(())
     }
@@ -60,6 +60,12 @@ impl Locks {
 }
 
 pub(crate) fn check_root(dir: &Path, root: &Path) -> Result<()> {
+    platform_fs::validate_path(root)?;
+    #[cfg(windows)]
+    let (dir, root) = (
+        &platform_fs::comparison_key(dir),
+        &platform_fs::comparison_key(root),
+    );
     // A future migration may retire previous/ and the transaction folders.
     // Preserve custom roots such as the historical user/downloads path.
     let reserved = [
@@ -144,7 +150,9 @@ pub(crate) fn root_for(dir: &Path, id: &str) -> Result<PathBuf> {
         }
     }
     for root in roots(&store) {
-        if root.join(id).try_exists()? || root.join(format!("{id}.source")).try_exists()? {
+        if platform_fs::location_exists(&root.join(id))?
+            || platform_fs::location_exists(&root.join(format!("{id}.source")))?
+        {
             if found.is_some() {
                 bail!("Torrent {id} exists in multiple locations; review the copies first")
             }
@@ -211,12 +219,13 @@ pub(crate) fn resume(dir: &Path, locks: &mut Locks) -> Result<()> {
     if !path.try_exists()? {
         return moves::finish(dir);
     }
-    let change: Relocation = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
+    let change: Relocation =
+        serde_json::from_reader(BufReader::new(platform_fs::read_file(&path)?))?;
     if change.version != 1
         || change.candidate.version != 5
         || change.candidate.layout.profile != dir
     {
-        bail!("Unsupported or displaced storage change; data preserved")
+        bail!("Unsupported or displaced storage change. Return the profile to its original location and reconnect both drives to resume. Data preserved.")
     }
     for m in &change.moves {
         locks.acquire(&m.from)?;
@@ -232,7 +241,7 @@ impl Relocation {
         crate::migration::record_moves(dir, &self.moves)?;
         write_registry(dir, &self.candidate)?;
         fs::remove_file(dir.join(CHANGE))?;
-        File::open(dir)?.sync_all()?;
+        platform_fs::sync_dir(dir)?;
         moves::finish(dir)
     }
 }
@@ -241,7 +250,15 @@ impl Engine {
     pub(crate) fn storage_list(&mut self) -> Result<serde_json::Value> {
         self.locks.open(&self.store)?;
         let locations = roots(&self.store);
-        let unavailable = locations.iter().filter(|p| !p.is_dir()).collect::<Vec<_>>();
+        let unavailable = locations
+            .iter()
+            .filter(|p| !p.is_dir())
+            .map(|p| platform_fs::display_path(p))
+            .collect::<Vec<_>>();
+        let locations = locations
+            .iter()
+            .map(|p| platform_fs::display_path(p))
+            .collect::<Vec<_>>();
         let orphans = self.orphan_list()?;
         Ok(
             serde_json::json!({"locations":locations,"unavailable":unavailable,"pending_move":self.store.layout.pending_move,"orphans":orphans}),
@@ -252,6 +269,7 @@ impl Engine {
         if path.as_os_str().is_empty() {
             bail!("Torrent folder cannot be empty")
         }
+        platform_fs::validate_path(path)?;
         let target = std::path::absolute(path)?;
         check_root(&self.dir, &target)?;
         moves::plan(&roots(&self.store), path)
@@ -311,6 +329,10 @@ impl Engine {
             })
             .collect();
         candidate.layout.previous.clear();
+        #[cfg(windows)]
+        if candidate.layout.portable.as_ref() != Some(&root) {
+            candidate.layout.portable = None;
+        }
         rebase(&mut candidate, &plan.transfers);
         let change = Relocation {
             version: 1,

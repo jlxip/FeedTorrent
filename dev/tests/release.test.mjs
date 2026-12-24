@@ -22,12 +22,15 @@ async function scenario(tag, options = {}) {
       `#!${process.execPath}\nconst fs=require('node:fs'),c=require('node:crypto');for(const name of process.argv.slice(2).filter(a=>!a.startsWith('-'))){const [hash,file]=fs.readFileSync(name,'utf8').trim().split(/\\s+/);if(c.createHash('sha256').update(fs.readFileSync(file)).digest('hex')!==hash)process.exit(1)}\n`,
       { mode: 0o755 },
     );
-    for (const target of ['macos-arm64', 'linux-amd64', 'openbsd-8.0-amd64', 'web'].slice(
-      0,
-      options.missing ? 2 : options.missingWeb ? 3 : 4,
-    )) {
-      const file = `feedtorrent-${tag}-${target}.tar.gz`,
-        bytes = Buffer.from(target);
+    const targets = ['macos-arm64', 'linux-amd64', 'openbsd-8.0-amd64', 'web', 'windows-amd64'];
+    for (const target of targets) {
+      const windows = target === 'windows-amd64';
+      if (options.missing && target === 'linux-amd64') continue;
+      if (options.missingWeb && target === 'web') continue;
+      if (options.missingWindows && windows) continue;
+      const extension = windows ? '.zip' : '.tar.gz';
+      const file = `feedtorrent-${tag}-${target}${extension}`;
+      const bytes = Buffer.from(target);
       await writeFile(join(root, file), bytes);
       await writeFile(
         join(root, file + '.sha256'),
@@ -35,6 +38,15 @@ async function scenario(tag, options = {}) {
       );
     }
     if (options.missingWebChecksum) await rm(join(root, `feedtorrent-${tag}-web.tar.gz.sha256`));
+    const zip = join(root, `feedtorrent-${tag}-windows-amd64.zip`);
+    if (options.missingZipChecksum) await rm(zip + '.sha256');
+    if (options.corruptZip) await writeFile(zip, 'modified');
+    if (options.extraZip) await writeFile(join(root, 'candidate.zip'), 'unverified');
+    if (options.reusedChecksum)
+      await writeFile(
+        zip + '.sha256',
+        await readFile(join(root, `feedtorrent-${tag}-web.tar.gz.sha256`)),
+      );
     let code = 0;
     try {
       execFileSync('sh', [script], {
@@ -74,7 +86,11 @@ test('complete stable and prerelease payloads publish only after upload', async 
     const upload = calls.find((a) => a[1] === 'upload');
     assert(upload.includes(`feedtorrent-${tag}-web.tar.gz`));
     assert(upload.includes(`feedtorrent-${tag}-web.tar.gz.sha256`));
-    assert.equal(upload.filter((a) => a.endsWith('.tar.gz') || a.endsWith('.sha256')).length, 8);
+    assert(upload.includes(`feedtorrent-${tag}-windows-amd64.zip`));
+    assert(upload.includes(`feedtorrent-${tag}-windows-amd64.zip.sha256`));
+    assert.equal(upload.filter((a) => a.endsWith('.tar.gz')).length, 4);
+    assert.equal(upload.filter((a) => a.endsWith('.zip')).length, 1);
+    assert.equal(upload.filter((a) => a.endsWith('.sha256')).length, 5);
   }
 });
 test('incomplete or corrupted payloads never contact GitHub', async () => {
@@ -82,6 +98,11 @@ test('incomplete or corrupted payloads never contact GitHub', async () => {
     { missing: true },
     { missingWeb: true },
     { missingWebChecksum: true },
+    { missingWindows: true },
+    { missingZipChecksum: true },
+    { corruptZip: true },
+    { extraZip: true },
+    { reusedChecksum: true },
     { corrupt: true },
   ]) {
     const { code, calls } = await scenario('v1.0.0', options);

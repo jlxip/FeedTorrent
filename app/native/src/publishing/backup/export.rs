@@ -141,10 +141,8 @@ impl Writer {
         }
         self.bytes(format!("catalogs/{hash}/source"), &pack.metainfo)?;
         for (i, (_, source)) in pack.files.iter().enumerate() {
-            if !fs::symlink_metadata(source)?.is_file() {
-                bail!("Unsafe catalog file: {}", source.display());
-            }
-            let mut input = File::open(source)?;
+            let mut input = platform_fs::read_file(source)
+                .with_context(|| format!("Unsafe catalog file: {}", source.display()))?;
             let length = input.metadata()?.len();
             self.start(format!("catalogs/{hash}/file-{i}"), length)?;
             if io::copy(&mut input, &mut self.zip)? != length {

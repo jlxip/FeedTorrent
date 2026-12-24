@@ -625,6 +625,7 @@ dependencies = [
  "tar",
  "tokio",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]
@@ -703,6 +704,7 @@ dependencies = [
 name = "feedtorrent-libtorrent"
 version = "0.0.13-alpha"
 dependencies = [
+ "cc",
  "cxx",
  "cxx-build",
  "feedtorrent-bep",

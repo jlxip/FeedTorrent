@@ -158,13 +158,12 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
     let result = async {
         use axum::body::HttpBody;
         use tokio::io::AsyncWriteExt;
-        let mut output = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
+        let target = path.clone();
+        let file = tokio::task::spawn_blocking(move || platform_fs::private_file(&target))
             .await
+            .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        let mut output = tokio::fs::File::from_std(file);
         while let Some(frame) =
             std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
         {

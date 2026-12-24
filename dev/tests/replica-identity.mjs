@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
 import { randomBytes, createHmac } from 'node:crypto';
-import { readFile, stat, writeFile, chmod } from 'node:fs/promises';
+import { checkPrivateFile } from './private-file.mjs';
+import { readFile, writeFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import Wire from 'bittorrent-protocol';
 import bencode from 'bencode';
@@ -93,7 +94,7 @@ try {
   const keyPath = join(directory, 'receiver', 'state', 'replica-id.key');
   const key = await readFile(keyPath);
   assert.equal(key.length, 32);
-  assert.equal((await stat(keyPath)).mode & 0o777, 0o600);
+  await checkPrivateFile(keyPath);
   assert.deepEqual(
     first,
     createHmac('sha256', key).update('FeedTorrent/ft_replica/v1\0').update(root).digest(),

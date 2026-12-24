@@ -238,7 +238,13 @@ test('restart reloads only for the selected operation and version from a new ins
     before = polls;
     await expect.poll(() => polls).toBeGreaterThan(before + 1);
     expect(navigations).toBe(1);
-    Object.assign(value, { current: 'v99.0.0', phase: 'idle', offer: null, operation: null });
+    value.completed.version = 'v98.0.0';
+    value.current = 'v99.0.0';
+    before = polls;
+    await expect.poll(() => polls).toBeGreaterThan(before + 1);
+    expect(navigations).toBe(1);
+    value.completed.version = 'v99.0.0';
+    Object.assign(value, { phase: 'idle', offer: null, operation: null });
     await expect.poll(() => navigations).toBe(2);
     await expect(page.locator('#application-version-current')).toHaveText('FeedTorrent v99.0.0');
     await expect(page).toHaveURL(url);
@@ -297,7 +303,7 @@ test('restart times out when the session cannot be renewed', async ({ page }) =>
     page.on('load', () => loads++);
     await mock(page, initial(), async () => {
       installs++;
-      return { operation: 'wanted' };
+      return { operation: 'wanted', recovery: 'C:\\private\\previous\\feedtorrent.exe' };
     });
     await page.goto(app.url);
     const start = Date.now();
@@ -315,7 +321,54 @@ test('restart times out when the session cannot be renewed', async ({ page }) =>
     await expect.poll(() => renewals).toBeGreaterThan(1);
     await page.clock.setFixedTime(start + 91000);
     await expect(page.locator('#application-update-error')).toContainText('did not reconnect');
+    await expect(page.locator('#application-update-error')).toContainText(
+      'C:\\private\\previous\\feedtorrent.exe',
+    );
+    await expect(page.locator('#application-update-error')).toContainText('profile compatibility');
+    await expect(page.locator('#application-update-title')).toHaveText('Update not confirmed');
+    for (const id of ['install', 'cancel', 'status', 'progress'])
+      await expect(page.locator('#application-update-' + id)).toBeHidden();
     expect({ loads, installs }).toEqual({ loads: 1, installs: 1 });
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('a short interruption does not time out an update waiting for a publication', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app: any;
+  try {
+    app = await startApp(join(root, 'app'));
+    const view: any = initial();
+    let polls = 0;
+    await mock(page, view, async () => {
+      Object.assign(view, { phase: 'waiting', operation: 'same' });
+      return { operation: 'same' };
+    });
+    await page.goto(app.url);
+    await expect(page.locator('#application-update-install')).toBeVisible();
+    const start = Date.now();
+    await page.clock.setFixedTime(start);
+    await page.route('**/api/updates', (route) =>
+      route.request().method() === 'GET' && ++polls === 1
+        ? route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } })
+        : route.fallback(),
+    );
+    await page.locator('#application-update-install').click();
+    await expect(page.locator('#application-update-status')).toContainText(
+      'Waiting for publications',
+    );
+    expect(polls).toBeGreaterThan(1);
+    await page.clock.setFixedTime(start + 91000);
+    view.phase = 'preparing';
+    await expect(page.locator('#application-update-status')).toContainText('Preparing');
+    view.phase = 'idle';
+    view.error = 'Publication completed, update cancelled';
+    await expect(page.locator('#application-update-error')).toHaveText(view.error);
+    await page.locator('#settings-open').click();
+    await expect(page.locator('#settings-dialog')).toBeVisible();
   } finally {
     await cleanup(root, app);
   }

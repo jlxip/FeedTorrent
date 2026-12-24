@@ -23,14 +23,24 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#ifdef _WIN32
+#include "src/native/replica_windows.h"
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace ft {
 // The persistent key never leaves this process. IDs are scoped to a catalog,
 // so the extension does not replace the session's ephemeral peer ID.
 class replica_identity {
   std::array<unsigned char, 32> key{};
+#ifdef _WIN32
+public:
+  explicit replica_identity(std::filesystem::path const& directory) {
+    replica_windows::read_or_create(directory / "replica-id.key", key);
+  }
+#else
   static std::array<unsigned char, 32> load(std::filesystem::path const& path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("Cannot open replica identity");
@@ -81,6 +91,7 @@ public:
       throw std::runtime_error("Cannot preserve replica identity");
     key = load(path);
   }
+#endif
   replica_identity(replica_identity const&) = delete;
   ~replica_identity() { OPENSSL_cleanse(key.data(), key.size()); }
   std::string scoped(std::string const& root) const {

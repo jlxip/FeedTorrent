@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 struct Profile(PathBuf);
@@ -68,12 +69,19 @@ fn legacy_empty_profile_keeps_exactly_one_previous_generation_and_resumes_activa
         assert!(!stage.exists());
         assert_eq!(generation(&dir.join(PREVIOUS)).unwrap().from, 0);
         let previous = dir.join("previous/publishing.json");
-        let before = fs::metadata(&previous).unwrap();
-        assert_eq!(before.permissions().mode() & 0o777, 0o600);
+        let before = platform_fs::identity(&File::open(&previous).unwrap()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&previous).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(author::load(&dir).unwrap().vault.is_none());
         p.open().unwrap();
         assert_eq!(fs::read(&previous).unwrap(), original);
-        assert_eq!(before.ino(), fs::metadata(previous).unwrap().ino());
+        assert_eq!(
+            before,
+            platform_fs::identity(&File::open(previous).unwrap()).unwrap()
+        );
     }
 }
 
@@ -205,4 +213,158 @@ fn full_disk_or_unrelated_previous_folder_never_displaces_the_originals() {
         fs::read(dir.join("previous/creation.json")).unwrap(),
         br#"{"drafts":{}}"#
     );
+}
+
+#[test]
+fn torrent_locks_move_to_the_worker_and_reject_a_replaced_root() {
+    let p = Profile::new();
+    let root = p.0.join("torrents");
+    fs::create_dir(&root).unwrap();
+    let mut locks = Locks::default();
+    locks.acquire(&root).unwrap();
+    let locks = std::thread::spawn(move || locks).join().unwrap();
+    assert!(locks.holds(&root));
+    assert!(Locks::default().acquire(&root).is_err());
+    let saved = p.0.join("saved");
+    fs::rename(&root, &saved).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(!locks.holds(&root));
+    assert!(Locks::default().acquire(&saved).is_err());
+    drop(locks);
+    Locks::default().acquire(&saved).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn copied_installation_follows_only_the_managed_sibling_even_after_switching_drives() {
+    let source = Profile::new();
+    let copy = Profile::new();
+    let mut store = source.open().unwrap();
+    let sibling = source.0.join("torrents");
+    let moved = copy.0.join("torrents");
+    let custom = source.0.join("Descargas privadas 🔵");
+    assert_eq!(store.layout.portable.as_ref(), Some(&sibling));
+    fs::create_dir(&custom).unwrap();
+    let active = "01".repeat(20);
+    let detached = "02".repeat(20);
+    for root in [&sibling, &moved] {
+        fs::create_dir_all(root.join(&active)).unwrap();
+        fs::create_dir(root.join(&detached)).unwrap();
+    }
+    store.layout.previous.insert(sibling.clone());
+    store.layout.current = custom.clone();
+    store.settings.download_dir = platform_fs::display_path(&custom).display().to_string();
+    store
+        .layout
+        .detached
+        .insert(detached.clone(), sibling.clone());
+    store.records.push(Record {
+        id: active.clone(),
+        magnet: true,
+        path: sibling.join(&active),
+        active: false,
+        seed: true,
+        held: false,
+        kind: "content".into(),
+        post: None,
+    });
+    let _guard = platform_fs::DirectoryLock::acquire(&sibling).unwrap();
+    location::write_registry(&copy.dir(), &store).unwrap();
+    fs::copy(source.dir().join(MARKER), copy.dir().join(MARKER)).unwrap();
+    for _ in 0..2 {
+        let saved = copy.open().unwrap();
+        assert_eq!(saved.layout.current, custom);
+        assert_eq!(saved.layout.portable.as_ref(), Some(&moved));
+        assert_eq!(saved.layout.previous, BTreeSet::from([moved.clone()]));
+        assert_eq!(saved.layout.detached[&detached], moved);
+        assert_eq!(saved.records[0].path, moved.join(&active));
+        assert!(!saved.records[0].active);
+    }
+    fs::rename(&custom, source.0.join("offline")).unwrap();
+    let saved = copy.open().unwrap();
+    assert_eq!(saved.layout.current, custom);
+    assert!(!custom.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn explicitly_selected_sibling_is_not_implicitly_portable() {
+    let source = Profile::new();
+    let copy = Profile::new();
+    let chosen = source.0.join("torrents");
+    let args = Args::parse_from([
+        "feedtorrent",
+        "--isolated",
+        "--download-dir",
+        chosen.to_str().unwrap(),
+    ]);
+    open(&source.dir(), &args, &source.0).unwrap();
+    for name in [MARKER, "transfers.json"] {
+        fs::copy(source.dir().join(name), copy.dir().join(name)).unwrap();
+    }
+    let saved = copy.open().unwrap();
+    assert_eq!(saved.layout.current, chosen);
+    assert!(saved.layout.portable.is_none());
+    assert!(!copy.0.join("torrents").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn displaced_upgrade_resumes_only_in_its_original_location() {
+    let p = Profile::new();
+    let dir = p.dir();
+    let original = br#"{"drafts":{}}"#;
+    publishing::save(&dir.join("creation.json"), original).unwrap();
+    let stage = p.prepare();
+    let mut store = default_store();
+    store.layout.profile = dir.clone();
+    store.layout.current = p.0.join("torrents");
+    store.settings.download_dir = store.layout.current.display().to_string();
+    fs::create_dir(&store.layout.current).unwrap();
+    prepare(&dir, &stage, store, vec![], u64::MAX).unwrap();
+    let moved = p.0.join("relocated");
+    fs::rename(&dir, &moved).unwrap();
+    let args = Args::parse_from(["feedtorrent", "--isolated"]);
+    assert!(open(&moved, &args, &p.0).is_err());
+    assert!(moved.join(STAGE).join("commit.json").is_file());
+    assert_eq!(fs::read(moved.join("creation.json")).unwrap(), original);
+    fs::rename(&moved, &dir).unwrap();
+    p.open().unwrap();
+    assert_eq!(
+        fs::read(dir.join(PREVIOUS).join("creation.json")).unwrap(),
+        original
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_author_manifest_is_rejected_before_applying_permissions() {
+    let p = Profile::new();
+    let outside = p.0.join("original.json");
+    fs::write(&outside, b"outside").unwrap();
+    let author = p.dir().join("author.json");
+    fs::hard_link(&outside, &author).unwrap();
+    assert!(portable::protect_manifests(&p.dir()).is_err());
+    assert_eq!(fs::read(outside).unwrap(), b"outside");
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_manifest_survives_failed_replacement_and_can_be_retried() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let p = Profile::new();
+    let file = p.dir().join("metadata.json");
+    publishing::save(&file, b"old").unwrap();
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&file)
+        .unwrap();
+    assert!(publishing::save(&file, b"new").is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"old");
+    assert_eq!(fs::read_dir(p.dir()).unwrap().count(), 1);
+    drop(reader);
+    publishing::save(&file, b"new").unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"new");
 }

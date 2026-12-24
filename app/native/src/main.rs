@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod author;
 mod content;
 mod creation;
@@ -11,6 +13,7 @@ mod local_http;
 mod migration;
 mod organization;
 mod peers;
+mod platform_fs;
 mod post_read;
 mod post_state;
 mod posts;
@@ -369,7 +372,7 @@ struct App {
 }
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension("tmp");
-    if fs::symlink_metadata(&temp).is_ok_and(|m| !m.is_file()) {
+    if fs::symlink_metadata(&temp).is_ok_and(|m| !m.is_file() || platform_fs::is_link(&m)) {
         bail!("Unsafe temporary file: {}", temp.display())
     }
     publishing::save(path, bytes)
@@ -408,12 +411,13 @@ fn default_store() -> Store {
 #[cfg(test)]
 use migration::migrate_store;
 fn ensure_directory(path: &Path) -> Result<PathBuf> {
+    platform_fs::validate_path(path)?;
     fs::create_dir_all(path).with_context(|| format!("Cannot create {}", path.display()))?;
     Ok(fs::canonicalize(path)?)
 }
 fn reject_symlinks(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
-    if m.file_type().is_symlink() {
+    if platform_fs::is_link(&m) {
         bail!("Symlink in transfer directory: {}", path.display());
     }
     if m.is_dir() {
@@ -1132,7 +1136,7 @@ impl Engine {
                     up: n.up,
                     peers: n.peers,
                     files,
-                    save_path: r.path.display().to_string(),
+                    save_path: platform_fs::display_path(&r.path).display().to_string(),
                     held: r.held,
                     approval_size: if r.held {
                         self.posts
@@ -1157,7 +1161,7 @@ impl Engine {
                         .get(&r.id)
                         .cloned()
                         .unwrap_or_else(|| "Transfer unavailable".into()),
-                    save_path: r.path.display().to_string(),
+                    save_path: platform_fs::display_path(&r.path).display().to_string(),
                     held: r.held,
                     kind: r.kind.clone(),
                     post: r.post.clone(),
@@ -1681,18 +1685,65 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
     };
     ([(header::CONTENT_TYPE, content_type)], bytes).into_response()
 }
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    let result = updates::run_helper().and_then(|handled| {
+        if handled {
+            return Ok(());
+        }
+        desktop::init_console();
+        run()
+    });
+    if let Err(error) = result {
+        desktop::report_error(&format!("{error:#}"));
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn main() -> Result<()> {
+    run()
+}
+
+fn default_profile() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::current_exe()?
+        .parent()
+        .context("Missing executable folder")?
+        .to_owned();
+    #[cfg(not(windows))]
+    let base = std::env::current_dir()?;
+    Ok(base.join("user"))
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse();
+    let no_open = args.no_open;
     let update_isolated = args.isolated;
     let preview_bootstrap = args.dht_bootstrap.clone().unwrap_or_default();
     let http_ports = local_http::ports(args.http_port, args.isolated)?;
     resources::prepare()?;
+    #[cfg(not(windows))]
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
-    let dir = match args.data_dir.as_deref() {
-        Some(path) => ensure_directory(path)?,
-        None => ensure_directory(&std::env::current_dir()?.join("user"))?,
+    let profile = match &args.data_dir {
+        Some(path) => path.clone(),
+        None => default_profile()?,
     };
+    #[cfg(windows)]
+    {
+        platform_fs::validate_path(&profile)?;
+        platform_fs::private_dir_all(&profile)?;
+    }
+    let dir = ensure_directory(&profile)?;
+    // Only the legacy reader needs the former Downloads/FeedTorrent default.
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
+    #[cfg(windows)]
+    updates::guard_profile(&dir)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1701,6 +1752,8 @@ async fn main() -> Result<()> {
         .open(dir.join("instance.lock"))?;
     lock.try_lock()
         .context("FeedTorrent is already running with this data directory")?;
+    #[cfg(windows)]
+    updates::profile_ready()?;
     let (mut store, locks) = migration::open(&dir, &args, &home)?;
     if let Some(port) = args.peer_port {
         store.settings.peer_port = port;
@@ -2037,9 +2090,17 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     updates.start(update_isolated);
-    println!("FeedTorrent {origin}/");
-    if !Args::parse().no_open {
-        let _ = desktop::open_browser(&format!("{origin}/"));
+    let url = format!("{origin}/");
+    #[cfg(windows)]
+    let mut session = desktop::start(&url, update_isolated, no_open)?;
+    println!("FeedTorrent {url}");
+    if !no_open {
+        if let Err(error) = desktop::open_browser(&url) {
+            #[cfg(windows)]
+            desktop::report_error(&format!("{error:#}\n{url}"));
+            #[cfg(not(windows))]
+            eprintln!("{error:#}");
+        }
     }
     let update_restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let restart_reason = update_restart.clone();
@@ -2054,9 +2115,14 @@ async fn main() -> Result<()> {
                 let restart = tokio::select! {_=tokio::signal::ctrl_c()=>false,_=terminate.recv()=>false,_=restarting.changed()=>true};
                 restart_reason.store(restart,std::sync::atomic::Ordering::SeqCst);
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
             {
-                let _ = tokio::signal::ctrl_c().await;
+                let restart = tokio::select! {
+                    Ok(()) = tokio::signal::ctrl_c() => false,
+                    _ = session.quit() => false,
+                    result = restarting.changed() => result.is_ok() && *restarting.borrow(),
+                };
+                restart_reason.store(restart, std::sync::atomic::Ordering::SeqCst);
             }
             closing_updates.shutdown();
             creation.close().await;
@@ -2071,6 +2137,7 @@ async fn main() -> Result<()> {
     publishing_thread
         .join()
         .map_err(|_| anyhow!("Publishing worker panicked"))?;
+    #[cfg(not(windows))]
     drop(lock);
     if let Some(prepared) = updates.take_prepared() {
         if update_restart.load(std::sync::atomic::Ordering::SeqCst) {

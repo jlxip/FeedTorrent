@@ -8,6 +8,7 @@ build = "build.rs"
 feedtorrent-bep = { path = "../../bep" }
 cxx = "1"
 [build-dependencies]
+cc = "1"
 cxx-build = "1"
 pkg-config = "0.3"
 

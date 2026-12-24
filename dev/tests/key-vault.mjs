@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFile, chmod, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { checkPrivateFile } from './private-file.mjs';
 import { readAuthor, readPost, snapshotPost } from './author-fixture.mjs';
 import { decryptVault } from './key-vault-fixture.mjs';
 import { temporary, startApp, cleanup } from './helpers.mjs';
@@ -38,13 +40,16 @@ try {
   );
   await unchanged();
   const mode = (await stat(folder)).mode & 0o777;
-  await chmod(folder, 0o500);
+  if (process.platform === 'win32')
+    execFileSync('icacls.exe', [folder, '/deny', '*S-1-1-0:(WD,AD)']);
+  else await chmod(folder, 0o500);
   try {
     await assert.rejects(
       pub({ action: 'change_password', old: password, password: next, confirmation: next }),
     );
   } finally {
-    await chmod(folder, mode);
+    if (process.platform === 'win32') execFileSync('icacls.exe', [folder, '/remove:d', '*S-1-1-0']);
+    else await chmod(folder, mode);
   }
   await unchanged();
   await pub({ action: 'change_password', old: password, password: next, confirmation: next });
@@ -55,7 +60,7 @@ try {
   assert.deepEqual(await snapshotPost(folder, id), before);
   assert.deepEqual(decryptVault(library.vault, next), seed);
   assert.throws(() => decryptVault(library.vault, password));
-  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await checkPrivateFile(file);
   await app.stop();
   app = await startApp(join(root, 'app'));
   assert.equal((await app.api()).publishing.public_key, identity);

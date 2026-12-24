@@ -117,13 +117,17 @@ export async function recoveryRegression() {
     // Exhaust the process's entire ICE range with sockets owned by the fixture.
     // Occupy both address families: a UDP4 bind leaves IPv6 capacity available.
     // Native generation and incoming offers must fail without aborting the app.
+    const bindings = [{ type: 'udp4' }, { type: 'udp6', ipv6Only: true }];
+    // Winsock can still bind the dual-stack socket used by libjuice when
+    // separate IPv4 and IPv6-only sockets already hold the same port.
+    if (process.platform === 'win32') bindings.push({ type: 'udp6', ipv6Only: false });
     for (const port of [56000, 56001])
-      for (const family of ['udp4', 'udp6']) {
-        const socket = createSocket(family === 'udp6' ? { type: family, ipv6Only: true } : family);
+      for (const options of bindings) {
+        const socket = createSocket(options);
         occupied.push(socket);
         await new Promise((resolve, reject) => {
           socket.once('error', reject);
-          socket.bind(port, family === 'udp4' ? '0.0.0.0' : '::', resolve);
+          socket.bind(port, options.type === 'udp4' ? '0.0.0.0' : '::', resolve);
         });
       }
     source = await seed(join(root, 'blocked-source'), [19001], {

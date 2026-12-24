@@ -363,11 +363,15 @@ async function quota() {
   }
 }
 report.errors = [];
-for (const [name, run] of [
-  ['network', scenarios],
-  ['memory', memory],
-  ['quota', quota],
-]) {
+const tests = { network: scenarios, memory, quota };
+const cases =
+  process.argv
+    .find((arg) => arg.startsWith('--cases='))
+    ?.slice(8)
+    .split(',') ?? Object.keys(tests);
+for (const name of cases) assert(Object.hasOwn(tests, name), 'Unknown network test: ' + name);
+for (const name of cases) {
+  const run = tests[name];
   try {
     await run();
   } catch (error) {

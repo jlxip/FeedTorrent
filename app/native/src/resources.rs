@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 
 /// Desktop launchers can inherit a 256-descriptor soft limit. WebRTC ICE
 /// negotiations also use sockets, before peers enter libtorrent's peer limit.

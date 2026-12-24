@@ -8,6 +8,7 @@ import bencode from 'bencode';
 import { cleanup, complete, dhtNetwork, hash, startApp, temporary, wait } from './helpers.mjs';
 import { encryptVault, publicKey } from './key-vault-fixture.mjs';
 import { target } from '../fixtures/bep50-node.mjs';
+import { checkPrivateFile } from './private-file.mjs';
 
 const password = 'isolated catalog fixture password';
 const desktop = { title: 'Ubuntu Desktop', count: 213, bytes: 27587213 };
@@ -62,7 +63,7 @@ async function legacy(path, edition, wrap) {
 async function checkPrevious(path, expected) {
   const info = await stat(path);
   assert.equal(info.size, expected.size);
-  assert.equal(info.mode & 0o077, 0);
+  await checkPrivateFile(path);
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(path)) digest.update(chunk);
   assert.equal(digest.digest('hex'), expected.digest);

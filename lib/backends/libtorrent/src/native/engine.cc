@@ -47,6 +47,14 @@ namespace lt = libtorrent;
 namespace fs = std::filesystem;
 namespace ft {
 static std::string str(rust::Str s) { return std::string(s); }
+// libtorrent joins path components using the host separator. Torrent names
+// exposed to the UI, the author library and .external always use '/'.
+static std::string torrent_name(std::string name) {
+#ifdef _WIN32
+  std::replace(name.begin(), name.end(), '\\', '/');
+#endif
+  return name;
+}
 struct TorrentBuilder::Impl {
   std::vector<lt::create_file_entry> files;
   std::vector<std::string> sources;
@@ -62,16 +70,16 @@ struct TorrentBuilder::Impl {
 };
 TorrentBuilder::TorrentBuilder(rust::Str name, rust::Slice<const NativeInput> files) : impl(new Impl) {
   auto title = str(name);
-  if (title.empty() || fs::path(title).filename() != title || title == "." || title == "..")
+  if (title.empty() || fs::u8path(title).filename().u8string() != title || title == "." || title == "..")
     throw std::runtime_error("Invalid torrent title");
   std::set<std::string> names;
   for (auto const& f : files) {
-    fs::path path(std::string(f.name));
-    if (path.empty() || path.is_absolute() || !names.insert(path.generic_string()).second)
+    auto path = fs::u8path(std::string(f.name));
+    if (path.empty() || path.is_absolute() || !names.insert(path.generic_u8string()).second)
       throw std::runtime_error("Invalid or duplicate torrent path");
     for (auto const& p : path) if (p == ".." || p == ".") throw std::runtime_error("Unsafe torrent path");
     if (f.length > std::uint64_t(INT64_MAX)) throw std::runtime_error("File too large");
-    impl->files.emplace_back(title + "/" + path.generic_string(), std::int64_t(f.length));
+    impl->files.emplace_back(title + "/" + path.generic_u8string(), std::int64_t(f.length));
     impl->sources.emplace_back(std::string(f.source));
   }
   impl->torrent = std::make_unique<lt::create_torrent>(impl->files, 0, lt::create_torrent::v1_only);
@@ -85,7 +93,7 @@ TorrentBuilder::TorrentBuilder(rust::Slice<const std::uint8_t> data, rust::Slice
   if (!b.expected || !b.expected->info_hashes().has_v1()) throw std::runtime_error("Expected v1 metainfo");
   std::set<std::string> used;
   for(auto index:b.expected->layout().file_range()) {
-    auto const& layout=b.expected->layout();auto name=layout.file_path(index);std::string source;
+    auto const& layout=b.expected->layout();auto name=torrent_name(layout.file_path(index));std::string source;
     if (!layout.pad_file_at(index)) {
       auto it=std::find_if(files.begin(),files.end(),[&](auto const& f){return std::string(f.name)==name;});
       if(it==files.end() || it->length!=std::uint64_t(layout.file_size(index)) || !used.insert(name).second) throw std::runtime_error("Missing or mismatched torrent payload");
@@ -114,7 +122,7 @@ std::uint64_t TorrentBuilder::step() {
       if (b.input.is_open()) { if (b.input.peek() != EOF) throw std::runtime_error("Source file changed size"); b.input.close(); }
       if (b.file >= b.files.size()) throw std::runtime_error("Incomplete torrent source");
       auto const index = b.file++;
-      auto const& source = b.sources[index];
+      auto const source = fs::u8path(b.sources[index]);
       b.padding=bool(b.files[index].flags & lt::file_storage::flag_pad_file);
       b.remaining = b.files[index].size;
       if(b.padding) { if(b.remaining==0)continue; break; }
@@ -161,8 +169,8 @@ static void validate(lt::torrent_info const &ti) {
   if (ti.layout().num_files() == 0)
     throw std::runtime_error("Torrent contains no files");
   for (auto i : ti.layout().file_range()) {
-    fs::path p(ti.layout().file_path(i));
-    if (p.is_absolute())
+    auto p = fs::u8path(ti.layout().file_path(i));
+    if (p.has_root_path())
       throw std::runtime_error("Unsafe torrent path");
     for (auto const &part : p)
       if (part == "..")
@@ -209,7 +217,7 @@ static std::vector<char> read(fs::path const &p) {
     throw std::runtime_error("Saved state exceeds 32 MiB");
   std::ifstream f(p, std::ios::binary);
   if (!f)
-    throw std::runtime_error("Cannot read " + p.string());
+    throw std::runtime_error("Cannot read " + p.u8string());
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 static void write(fs::path const &p, std::vector<char> const &data) {
@@ -220,7 +228,7 @@ static void write(fs::path const &p, std::vector<char> const &data) {
     f.write(data.data(), data.size());
     f.flush();
     if (!f)
-      throw std::runtime_error("Cannot persist " + p.string());
+      throw std::runtime_error("Cannot persist " + p.u8string());
   }
   fs::rename(tmp, p);
 }
@@ -332,6 +340,50 @@ struct Session::Impl {
   bool isolated = false;
   std::unique_ptr<lt::session> session;
   std::map<std::string, lt::torrent_handle> handles;
+#ifdef _WIN32
+  // libtorrent can report a verified file (even a seed) while Windows
+  // readers still see a sparse or truncated file. Keep its last partial
+  // count until the disk thread confirms all writes in this batch.
+  struct DiskProgress {
+    std::vector<std::int64_t> visible, pending;
+  };
+  std::map<lt::torrent_handle, DiskProgress> disk;
+#endif
+  std::vector<std::int64_t> file_progress(lt::torrent_handle const& h,
+      lt::torrent_status const& status, lt::file_storage const& layout) {
+    auto progress = h.file_progress(lt::torrent_handle::piece_granularity);
+#ifdef _WIN32
+    if (status.errc || status.state == lt::torrent_status::checking_files ||
+        status.state == lt::torrent_status::checking_resume_data) {
+      disk.erase(h);
+      std::fill(progress.begin(), progress.end(), 0);
+      return progress;
+    }
+    auto& batch = disk[h];
+    batch.visible.resize(progress.size());
+    bool flush = false;
+    for (auto i : layout.file_range()) {
+      if (layout.pad_file_at(i)) continue;
+      auto const n = int(i);
+      if (progress.at(n) < layout.file_size(i)) {
+        batch.visible[n] = progress[n];
+        if (!batch.pending.empty()) batch.pending[n] = progress[n];
+      } else if (batch.visible[n] < progress[n]) {
+        flush = true;
+      }
+    }
+    if (flush && batch.pending.empty()) {
+      h.flush_cache();
+      batch.pending = std::move(progress);
+    }
+    return batch.visible;
+#else
+    (void)status;
+    (void)layout;
+    return progress;
+#endif
+  }
+  rust::Vec<NativeFile> read_files(lt::torrent_handle const&, std::optional<std::uint32_t>);
   std::map<std::string, std::vector<lt::announce_entry>> source_trackers;
   std::vector<std::string> webtorrent_trackers;
   struct PrivateTrackers {
@@ -449,6 +501,19 @@ struct Session::Impl {
     session->pop_alerts(&alerts);
 
     for (auto *a : alerts) {
+#ifdef _WIN32
+      if (auto* dropped = lt::alert_cast<lt::alerts_dropped_alert>(a);
+          dropped && dropped->dropped_alerts.test(lt::cache_flushed_alert::alert_type)) {
+        for (auto& entry : disk) entry.second.pending.clear();
+      }
+      if (auto* flushed = lt::alert_cast<lt::cache_flushed_alert>(a)) {
+        auto it = disk.find(flushed->handle);
+        if (it != disk.end() && !it->second.pending.empty()) {
+          it->second.visible.swap(it->second.pending);
+          it->second.pending.clear();
+        }
+      }
+#endif
       if (auto *p = lt::alert_cast<lt::dht_get_peers_reply_alert>(a)) {
         const auto key = dht_key(p->info_hash);
         if (peer_events.count(key) || peer_events.size() < 1024) {
@@ -594,7 +659,7 @@ Session::Session(rust::Str dir, std::uint16_t port, rust::Str bootstrap,
     : impl(std::make_unique<Impl>()) {
   ice_port_range(); // Reject invalid process configuration before starting the session.
   impl->isolated = isolated;
-  impl->dir = str(dir);
+  impl->dir = fs::u8path(str(dir));
   fs::create_directories(impl->dir);
   try { impl->replica = std::make_shared<replica_identity>(impl->dir); }
   catch (std::exception const& error) { impl->warning = std::string("Replica identification unavailable: ") + error.what(); }
@@ -674,7 +739,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   }
   if (restore) {
     try {
-      auto data = read(fs::path(str(path)).parent_path() / (key + ".resume"));
+      auto data = read(fs::u8path(str(path)).parent_path() / (key + ".resume"));
       if (!data.empty()) {
         auto saved = lt::read_resume_data(data);
         if (hash(saved.info_hashes) != key)
@@ -694,7 +759,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   }
   if (restore && !p.ti) {
     try {
-      auto cached = read(fs::path(str(path)).parent_path() / (key + ".info"));
+      auto cached = read(fs::u8path(str(path)).parent_path() / (key + ".info"));
       if (!cached.empty()) {
         if (cached.size() > 8 * 1024 * 1024) throw std::runtime_error("Cached metadata exceeds 8 MiB");
         std::string data = "d4:info";
@@ -725,7 +790,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   p.save_path = str(path);
   // This local-only sidecar is never part of metainfo or received from peers.
   // Storage mappings are installed before adding the torrent, not after checking starts.
-  auto mapping = fs::path(str(path)).parent_path() / (key + ".external");
+  auto mapping = fs::u8path(str(path)).parent_path() / (key + ".external");
   if (fs::exists(mapping)) {
     if (!p.ti || !fs::is_regular_file(fs::symlink_status(mapping)))
       throw std::runtime_error("Invalid external source manifest");
@@ -736,8 +801,8 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
       auto tab = line.find('\t');
       if (tab == std::string::npos) throw std::runtime_error("Invalid external source entry");
       int index = -1;
-      for (auto i : p.ti->layout().file_range()) if (p.ti->layout().file_path(i) == line.substr(0, tab)) index = int(i);
-      fs::path original(line.substr(tab + 1));
+      for (auto i : p.ti->layout().file_range()) if (torrent_name(p.ti->layout().file_path(i)) == line.substr(0, tab)) index = int(i);
+      auto original = fs::u8path(line.substr(tab + 1));
       if (index < 0 || index >= p.ti->num_files() || !original.is_absolute() ||
           !fs::is_regular_file(fs::symlink_status(original)))
         throw std::runtime_error("External source missing or not a regular file");
@@ -747,7 +812,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
       }
       if (fs::file_size(original) != std::uintmax_t(p.ti->layout().file_size(lt::file_index_t(index))))
         throw std::runtime_error("External source changed size");
-      p.renamed_files[lt::file_index_t(index)] = original.string();
+      p.renamed_files[lt::file_index_t(index)] = original.u8string();
       originals.push_back({original, fs::file_size(original), fs::last_write_time(original)});
     }
     if (originals.empty()) throw std::runtime_error("Empty external source manifest");
@@ -796,7 +861,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   impl->update_announce_policy();
   impl->update_trackers(key);
   impl->known_peers[key] = std::move(known);
-  impl->transfer_roots[key] = fs::path(str(path)).parent_path();
+  impl->transfer_roots[key] = fs::u8path(str(path)).parent_path();
   impl->dates[key] = magnet ? std::make_pair(false, std::int64_t(0)) : creation_date(bytes);
   if (active)
     h.resume();
@@ -856,6 +921,9 @@ void Session::remove(rust::Str id) {
   if (h.is_valid())
     throw std::runtime_error(
         "Timed out detaching transfer; files were preserved");
+#ifdef _WIN32
+  impl->disk.erase(h);
+#endif
   impl->handles.erase(key);
   impl->source_trackers.erase(key);
   impl->private_trackers.erase(key);
@@ -991,9 +1059,8 @@ NativeSnapshot Session::snapshot() {
             if (i < pieces.pieces.size() && pieces.pieces[lt::piece_index_t(i)]) replica.have += ti->piece_size(lt::piece_index_t(i));
         }
       }
-      std::vector<std::int64_t> progress;
-      h.file_progress(progress, lt::torrent_handle::piece_granularity);
       auto const &files = ti->layout();
+      auto progress = impl->file_progress(h, s, files);
       t.verified = 0;
       t.total = 0;
       for (auto i : files.file_range()) {
@@ -1001,7 +1068,7 @@ NativeSnapshot Session::snapshot() {
           continue;
         NativeFile f;
         f.padding = false;
-        f.name = files.file_path(i);
+        f.name = torrent_name(files.file_path(i));
         f.length = files.file_size(i);
         f.verified = std::max<std::int64_t>(progress.at(int(i)), 0);
         t.verified += f.verified;
@@ -1009,6 +1076,12 @@ NativeSnapshot Session::snapshot() {
         t.files.push_back(std::move(f));
       }
     }
+#ifdef _WIN32
+    if (t.finished && (t.verified != t.total || t.state == "Checking" || !t.error.empty())) {
+      t.finished = false;
+      if (t.state == "Seeding") t.state = "Checking";
+    }
+#endif
     out.transfers.push_back(std::move(t));
   }
   { std::lock_guard<std::mutex> guard(impl->replica_cache->mutex);
@@ -1073,7 +1146,7 @@ void Session::start_bridge(rust::Slice<const std::uint8_t> metainfo, bool allow_
   auto source = lt::span<char const>(reinterpret_cast<char const*>(metainfo.data()),
                                     static_cast<int>(metainfo.size()));
   auto params = lt::load_torrent_buffer(source);
-  params.save_path = impl->dir.string();
+  params.save_path = impl->dir.u8string();
   params.trackers = impl->webtorrent_trackers;
   params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
   params.flags |= lt::torrent_flags::duplicate_is_error;
@@ -1306,7 +1379,7 @@ static NativeDescription describe(lt::torrent_info const &ti) {
   auto const &files = ti.layout();
   for (auto i : files.file_range()) {
     NativeFile file;
-    file.name = files.file_path(i);
+    file.name = torrent_name(files.file_path(i));
     file.verified = 0;
     file.length = std::uint64_t(files.file_size(i));
     file.padding = files.pad_file_at(i);
@@ -1338,13 +1411,12 @@ NativeDescription Session::description(rust::Str id) const {
   out.has_creation_date = date.first; out.creation_date = date.second;
   return out;
 }
-static rust::Vec<NativeFile> read_files(lt::torrent_handle const& handle, std::optional<std::uint32_t> index) {
+rust::Vec<NativeFile> Session::Impl::read_files(lt::torrent_handle const& handle, std::optional<std::uint32_t> index) {
   auto ti = handle.torrent_file();
   if (!ti || (index && *index >= std::uint32_t(ti->layout().num_files())))
     throw std::runtime_error("Unknown file index");
-  std::vector<std::int64_t> progress;
-  handle.file_progress(progress, lt::torrent_handle::piece_granularity);
   auto status = handle.status();
+  auto progress = file_progress(handle, status, ti->layout());
   const bool checking = status.state == lt::torrent_status::checking_files ||
                         status.state == lt::torrent_status::checking_resume_data;
   rust::Vec<NativeFile> files;
@@ -1356,7 +1428,7 @@ static rust::Vec<NativeFile> read_files(lt::torrent_handle const& handle, std::o
     auto i = lt::file_index_t(n);
     NativeFile out;
     out.padding = layout.pad_file_at(i);
-    out.name = layout.file_path(i);
+    out.name = torrent_name(layout.file_path(i));
     out.length = std::uint64_t(layout.file_size(i));
     out.verified = checking ? 0 : std::uint64_t(std::max<std::int64_t>(progress.at(n), 0));
     files.push_back(std::move(out));
@@ -1365,11 +1437,11 @@ static rust::Vec<NativeFile> read_files(lt::torrent_handle const& handle, std::o
 }
 rust::Vec<NativeFile> Session::file_snapshot(rust::Str id) const {
   if (impl->stopped) throw std::runtime_error("Backend closed");
-  return read_files(impl->handle(id), std::nullopt);
+  return impl->read_files(impl->handle(id), std::nullopt);
 }
 NativeFile Session::file_at(rust::Str id, std::uint32_t index) const {
   if (impl->stopped) throw std::runtime_error("Backend closed");
-  auto files = read_files(impl->handle(id), index);
+  auto files = impl->read_files(impl->handle(id), index);
   return std::move(files[0]);
 }
 void Session::allow_download(rust::Str id) {

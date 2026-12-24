@@ -548,6 +548,7 @@ impl Catalog {
             .filter(|file| file.ready)
             .context("File unavailable")?;
         feedtorrent_core::images::relative(&file.name)?;
+        crate::platform_fs::validate_member(FsPath::new(&file.name))?;
         let root = self.dir.0.join("payload").canonicalize()?;
         let path = root.join(&file.name).canonicalize()?;
         if !path.starts_with(&root) {

@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::BTreeSet;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use storage::{
     location,
     moves::{self, Movement},
@@ -8,6 +7,8 @@ use storage::{
 };
 
 mod legacy;
+#[cfg(windows)]
+mod portable;
 #[cfg(test)]
 mod tests;
 pub(crate) use legacy::migrate_store;
@@ -52,7 +53,9 @@ fn generation(path: &Path) -> Result<Generation> {
 }
 
 fn read_version(dir: &Path) -> Result<u32> {
-    if fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| !m.is_file()) {
+    if fs::symlink_metadata(dir.join(MARKER))
+        .is_ok_and(|m| !m.is_file() || platform_fs::is_link(&m))
+    {
         bail!("Invalid storage format marker; files preserved")
     }
     if !dir.join(MARKER).try_exists()? {
@@ -66,7 +69,7 @@ fn read_version(dir: &Path) -> Result<u32> {
 }
 
 fn private_directory(path: &Path) -> Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)?;
+    platform_fs::private_dir(path)?;
     Ok(())
 }
 
@@ -75,7 +78,9 @@ pub(crate) fn retained_assets(dir: &Path) -> Result<BTreeSet<String>> {
     if !path.try_exists()? {
         return Ok(BTreeSet::new());
     }
-    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+    Ok(serde_json::from_reader(BufReader::new(
+        platform_fs::read_file(&path)?,
+    ))?)
 }
 
 fn save_moves(dir: &Path, movements: &[Movement]) -> Result<()> {
@@ -88,7 +93,8 @@ pub(crate) fn record_moves(dir: &Path, movements: &[Movement]) -> Result<()> {
         return Ok(());
     }
     let path = root.join("movements.json");
-    let mut list: Vec<Movement> = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+    let mut list: Vec<Movement> =
+        serde_json::from_reader(BufReader::new(platform_fs::read_file(&path)?))?;
     if !list.ends_with(movements) {
         list.extend_from_slice(movements);
         save_moves(&root, &list)?;
@@ -114,13 +120,15 @@ fn read_store(dir: &Path, home: &Path) -> Result<Store> {
 }
 
 fn set_root(dir: &Path, args: &Args, store: &mut Store, legacy: bool) -> Result<()> {
+    #[cfg(windows)]
+    portable::relocate(dir, store, legacy)?;
     let value = &store.settings.download_dir;
     let first = store.layout.current.as_os_str().is_empty();
     let default = legacy && legacy::previous_default(dir, value)
         || first && !dir.join("transfers.json").exists();
     let setting = if let Some(path) = &args.download_dir {
         path.clone()
-    } else if default && args.data_dir.is_some() {
+    } else if default && (cfg!(windows) || args.data_dir.is_some()) {
         dir.with_file_name("torrents")
     } else if default {
         PathBuf::from("torrents")
@@ -131,7 +139,8 @@ fn set_root(dir: &Path, args: &Args, store: &mut Store, legacy: bool) -> Result<
         bail!("Torrent folder cannot be empty")
     }
     let old = &store.layout.current;
-    let portable = !first
+    let portable = cfg!(unix)
+        && !first
         && !storage::same_location(&store.layout.profile, dir)
         && *old == store.layout.profile.with_file_name("torrents")
         && args.download_dir.is_none();
@@ -140,15 +149,19 @@ fn set_root(dir: &Path, args: &Args, store: &mut Store, legacy: bool) -> Result<
     } else {
         setting
     };
+    platform_fs::validate_path(&setting)?;
     let absolute = std::path::absolute(&setting)?;
+    #[cfg(windows)]
+    let absolute = portable::known_location(store, &absolute).unwrap_or(absolute);
     location::check_root(dir, &absolute)?;
     let existing = store
         .records
         .iter()
         .any(|r| r.path.parent() == Some(&absolute))
-        || old == &absolute;
-    let root = if setting.try_exists()? {
-        if fs::symlink_metadata(&setting)?.is_symlink() || !setting.is_dir() {
+        || old == &absolute
+        || (cfg!(windows) && store.layout.previous.contains(&absolute));
+    let root = if platform_fs::location_exists(&setting)? {
+        if platform_fs::is_link(&fs::symlink_metadata(&setting)?) || !setting.is_dir() {
             bail!("Invalid torrent folder: {}", setting.display())
         }
         fs::canonicalize(&setting)?
@@ -175,6 +188,16 @@ fn set_root(dir: &Path, args: &Args, store: &mut Store, legacy: bool) -> Result<
     store.layout.profile = dir.to_owned();
     store.layout.current = root.clone();
     store.layout.previous.remove(&root);
+    #[cfg(windows)]
+    if default && args.download_dir.is_none() {
+        store.layout.portable = Some(root.clone());
+    }
+    #[cfg(windows)]
+    let setting = if store.layout.portable.as_ref() == Some(&root) && args.download_dir.is_none() {
+        platform_fs::display_path(&root)
+    } else {
+        setting
+    };
     store.settings.download_dir = setting
         .to_str()
         .context("Non-UTF-8 torrent directory")?
@@ -219,10 +242,14 @@ fn plan_moves(
         store.layout.pending_move = !defaults.is_empty();
         return Ok(vec![]);
     }
-    let device = fs::metadata(target)?.dev();
+    let device = platform_fs::path_identity(target, &fs::metadata(target)?)?.0;
     let same: Vec<_> = defaults
         .iter()
-        .filter(|path| fs::metadata(path).is_ok_and(|m| m.dev() == device))
+        .filter(|path| {
+            fs::metadata(path)
+                .and_then(|meta| platform_fs::path_identity(path, &meta))
+                .is_ok_and(|(volume, _)| volume == device)
+        })
         .cloned()
         .collect();
     let plan = moves::plan(&same, target)?;
@@ -325,7 +352,7 @@ fn prepare(
         originals,
     };
     publishing::save(&stage.join("commit.json"), &serde_json::to_vec(&upgrade)?)?;
-    File::open(dir)?.sync_all()?;
+    platform_fs::sync_dir(dir)?;
     Ok(())
 }
 
@@ -336,9 +363,9 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
             to.display()
         )
     }
-    fs::rename(from, to)?;
-    File::open(to.parent().unwrap())?.sync_all()?;
-    File::open(from.parent().unwrap())?.sync_all()?;
+    platform_fs::move_new(from, to)?;
+    platform_fs::sync_dir(to.parent().unwrap())?;
+    platform_fs::sync_dir(from.parent().unwrap())?;
     Ok(())
 }
 
@@ -354,6 +381,17 @@ fn activate(dir: &Path, stage: &Path, locks: &mut Locks) -> Result<()> {
     }
     let candidate = stage.join("next");
     let prior = stage.join(PREVIOUS);
+    #[cfg(windows)]
+    {
+        let active = if candidate.join("transfers.json").try_exists()? {
+            &candidate
+        } else {
+            dir
+        };
+        if location::read_registry(active)?.layout.profile != dir {
+            bail!("Return the profile to its original location to resume the migration. Data preserved.")
+        }
+    }
     for m in &plan.moves {
         locks.acquire(&m.from)?;
         locks.acquire(&m.to)?;
@@ -365,6 +403,8 @@ fn activate(dir: &Path, stage: &Path, locks: &mut Locks) -> Result<()> {
             if !backup.try_exists()? {
                 rename(&dir.join(name), &backup)?;
             }
+            #[cfg(windows)]
+            platform_fs::protect_file(&backup)?;
         }
         for name in ["posts", "author.json", "transfers.json"] {
             let next = candidate.join(name);
@@ -405,7 +445,7 @@ fn confirm(dir: &Path, stage: &Path, from: u32, to: u32) -> Result<()> {
         bail!("Incomplete storage activation; retry on restart")
     }
     discard_stage(stage)?;
-    File::open(dir)?.sync_all()?;
+    platform_fs::sync_dir(dir)?;
     Ok(())
 }
 
@@ -414,7 +454,7 @@ fn discard_stage(stage: &Path) -> Result<()> {
     // until the very last unlink, including during interrupted cleanup.
     if stage.join("commit.json").try_exists()? {
         fs::remove_file(stage.join("commit.json"))?;
-        File::open(stage)?.sync_all()?;
+        platform_fs::sync_dir(stage)?;
     }
     for entry in fs::read_dir(stage)? {
         let entry = entry?;
@@ -437,14 +477,18 @@ fn resume(dir: &Path, locks: &mut Locks) -> Result<()> {
     if !stage.try_exists()? {
         return Ok(());
     }
-    if !fs::symlink_metadata(&stage)?.is_dir() {
+    let meta = fs::symlink_metadata(&stage)?;
+    if !meta.is_dir() || platform_fs::is_link(&meta) {
         bail!("Invalid storage staging directory; files preserved")
     }
     if fs::read_dir(&stage)?.next().is_none() {
         fs::remove_dir(&stage)?;
         return Ok(());
     }
-    if !fs::symlink_metadata(stage.join("owner"))?.is_file()
+    let owner = fs::symlink_metadata(stage.join("owner"))?;
+    if !owner.is_file()
+        || platform_fs::is_link(&owner)
+        || owner.len() != OWNER.len() as u64
         || fs::read(stage.join("owner"))? != OWNER
     {
         bail!("Unrecognized storage staging directory; files preserved")
@@ -464,6 +508,10 @@ pub(crate) fn open(dir: &Path, args: &Args, home: &Path) -> Result<(Store, Locks
     author::recover(dir)?;
     let version = read_version(dir)?;
     let mut store = read_store(dir, home)?;
+    #[cfg(windows)]
+    if version == FORMAT && store.layout.profile != dir {
+        portable::protect_manifests(dir)?;
+    }
     let old = PathBuf::from(&store.settings.download_dir);
     let legacy = version == 0
         && (LEGACY_FILES.iter().any(|p| dir.join(p).exists())

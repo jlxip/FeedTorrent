@@ -418,7 +418,8 @@ impl Engine {
         self.locks
             .acquire(path.parent().context("Missing torrent root")?)?;
         let local = if (!existing || recovering)
-            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink() || m.is_dir())
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| crate::platform_fs::is_link(&m) || m.is_dir())
         {
             storage::orphans::prepare(&self.native, &id, &path, &mut bytes, &mut magnet)?
         } else {

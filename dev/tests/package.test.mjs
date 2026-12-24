@@ -35,6 +35,26 @@ test('Linux package rejects dynamic TLS, missing and private libraries', () => {
   ])
     assert.throws(() => auditDependencies('linux', line));
 });
+test('Windows allows only system DLLs, never the redistributable or build host libraries', () => {
+  const valid =
+    'Dump of file feedtorrent.exe\r\n    KERNEL32.dll\r\n    Ws2_32.DLL\r\n    combase.dll\r\n    kernel32.dll\r\n';
+  assert.deepEqual(auditDependencies('win32', valid), [
+    'kernel32.dll',
+    'ws2_32.dll',
+    'combase.dll',
+  ]);
+  for (const dll of [
+    'MSVCP140.dll',
+    'vcruntime140_1.dll',
+    'ucrtbase.dll',
+    'api-ms-win-crt-runtime-l1-1-0.dll',
+    'libcrypto-3-x64.dll',
+    'libtorrent.dll',
+    'C:\\private\\KERNEL32.dll',
+  ])
+    assert.throws(() => auditDependencies('win32', valid + '    ' + dll));
+  assert.throws(() => auditDependencies('win32', 'Dump of file feedtorrent.exe'));
+});
 test('OpenBSD package uses base libraries only', () => {
   assert.equal(
     auditDependencies(

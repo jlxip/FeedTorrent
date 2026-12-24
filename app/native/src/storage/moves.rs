@@ -1,15 +1,13 @@
-use crate::{publishing, valid_id};
+use crate::{
+    platform_fs::{self, read_file},
+    publishing, valid_id,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
 };
 
@@ -44,25 +42,14 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn available(path: &Path) -> Result<u64> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: path is NUL terminated; statvfs initializes stat on success.
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error()).context("Cannot check free space");
-    }
-    let stat = unsafe { stat.assume_init() };
-    let unit = if stat.f_frsize == 0 {
-        stat.f_bsize
-    } else {
-        stat.f_frsize
-    };
-    let bytes = u128::from(stat.f_bavail) * u128::from(unit);
-    Ok(bytes.try_into().unwrap_or(u64::MAX))
+    platform_fs::available(path).context("Cannot check free space")
 }
 
 fn entry(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() || meta.is_file() => Ok(Some(meta)),
+        Ok(meta) if !platform_fs::is_link(&meta) && (meta.is_dir() || meta.is_file()) => {
+            Ok(Some(meta))
+        }
         Ok(_) => bail!("Unsafe torrent entry: {}", path.display()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("Cannot inspect {}", path.display())),
@@ -73,15 +60,16 @@ fn root(path: &Path) -> Result<(u64, u64)> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("Torrent location unavailable: {}", path.display()))?;
     ensure!(
-        meta.is_dir() && fs::canonicalize(path)? == path,
+        meta.is_dir() && !platform_fs::is_link(&meta) && fs::canonicalize(path)? == path,
         "Torrent location changed: {}",
         path.display()
     );
-    Ok((meta.dev(), meta.ino()))
+    Ok(platform_fs::path_identity(path, &meta)?)
 }
 
 fn destination(path: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(!path.as_os_str().is_empty(), "Missing torrent destination");
+    platform_fs::validate_path(path)?;
     let path = std::path::absolute(path)?;
     for parent in path.ancestors() {
         if let Some(meta) = entry(parent)? {
@@ -110,7 +98,7 @@ fn destination(path: &Path) -> Result<(PathBuf, PathBuf)> {
 fn tree_size(path: &Path, device: u64) -> Result<u64> {
     let meta = entry(path)?.context("Torrent entry disappeared")?;
     ensure!(
-        meta.dev() == device,
+        platform_fs::path_identity(path, &meta)?.0 == device,
         "Nested mount point: {}",
         path.display()
     );
@@ -145,6 +133,10 @@ fn protected_sources(root: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
         for line in BufReader::new(read_file(&file.path())?).lines() {
             if let Some((_, name)) = line?.split_once('\t') {
                 let path = Path::new(name);
+                #[cfg(windows)]
+                let canonical = fs::canonicalize(path).ok();
+                #[cfg(windows)]
+                let path = canonical.as_deref().unwrap_or(path);
                 paths.insert(path.to_owned());
                 for parent in path.ancestors() {
                     if parent
@@ -171,7 +163,7 @@ fn inventory(base: &Path, id: &str) -> Result<Inodes> {
                 "Invalid torrent entry: {}",
                 path.display()
             );
-            result[i] = Some(meta.ino());
+            result[i] = Some(platform_fs::path_identity(&path, &meta)?.1);
         }
     }
     Ok(result)
@@ -323,21 +315,8 @@ struct Journal {
 }
 
 fn sync(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
+    platform_fs::sync_dir(dir)?;
     Ok(())
-}
-
-fn read_file(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Not a regular file: {}",
-        path.display()
-    );
-    Ok(file)
 }
 
 fn journal(dir: &Path) -> Result<Option<Journal>> {
@@ -560,7 +539,7 @@ fn create_or_resume(path: &Path) -> Result<()> {
     if let Some(meta) = entry(path)? {
         ensure!(meta.is_dir(), "Invalid staging directory");
     } else {
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        platform_fs::private_dir(path)?;
         sync(path.parent().context("Missing staging parent")?)?;
     }
     Ok(())
@@ -616,7 +595,8 @@ impl Transfer {
             if ino.is_some() {
                 let path = part(base, &m.id, suffix);
                 tree_size(&path, self.to.0)?;
-                rename(&path, &part(&m.to, &m.id, suffix))?;
+                platform_fs::move_new(&path, &part(&m.to, &m.id, suffix))
+                    .with_context(|| format!("Cannot move {}", path.display()))?;
             }
         }
         sync(&m.to)?;
@@ -644,41 +624,6 @@ impl Transfer {
         }
         sync(&m.from)
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename(from: &Path, to: &Path) -> Result<()> {
-    let source = CString::new(from.as_os_str().as_bytes())?;
-    let target = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL terminated and live for the duration of the call.
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("Cannot move {}", from.display()));
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename(from: &Path, to: &Path) -> Result<()> {
-    ensure!(
-        entry(to)?.is_none(),
-        "Destination occupied: {}",
-        to.display()
-    );
-    fs::rename(from, to)?;
-    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -725,19 +670,31 @@ fn mirror_file(
     action: Action,
     progress: &mut impl FnMut(&str),
 ) -> Result<()> {
+    let source_id = platform_fs::path_identity(from, source)?;
     let mut input = read_file(from)?;
+    ensure!(
+        platform_fs::identity(&input)? == source_id,
+        "Torrent source changed"
+    );
     let len = source.len();
     let mut total = 0;
     let mut a = [0; 65536];
     let mut b = [0; 65536];
     // After an interruption append only to an exact prefix of the same file.
     let prior = entry(to)?;
+    let mut copy_id = None;
     if let Some(meta) = &prior {
         ensure!(
-            meta.is_file() && meta.nlink() == 1 && meta.len() <= len,
+            meta.is_file() && platform_fs::single_link(to, meta)? && meta.len() <= len,
             "Invalid torrent copy"
         );
         let mut output = read_file(to)?;
+        let expected = platform_fs::path_identity(to, meta)?;
+        ensure!(
+            platform_fs::identity(&output)? == expected,
+            "Torrent copy changed"
+        );
+        copy_id = Some(expected);
         while total < meta.len() {
             let n = (meta.len() - total).min(a.len() as u64) as usize;
             input.read_exact(&mut a[..n])?;
@@ -750,12 +707,13 @@ fn mirror_file(
         }
     }
     if action == Action::Copy {
-        let mut output = OpenOptions::new()
-            .append(true)
-            .create_new(prior.is_none())
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(to)?;
+        let mut output = platform_fs::append_file(to, prior.is_none())?;
+        if let Some(expected) = copy_id {
+            ensure!(
+                platform_fs::identity(&output)? == expected && output.metadata()?.len() == total,
+                "Partial torrent copy changed"
+            );
+        }
         while total < len {
             let n = (len - total).min(a.len() as u64) as usize;
             input.read_exact(&mut a[..n])?;
@@ -769,11 +727,14 @@ fn mirror_file(
     } else {
         let copy = prior.context("Missing torrent copy")?;
         ensure!(total == len, "Truncated torrent copy");
-        for (path, before) in [(from, source), (to, &copy)] {
+        for (path, before, expected) in [
+            (from, source, source_id),
+            (to, &copy, copy_id.context("Missing torrent copy identity")?),
+        ] {
             let after = fs::symlink_metadata(path)?;
             ensure!(
-                after.dev() == before.dev()
-                    && after.ino() == before.ino()
+                !platform_fs::is_link(&after)
+                    && platform_fs::path_identity(path, &after)? == expected
                     && after.len() == len
                     && after.modified()? == before.modified()?,
                 "Torrent file changed while checking: {}",
@@ -790,6 +751,7 @@ fn mirror_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     const A: &str = "0123456789012345678901234567890123456789";
@@ -891,11 +853,14 @@ mod tests {
         assert!(execute(&f.dir, &moves, |_| {}).is_err());
         assert_eq!(fs::read(&foreign).unwrap(), b"occupied");
         fs::remove_file(foreign).unwrap();
-        let link = f.from.join(A).join("link");
-        symlink(&f.dir, &link).unwrap();
-        assert_eq!(f.plan().conflicts.len(), 1);
-        assert!(execute(&f.dir, &moves, |_| {}).is_err());
-        fs::remove_file(link).unwrap();
+        #[cfg(unix)]
+        {
+            let link = f.from.join(A).join("link");
+            symlink(&f.dir, &link).unwrap();
+            assert_eq!(f.plan().conflicts.len(), 1);
+            assert!(execute(&f.dir, &moves, |_| {}).is_err());
+            fs::remove_file(link).unwrap();
+        }
         fs::create_dir(f.from.join(B)).unwrap();
         fs::write(
             f.from.join(format!("{B}.external")),

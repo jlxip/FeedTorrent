@@ -4,6 +4,7 @@ import { publicationFlow } from './publication-flow.mjs';
 import { evidencePath } from './runtime.mjs';
 import { decryptVault, encryptVault } from './key-vault-fixture.mjs';
 import assert from 'node:assert/strict';
+import { checkPrivateFile } from './private-file.mjs';
 import { join } from 'node:path';
 import { readFile, readdir, writeFile, stat, mkdir } from 'node:fs/promises';
 import { createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
@@ -110,7 +111,7 @@ try {
   assert.equal(saved.revision, revision);
   assert(initialRevision < revision);
   for (const path of [join(authorDir, 'author.json'), join(postDir, 'post.json'), draftPath])
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    await checkPrivateFile(path);
   const seedBytes = decryptVault(author.vault, pw);
   const independentKey = createPublicKey(
     createPrivateKey({
@@ -191,7 +192,9 @@ try {
   await wait(() => download.done, 'WebTorrent reverse catalog download');
   for (const [path, bytes] of pkg.files) {
     const f = download.files.find(
-      (f) => f.path === Buffer.from(decoded.info.name).toString() + '/' + path.join('/'),
+      (f) =>
+        f.path.replaceAll('\\', '/') ===
+        Buffer.from(decoded.info.name).toString() + '/' + path.join('/'),
     );
     assert(f);
     assert.deepEqual(Buffer.from(await f.arrayBuffer()), Buffer.from(bytes));
@@ -223,7 +226,9 @@ try {
   });
   await wait(() => magnetTorrent.done, 'independent magnet-only catalog and dates', 90000);
   assert.equal(digest(magnetTorrent.infoBuffer).toString('hex'), hash);
-  const datesFile = magnetTorrent.files.find((f) => f.path.endsWith('/metadata/dates.json'));
+  const datesFile = magnetTorrent.files.find((f) =>
+    f.path.replaceAll('\\', '/').endsWith('/metadata/dates.json'),
+  );
   assert(datesFile);
   assert.deepEqual(JSON.parse(Buffer.from(await datesFile.arrayBuffer())), declared);
   pass(

@@ -2,6 +2,8 @@
 pub mod gate;
 mod install;
 use crate::*;
+#[cfg(windows)]
+pub use install::{guard_profile, profile_ready, run_helper};
 use reqwest::{Client, Url};
 use serde_json::json;
 use std::sync::{
@@ -121,8 +123,18 @@ fn newer(current: &semver::Version, tag: &str, prerelease: bool) -> Option<semve
         Some(candidate)
     }
 }
+fn archive_name(tag: &str, target: &str) -> String {
+    let extension = if target == "windows-amd64" {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("feedtorrent-{tag}-{target}.{extension}")
+}
+
 fn platform() -> Option<String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows-amd64".into()),
         ("macos", "aarch64") => Some("macos-arm64".into()),
         ("linux", "x86_64") => Some("linux-amd64".into()),
         ("openbsd", "x86_64") => {
@@ -229,11 +241,16 @@ impl Service {
         let current = version(env!("CARGO_PKG_VERSION"))?;
         let target = platform();
         let context = install::Context::new(dir, port).map_err(|e| format!("{e:#}"));
-        let completed = context
-            .as_ref()
-            .ok()
-            .and_then(|c| c.completed().ok())
-            .flatten();
+        let (completed, error) = match &context {
+            Ok(c) => match c.completed() {
+                Ok(completed) => (completed, String::new()),
+                Err(error) => (
+                    None,
+                    format!("Cannot verify the previous update: {error:#}"),
+                ),
+            },
+            Err(error) => (None, error.clone()),
+        };
         let (tx, view) = watch::channel(View {
             current: format!("v{}", env!("CARGO_PKG_VERSION")),
             instance: random_id()?,
@@ -242,7 +259,7 @@ impl Service {
             offer: None,
             last_check: None,
             next_check: 0,
-            error: String::new(),
+            error,
             check_error: String::new(),
             operation: None,
             done: 0,
@@ -390,7 +407,7 @@ impl Service {
                 {
                     continue;
                 }
-                let name = format!("feedtorrent-{}-{target}.tar.gz", release.tag_name);
+                let name = archive_name(&release.tag_name, target);
                 let asset = release.assets.iter().find(|a| a.name == name);
                 let sha = release
                     .assets
@@ -438,7 +455,7 @@ impl Service {
         }
         Ok(())
     }
-    fn install(self: &Arc<Self>, app: Arc<App>, id: &str) -> Result<String> {
+    fn install(self: &Arc<Self>, app: Arc<App>, id: &str) -> Result<(String, String)> {
         let _actions = self.actions.lock().unwrap();
         if self.stopped.load(Ordering::SeqCst) {
             bail!("FeedTorrent is stopping");
@@ -456,10 +473,10 @@ impl Service {
         if self.installing.swap(true, Ordering::SeqCst) {
             bail!("An application update is already running");
         }
-        if self.context.is_err() {
+        let context = self.context.as_ref().map_err(|error| {
             self.installing.store(false, Ordering::SeqCst);
-            bail!("{}", self.context.as_ref().err().unwrap());
-        }
+            anyhow!("{error}")
+        })?;
         let operation = match random_id() {
             Ok(id) => id,
             Err(e) => {
@@ -467,6 +484,9 @@ impl Service {
                 return Err(e);
             }
         };
+        // The current instance can disappear between two polls. Give the
+        // initiating tab the intended recovery path with the operation ID.
+        let recovery = context.recovery_path(&operation);
         self.gate.reset();
         self.cancel.send_replace(false);
         self.change(|v| {
@@ -475,7 +495,7 @@ impl Service {
             v.error.clear();
             v.done = 0;
             v.total = offer.size;
-            v.recovery.clear();
+            v.recovery.clone_from(&recovery);
         });
         let s = self.clone();
         let op = operation.clone();
@@ -484,10 +504,7 @@ impl Service {
             let result = tokio::select! { biased; _=cancelled.changed()=>Err(anyhow!("Application update cancelled")),r=s.prepare(&app,&offer,&op)=>r };
             match result {
                 Ok(prepared) => {
-                    s.change(|v| {
-                        v.phase = "restarting".into();
-                        v.recovery = prepared.recovery();
-                    });
+                    s.change(|v| v.phase = "restarting".into());
                     *s.prepared.lock().unwrap() = Some(prepared);
                     s.restart.send_replace(true);
                 }
@@ -497,16 +514,17 @@ impl Service {
                     s.change(|v| {
                         v.phase = "idle".into();
                         v.error = format!("{e:#}");
+                        v.recovery.clear();
                     });
                     s.installing.store(false, Ordering::SeqCst);
                 }
             }
         });
-        Ok(operation)
+        Ok((operation, recovery))
     }
     async fn prepare(&self, app: &App, offer: &Offer, op: &str) -> Result<install::Prepared> {
         let context = self.context.as_ref().map_err(|e| anyhow!(e.clone()))?;
-        let stage = context.stage()?;
+        let stage = context.stage(op)?;
         let response = self
             .client
             .get(&offer.checksum)
@@ -515,7 +533,7 @@ impl Service {
             .error_for_status()?;
         let sha = bounded(response, 4096, |_, _| {}).await?;
         let checksum = String::from_utf8(sha)?;
-        let name = format!("feedtorrent-{}-{}.tar.gz", offer.version, offer.target);
+        let name = archive_name(&offer.version, &offer.target);
         let mut fields = checksum.split_whitespace();
         let digest = fields.next().context("Missing package checksum")?;
         if digest.len() != 64
@@ -613,7 +631,7 @@ pub async fn command(State(app): State<Arc<App>>, Json(action): Json<Action>) ->
         }
         Action::Install { offer } => s
             .install(app.clone(), &offer)
-            .map(|operation| json!({"operation":operation})),
+            .map(|(operation, recovery)| json!({"operation":operation, "recovery":recovery})),
         Action::Cancel { operation } => {
             let _actions = s.actions.lock().unwrap();
             let v = s.view.borrow();
@@ -655,6 +673,17 @@ mod tests {
         assert!(newer(&alpha, "1.0.0-rc1", true).is_some());
         assert!(newer(&alpha, "1.0.0", false).is_some());
         assert!(version("../../bad").is_err());
+    }
+    #[test]
+    fn exact_release_asset_by_target() {
+        assert_eq!(
+            archive_name("v1.0.0-rc10", "windows-amd64"),
+            "feedtorrent-v1.0.0-rc10-windows-amd64.zip"
+        );
+        assert_eq!(
+            archive_name("v1.0.0", "linux-amd64"),
+            "feedtorrent-v1.0.0-linux-amd64.tar.gz"
+        );
     }
     #[test]
     fn release_authority_is_fixed() {

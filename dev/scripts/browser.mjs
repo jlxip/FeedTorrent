@@ -2,7 +2,7 @@ import { webLicenses } from './web-licenses.mjs';
 import { build } from 'esbuild';
 import { readFile, mkdir, cp, writeFile, rm, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -27,7 +27,7 @@ try {
   await rm(resolve(temp, '.ready'), { force: true });
   await cp(resolve(root, 'app/browser'), resolve(temp, 'browser'), {
     recursive: true,
-    filter: (path) => !path.includes('/wasm'),
+    filter: (path) => basename(path) !== 'wasm',
   });
   await cp(
     resolve(root, 'target/wasm32-unknown-unknown/release/feedtorrent_browser.wasm'),

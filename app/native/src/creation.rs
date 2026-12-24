@@ -414,6 +414,7 @@ async fn dispatch(app: Arc<App>, action: Action) -> Result<Value> {
     }
 }
 pub fn source_path(path: &Path) -> Result<PathBuf> {
+    crate::platform_fs::validate_path(path)?;
     if path
         .as_os_str()
         .to_str()
@@ -427,7 +428,7 @@ pub fn source_path(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
     for ancestor in absolute.ancestors() {
-        if fs::symlink_metadata(ancestor)?.is_symlink() {
+        if crate::platform_fs::is_link(&fs::symlink_metadata(ancestor)?) {
             bail!("Source symlinks are not supported: {}", ancestor.display());
         }
     }
@@ -544,6 +545,7 @@ pub fn prepare_common(
                 bail!("Creation canceled; draft preserved");
             }
             let logical = format!("{title}/{}", f.path.join("/"));
+            crate::platform_fs::validate_member(Path::new(&logical))?;
             let source = if d.copy_files
                 || Path::new(&f.source).starts_with(&stage)
                 || Path::new(&f.source).starts_with(fs::canonicalize(owner)?.join("posts"))
@@ -608,7 +610,7 @@ pub fn cleanup_staging(root: &Path, owner: &Path) -> Result<()> {
         }
         let marker = entry.path().join(".creation-owner");
         if fs::symlink_metadata(&marker)
-            .is_ok_and(|m| m.is_file() && !m.is_symlink() && m.len() < 4096)
+            .is_ok_and(|m| m.is_file() && !crate::platform_fs::is_link(&m) && m.len() < 4096)
             && fs::read(&marker)?
                 == owner
                     .to_str()

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir, mkdir, writeFile, stat } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { workspaceVersion } from '../scripts/version.mjs';
@@ -38,8 +38,21 @@ export function verifyPrebuilt(manifest, expected) {
   assert.equal(manifest.dirty, expected.dirty, 'Prebuilt source status differs');
   return true;
 }
-export async function describe(root = process.cwd()) {
-  const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+export function nativePlatform(platform = process.platform, arch = process.arch) {
+  const targets = {
+    darwin: 'macos-arm64',
+    linux: 'linux-amd64',
+    openbsd: 'openbsd-8.0-amd64',
+    win32: 'windows-amd64',
+  };
+  assert(Object.hasOwn(targets, platform), 'Unsupported package platform');
+  assert.equal(arch, platform === 'darwin' ? 'arm64' : 'x64', 'Unsupported package architecture');
+  return {
+    target: targets[platform],
+    executable: platform === 'win32' ? 'feedtorrent.exe' : 'feedtorrent',
+  };
+}
+export async function sourceHash(root) {
   const names = execFileSync(
       'git',
       ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
@@ -53,20 +66,22 @@ export async function describe(root = process.cwd()) {
     try {
       sources.push([name, sha(await readFile(join(root, name)))]);
     } catch (e) {
+      // Git lists the submodule directory. Node on Windows can report EPERM for it.
+      if (e.code === 'EPERM' && (await stat(join(root, name))).isDirectory()) continue;
       if (!['ENOENT', 'EISDIR'].includes(e.code)) throw e;
     }
+  return sha(JSON.stringify(sources));
+}
+export async function describe(root = process.cwd()) {
+  const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const { executable, target } = nativePlatform();
   return {
     format: 2,
     commit: git(['rev-parse', 'HEAD']),
     version: 'v' + (await workspaceVersion(root)),
-    source_sha256: sha(JSON.stringify(sources)),
-    binary_sha256: sha(await readFile(join(root, 'target/release/feedtorrent'))),
-    target:
-      process.platform === 'darwin'
-        ? 'macos-arm64'
-        : process.platform === 'linux'
-          ? 'linux-amd64'
-          : 'openbsd-8.0-amd64',
+    source_sha256: await sourceHash(root),
+    binary_sha256: sha(await readFile(join(root, 'target/release', executable))),
+    target,
     dirty: !!git(['status', '--porcelain']),
     web: await fileTree(join(root, 'dist/browser')),
     client: await fileTree(join(root, 'dist/client')),

@@ -2,7 +2,6 @@ use crate::*;
 use feedtorrent_libtorrent::TorrentDescription;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::os::unix::fs::MetadataExt;
 
 const MAX_METAINFO: u64 = 8 * 1024 * 1024;
 const SIDECARS: [&str; 5] = ["source", "info", "resume", "external", "transfer.json"];
@@ -38,7 +37,7 @@ fn describe(id: &str, data: &[u8]) -> Result<TorrentDescription> {
 
 fn check_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.is_symlink() || !meta.is_dir() || fs::canonicalize(path)? != path {
+    if platform_fs::is_link(&meta) || !meta.is_dir() || fs::canonicalize(path)? != path {
         bail!("Symlink or invalid torrent folder: {}", path.display())
     }
     Ok(())
@@ -62,7 +61,7 @@ impl<'a> Folder<'a> {
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
-            Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => {
+            Ok(metadata) if !metadata.is_file() || !platform_fs::single_link(&path, &metadata)? => {
                 bail!("Unsafe torrent sidecar: {}", path.display())
             }
             Ok(_) => Ok(true),
@@ -169,6 +168,7 @@ impl<'a> Folder<'a> {
         let mut directories = BTreeSet::new();
         if let Some(d) = desc {
             for file in &d.files {
+                platform_fs::validate_member(Path::new(&file.name))?;
                 let path = self.path.join(&file.name);
                 if !path.starts_with(self.path) {
                     bail!("Invalid torrent member path")
@@ -187,7 +187,7 @@ impl<'a> Folder<'a> {
                 let entry = entry?;
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path)?;
-                if meta.is_symlink() {
+                if platform_fs::is_link(&meta) {
                     bail!("Symlink in torrent folder: {}", path.display())
                 }
                 if dir == self.path && inventory.name.is_empty() {
@@ -199,7 +199,7 @@ impl<'a> Folder<'a> {
                     }
                     pending.push(path);
                 } else {
-                    if !meta.is_file() || meta.nlink() != 1 {
+                    if !meta.is_file() || !platform_fs::single_link(&path, &meta)? {
                         bail!("Unsafe torrent file: {}", path.display())
                     }
                     if desc.is_some() && expected.get(&path).is_none_or(|len| meta.len() > *len) {
@@ -280,7 +280,7 @@ impl<'a> Folder<'a> {
                 fs::remove_file(self.sidecar(suffix))?;
             }
         }
-        File::open(self.path.parent().context("Missing torrent root")?)?.sync_all()?;
+        platform_fs::sync_dir(self.path.parent().context("Missing torrent root")?)?;
         Ok(())
     }
 }
@@ -454,7 +454,7 @@ impl Engine {
                     Ok("Ready")
                 })();
                 rows.push(json!({
-                    "id": id, "name": name, "size": size, "path": path,
+                    "id": id, "name": name, "size": size, "path": platform_fs::display_path(&path),
                     "can_delete": can_delete, "can_recover": result.is_ok(), "can_open": !conflict,
                     "status": result.map(str::to_owned).unwrap_or_else(|error| format!("{error:#}")),
                 }));
@@ -509,7 +509,10 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::fs::hard_link as link;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link;
 
     const TORRENT: &[u8] =
         b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:00000000000000000000ee";
@@ -590,9 +593,9 @@ mod tests {
         let original = f.root.join("outside");
         fs::write(&original, b"x").unwrap();
         fs::remove_file(f.path.join("x")).unwrap();
-        symlink(&original, f.path.join("x")).unwrap();
+        link(&original, f.path.join("x")).unwrap();
         assert!(scan().is_err());
-        symlink(&original, folder.sidecar("source")).unwrap();
+        link(&original, folder.sidecar("source")).unwrap();
         assert!(folder.metainfo("source").is_err());
         fs::write(folder.sidecar("transfer.json"), br#"{"version":99}"#).unwrap();
         assert!(folder.managed().is_err());

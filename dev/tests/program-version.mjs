@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { testedBinary } from './runtime.mjs';
 import bencode from 'bencode';
 import { temporary, startApp, wait, cleanup } from './helpers.mjs';
 import { workspaceVersion } from '../scripts/version.mjs';
 import { verifyVersion } from '../ci/package.mjs';
 
 const version = await workspaceVersion();
-await verifyVersion(
-  resolve(process.env.FEEDTORRENT_TEST_BINARY || 'target/release/feedtorrent'),
-  version,
-);
+await verifyVersion(testedBinary, version);
 console.log(`PASS --version reports v${version} outside Git with no PATH or application data`);
 const root = await temporary();
 let app;

@@ -10,6 +10,7 @@ import stat
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
@@ -60,10 +61,16 @@ class Selection(unittest.TestCase):
         return p.select_build(REPO, COMMIT, get, NOW)
 
     def test_exact_successful_build_selects_only_final_artifacts(self):
-        result = self.select(artifact_list=artifacts() + [dict(name="candidate-linux-amd64")])
+        self.assertTrue({"windows-build", "windows-native", "windows-ui", "windows-amd64"}.issubset(p.JOBS))
+        result = self.select(artifact_list=artifacts() + [dict(name="candidate-linux-amd64"),
+                                                        dict(name="candidate-windows-amd64")])
         self.assertEqual(result["run_id"], 1)
-        self.assertEqual(result["artifact_ids"], [10, 11, 12])
-        self.assertEqual(result["web_artifact_id"], 13)
+        self.assertEqual(result["artifact_ids"], [10, 11, 12, 13])
+        self.assertEqual(result["web_artifact_id"], 14)
+        candidates = artifacts()
+        candidates[3]["name"] = "candidate-windows-amd64"
+        with self.assertRaises(RuntimeError):
+            self.select(artifact_list=candidates)
 
     def test_wrong_commit_repo_event_branch_workflow_and_non_success_are_ineligible(self):
         for change in [dict(head_sha=OTHER), dict(head_branch="feature"), dict(event="workflow_dispatch"),
@@ -87,12 +94,14 @@ class Selection(unittest.TestCase):
     def test_expired_missing_empty_duplicate_or_different_commit_artifacts_rejected(self):
         for change in [dict(expired=True), dict(size_in_bytes=0), dict(expires_at="2025-12-31T00:00:00Z"),
                        dict(workflow_run=dict(id=2, head_sha=COMMIT)), dict(workflow_run=dict(id=1, head_sha=OTHER))]:
-            for index in [1, 3]:
+            for index in range(len(artifacts())):
                 changed = artifacts()
                 changed[index].update(change)
                 with self.subTest(change=change, index=index), self.assertRaises(RuntimeError):
                     self.select(artifact_list=changed)
-        for changed in [artifacts()[:-1], artifacts() + [artifacts()[0]]]:
+        reused = artifacts()
+        reused[3]["id"] = reused[2]["id"]
+        for changed in [artifacts()[:-1], artifacts() + [artifacts()[0]], reused]:
             with self.assertRaises(RuntimeError):
                 self.select(artifact_list=changed)
 
@@ -108,7 +117,7 @@ class Selection(unittest.TestCase):
                 return {"jobs": jobs()}
             return {"artifacts": [dict(name="diagnostic")] * 100 if page == 1 else artifacts(2)}
 
-        self.assertEqual(p.select_build(REPO, COMMIT, get, NOW)["artifact_ids"], [20, 21, 22])
+        self.assertEqual(p.select_build(REPO, COMMIT, get, NOW)["artifact_ids"], [20, 21, 22, 23])
         self.assertEqual(sum("page=2" in url for url in calls), 2)
 
 
@@ -128,8 +137,10 @@ class Packages(unittest.TestCase):
 
     def archive(self, target, info_changes=None, corrupt_binary=False, unsafe=None, mode=0o755):
         root = f"feedtorrent-{COMMIT[:12]}-{target}"
-        path = self.packages / (root + ".tar.gz")
+        path = self.packages / (root + p.suffix(target))
         binary = b"foreign executable: never run during promotion " + target.encode()
+        if target == p.WINDOWS:
+            binary = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86" + bytes(18) + b"\x0b\x02" + binary
         info = dict(commit=COMMIT, version=self.plan["tag"], tag=None, dirty=False, target=target, license="GPL-3.0-only",
                     binary_sha256=p.sha(binary), source_sha256="c" * 64, tools={"rustc": "original"},
                     dependencies=["original base library"], native={"webtorrent": True})
@@ -138,6 +149,12 @@ class Packages(unittest.TestCase):
                  "BUILD-INFO.json": json.dumps(info).encode(), "THIRD_PARTY.json": b'{"license":"same"}',
                  "licenses/FEEDTORRENT-LICENSE": b"GPLv3", "licenses/FEEDTORRENT-BEP-LICENSE": b"MIT",
                  "licenses/MIT.txt": b"original license"}
+        if target == p.WINDOWS:
+            files["feedtorrent.exe"] = files.pop("feedtorrent")
+            files["THIRD_PARTY.json"] = b'[{"name":"fixture","license":"MIT"}]'
+            p.write_windows(path, root, files.items())
+            Path(str(path) + ".sha256").write_text(f"{p.sha(path.read_bytes())}  {path.name}\n")
+            return files
         with tarfile.open(path, "w:gz") as tar:
             directory = tarfile.TarInfo(root)
             directory.type = tarfile.DIRTYPE
@@ -162,14 +179,26 @@ class Packages(unittest.TestCase):
 
     def test_promotes_all_targets_preserving_bytes_permissions_licenses_and_provenance(self):
         # BSD tar can include the regular-file type bits in the mode field.
-        self.archive(p.TARGETS[-1], mode=0o100755)
+        self.archive("openbsd-8.0-amd64", mode=0o100755)
+        windows = self.archive(p.WINDOWS)
         before = {path.name: path.read_bytes() for path in self.packages.iterdir()}
         self.promote()
-        self.assertEqual(len(list(self.output.iterdir())), 6)
+        self.assertEqual(len(list(self.output.iterdir())), 8)
         self.assertEqual({path.name: path.read_bytes() for path in self.packages.iterdir()}, before)
         for target in p.TARGETS:
-            path = self.output / f"feedtorrent-{self.plan['tag']}-{target}.tar.gz"
+            path = self.output / f"feedtorrent-{self.plan['tag']}-{target}{p.suffix(target)}"
             self.assertEqual(Path(str(path) + ".sha256").read_text(), f"{p.sha(path.read_bytes())}  {path.name}\n")
+            if target == p.WINDOWS:
+                with zipfile.ZipFile(path) as archive:
+                    prefix = path.stem + "/"
+                    self.assertEqual(set(archive.namelist()), {prefix + name for name in windows})
+                    for name, data in windows.items():
+                        if name != "BUILD-INFO.json":
+                            self.assertEqual(archive.read(prefix + name), data)
+                    info = json.loads(archive.read(prefix + "BUILD-INFO.json"))
+                    self.assertEqual(info, dict(json.loads(windows["BUILD-INFO.json"]), tag=self.plan["tag"],
+                                                promotion=dict(run_id=1, run_url=self.plan["run_url"])))
+                continue
             with tarfile.open(path) as tar:
                 root = path.name.removesuffix(".tar.gz")
                 self.assertEqual(tar.extractfile(root + "/feedtorrent").read(), b"foreign executable: never run during promotion " + target.encode())
@@ -187,12 +216,14 @@ class Packages(unittest.TestCase):
     def test_metadata_binary_and_mode_mismatch_leave_no_publishable_output(self):
         for change in [dict(commit=OTHER), dict(version="v9.9.9"), dict(target="wrong"), dict(dirty=True),
                        dict(license="MIT"), dict(tag="v1.2.3-rc47"), dict(source_sha256="d" * 64)]:
-            self.archive(p.TARGETS[-1], info_changes=change)
-            with self.subTest(change=change), self.assertRaises(RuntimeError):
-                self.promote()
-            self.assertFalse(self.output.exists())
+            for target in ("openbsd-8.0-amd64", p.WINDOWS):
+                self.archive(target, info_changes=change)
+                with self.subTest(target=target, change=change), self.assertRaises(RuntimeError):
+                    self.promote()
+                self.assertFalse(self.output.exists())
+                self.archive(target)
         for options in [dict(corrupt_binary=True), dict(mode=0o644)]:
-            self.archive(p.TARGETS[-1], **options)
+            self.archive("openbsd-8.0-amd64", **options)
             with self.assertRaises(RuntimeError):
                 self.promote()
             self.assertFalse(self.output.exists())
@@ -201,10 +232,102 @@ class Packages(unittest.TestCase):
         for name, kind in [("ROOT/../escape", tarfile.REGTYPE), ("/absolute", tarfile.REGTYPE),
                            ("other/file", tarfile.REGTYPE), ("ROOT/link", tarfile.SYMTYPE),
                            ("ROOT/link", tarfile.LNKTYPE), ("ROOT/feedtorrent", tarfile.REGTYPE)]:
-            self.archive(p.TARGETS[-1], unsafe=(name, kind))
+            self.archive("openbsd-8.0-amd64", unsafe=(name, kind))
             with self.subTest(name=name, kind=kind), self.assertRaises(RuntimeError):
                 self.promote()
             self.assertFalse(self.output.exists())
+
+    def test_windows_zip_rejects_reserved_aliased_duplicate_special_and_incomplete_entries(self):
+        path = next(self.packages.glob("*.zip"))
+        for name in ("licenses/../outside", "licenses/CON.txt", "licenses/sub\\file", "licenses/name.",
+                     "licenses/lpt1", "licenses/offer:stream", "licenses/MIT.TXT", "licenses/MIT.txt/child",
+                     "licenses/link", "licenses/reparse", "licenses/" + "a" * 256, "user/keys", "other.exe", "C:/file"):
+            self.archive(p.WINDOWS)
+            with zipfile.ZipFile(path, "a") as archive:
+                entry = zipfile.ZipInfo()
+                entry.filename = path.stem + "/" + name
+                kind = stat.S_IFLNK if name == "licenses/link" else stat.S_IFREG
+                entry.external_attr = (kind | 0o644) << 16
+                if name == "licenses/reparse":
+                    entry.external_attr |= 0x400
+                archive.writestr(entry, b"invalid", compress_type=zipfile.ZIP_DEFLATED)
+            Path(str(path) + ".sha256").write_text(f"{p.sha(path.read_bytes())}  {path.name}\n")
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                self.promote()
+            self.assertFalse(self.output.exists())
+        for name in ("feedtorrent.exe", *p.REQUIRED):
+            files = self.archive(p.WINDOWS)
+            del files[name]
+            p.write_windows(path, path.stem, files.items())
+            Path(str(path) + ".sha256").write_text(f"{p.sha(path.read_bytes())}  {path.name}\n")
+            with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, "Missing package file"):
+                self.promote()
+            self.assertFalse(self.output.exists())
+        self.archive(p.WINDOWS, corrupt_binary=True)
+        with self.assertRaisesRegex(RuntimeError, "Executable hash"):
+            self.promote()
+        self.assertFalse(self.output.exists())
+        files = self.archive(p.WINDOWS)
+        files["feedtorrent.exe"] = files["feedtorrent.exe"].replace(b"\x64\x86", b"\x4c\x01")
+        p.write_windows(path, path.stem, files.items())
+        Path(str(path) + ".sha256").write_text(f"{p.sha(path.read_bytes())}  {path.name}\n")
+        with self.assertRaisesRegex(RuntimeError, "x64 Windows executable"):
+            self.promote()
+        self.assertFalse(self.output.exists())
+
+    def test_windows_zip_matches_local_headers_and_central_directory(self):
+        path = next(self.packages.glob("*.zip"))
+        for index in (6, 8, 14, 18, 22, 28, 30):
+            self.archive(p.WINDOWS)
+            data = bytearray(path.read_bytes())
+            data[index] ^= 1
+            path.write_bytes(data)
+            Path(str(path) + ".sha256").write_text(f"{p.sha(data)}  {path.name}\n")
+            with self.subTest(offset=index), self.assertRaisesRegex(RuntimeError, "Inconsistent ZIP header"):
+                self.promote()
+            self.assertFalse(self.output.exists())
+
+    def test_windows_candidate_matches_native_and_ui_manifest_without_execution(self):
+        files = self.archive(p.WINDOWS)
+        root = next(self.packages.glob("*.zip")).stem
+        stage = self.root / root
+        for name, data in files.items():
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        self.output.mkdir()
+        package = self.output / (root + ".zip")
+        with patch.object(sys, "argv", ["promote.py", "pack-windows", str(stage), str(package)]):
+            p.main()
+        Path(str(package) + ".sha256").write_text(f"{p.sha(package.read_bytes())}  {package.name}\n")
+        with zipfile.ZipFile(package) as archive:
+            for member in archive.infolist():
+                self.assertEqual(member.compress_type, zipfile.ZIP_DEFLATED)
+                self.assertFalse(member.is_dir() or member.flag_bits or member.extra)
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            Path("Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3-rc47"\n')
+            manifest = dict(json.loads(files["BUILD-INFO.json"]), format=2)
+            Path(".runtime/ci").mkdir(parents=True)
+            prebuilt = Path(".runtime/ci/prebuilt.json")
+            prebuilt.write_text(json.dumps(manifest))
+            exe = Path("target/release/feedtorrent.exe")
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(files["feedtorrent.exe"])
+            with patch.object(sys, "argv", ["promote.py", "verify-windows"]), \
+                    patch.object(p.subprocess, "check_output", return_value=COMMIT + "\n"):
+                p.main()
+                for key in ("format", "version", "target", "commit", "binary_sha256", "source_sha256", "dirty"):
+                    prebuilt.write_text(json.dumps(dict(manifest, **{key: "wrong"})))
+                    with self.subTest(field=key), self.assertRaisesRegex(RuntimeError, "tested inputs"):
+                        p.main()
+                prebuilt.write_text(json.dumps(manifest))
+                exe.write_bytes(b"untested")
+                with self.assertRaisesRegex(RuntimeError, "tested inputs"):
+                    p.main()
+        finally:
+            os.chdir(previous)
 
     def test_select_cli_records_exact_download_ids_and_packages_cli_uses_that_plan(self):
         class Response(io.BytesIO):
@@ -235,10 +358,22 @@ class Packages(unittest.TestCase):
                     patch.object(p, "build_opener", return_value=Opener()), \
                     patch.object(p, "select_build", side_effect=lambda repo, commit, get: real_select(repo, commit, get, NOW)):
                 p.main()
-            self.assertEqual(output.read_text(), "existing-output=keep\nrun-id=1\nartifact-ids=10,11,12\nweb-artifact-id=13\n")
+            self.assertEqual(output.read_text(), "existing-output=keep\nrun-id=1\nartifact-ids=10,11,12,13\nweb-artifact-id=14\n")
             with patch.object(sys, "argv", ["promote.py", "packages"]):
                 p.main()
-            self.assertEqual(len(list(self.output.iterdir())), 6)
+            self.assertEqual(len(list(self.output.iterdir())), 8)
+            web = Path(".runtime/web")
+            for name in p.WEB_REQUIRED:
+                file = web / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"\0asm" if name.endswith(".wasm") else name.encode())
+            (web / "browser-build.json").write_text(json.dumps(dict(commit=COMMIT, version=self.plan["version"],
+                                                                    dirty=False, license="GPL-3.0-only")))
+            with patch.object(sys, "argv", ["promote.py", "web"]):
+                p.main()
+            self.assertEqual(len(list(self.output.glob("*.tar.gz"))), 4)
+            self.assertEqual(len(list(self.output.glob("*.zip"))), 1)
+            self.assertEqual(len(list(self.output.glob("*.sha256"))), 5)
         finally:
             os.chdir(previous)
 

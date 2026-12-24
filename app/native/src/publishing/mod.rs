@@ -237,26 +237,31 @@ impl Client {
     }
 }
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
-    if fs::metadata(path)?.len() > MAX_LIBRARY as u64 {
+    let file = platform_fs::read_file(path)?;
+    if file.metadata()?.len() > MAX_LIBRARY as u64 {
         bail!("Publishing data exceeds 256 MiB")
-    };
-    Ok(fs::read(path)?)
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LIBRARY as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LIBRARY {
+        bail!("Publishing data exceeds 256 MiB")
+    }
+    Ok(bytes)
 }
 pub(super) fn save(path: &Path, data: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let tmp = path.with_extension(format!("tmp-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut file = platform_fs::private_file(&tmp)?;
     let result = (|| {
         file.write_all(data)?;
         file.sync_all()?;
-        fs::rename(&tmp, path)?;
+        drop(file);
+        platform_fs::replace(&tmp, path)?;
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        File::open(path.parent().context("Missing parent")?)?.sync_all()?;
+        platform_fs::sync_dir(path.parent().context("Missing parent")?)?;
         Ok(())
     })();
     if result.is_err() {

@@ -24,6 +24,7 @@ pub(super) fn validate(entries: &mut Entries) -> Result<Packages> {
         let mut files = vec![];
         let mut names = BTreeSet::new();
         for (i, file) in desc.files.iter().enumerate() {
+            platform_fs::validate_member(Path::new(&file.name))?;
             let name = file.name.split('/').map(str::to_owned).collect::<Vec<_>>();
             if !feedtorrent_core::imports::safe_path(&name) || !names.insert(&file.name) {
                 bail!("Unsafe or duplicate published file path");
@@ -71,7 +72,7 @@ impl Drop for Install {
 
 fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => bail!("Unsafe destination: {}", path.display()),
+        Ok(meta) if platform_fs::is_link(&meta) => bail!("Unsafe destination: {}", path.display()),
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
@@ -112,7 +113,7 @@ fn prepare(record: &Record, pack: &mut files::Package) -> Result<Scratch> {
         if exists(&target)? {
             bail!("Duplicate file in backup: {}", file.name);
         }
-        if let Err(error) = fs::rename(source.as_path(), &target) {
+        if let Err(error) = platform_fs::move_new(source.as_path(), &target) {
             if error.kind() != io::ErrorKind::CrossesDevices {
                 return Err(error.into());
             }
@@ -126,13 +127,13 @@ fn prepare(record: &Record, pack: &mut files::Package) -> Result<Scratch> {
             output.sync_all()?;
             copied = true;
         }
-        File::open(target.parent().unwrap())?.sync_all()?;
+        platform_fs::sync_dir(target.parent().unwrap())?;
         *source = target;
     }
     if copied {
         files::verify(pack)?;
     }
-    File::open(&staging.0)?.sync_all()?;
+    platform_fs::sync_dir(&staging.0)?;
     Ok(staging)
 }
 
@@ -164,7 +165,7 @@ pub(super) fn install(dir: &Path, packages: Packages) -> Result<Install> {
         if !available(&record)? {
             bail!("Backup destination changed: {}", record.id);
         }
-        fs::rename(&temp.0, &record.path)?;
+        platform_fs::move_new(&temp.0, &record.path)?;
         install.created.push(record.path.clone());
         let source = storage::sidecar(&record, "source")?;
         let mut output = create(&source)?;

@@ -6,8 +6,10 @@ import { temporary, startApp, cleanup, wait } from './helpers.mjs';
 import { evidencePath } from './runtime.mjs';
 import { releaseFixture, sha } from './application-updates-fixture.mjs';
 
+const windows = process.platform === 'win32';
+const name = windows ? 'feedtorrent.exe' : 'feedtorrent';
 const root = await temporary(),
-  original = resolve(process.env.FEEDTORRENT_TEST_BINARY || 'target/release/feedtorrent'),
+  original = resolve(process.env.FEEDTORRENT_TEST_BINARY || join('target/release', name)),
   originalHash = sha(await readFile(original));
 const selection = process.argv
   .find((s) => s.startsWith('--cases='))
@@ -20,23 +22,23 @@ const pass = (name) => {
   report.cases.push(name);
   console.log('PASS ' + name);
 };
-async function check() {
-  await app.api('/api/updates', { action: 'check' });
+async function check(client = app) {
+  await client.api('/api/updates', { action: 'check' });
   return wait(async () => {
-    const v = await app.api('/api/updates');
+    const v = await client.api('/api/updates');
     return v.phase === 'idle' && v;
   }, 'release check');
 }
-async function install() {
-  const v = await check();
+async function install(client = app) {
+  const v = await check(client);
   assert(v.offer, v.check_error);
-  const accepted = await app.api('/api/updates', { action: 'install', offer: v.offer.id });
+  const accepted = await client.api('/api/updates', { action: 'install', offer: v.offer.id });
   return accepted.operation;
 }
 try {
   fixture = await releaseFixture(join(root, 'https'));
   await fixture.packageRelease();
-  const executable = join(root, 'feedtorrent');
+  const executable = join(root, name);
   await copyFile(original, executable);
   const directory = join(root, 'app');
   if (enabled('tls')) {
@@ -142,7 +144,21 @@ try {
     pass('update API rejects foreign offers, missing session/Origin and extra path or URL fields');
   }
   if (enabled('packages')) {
-    for (const mode of ['checksum', 'traversal', 'link', 'wrong-version', 'probe-fail']) {
+    const modes = ['checksum', 'traversal', 'link', 'wrong-version', 'probe-fail'];
+    if (windows)
+      modes.push(
+        'duplicate',
+        'case-alias',
+        'reserved',
+        'stream',
+        'missing-license',
+        'wrong-machine',
+        'empty-notices',
+        'wrong-license',
+        'short-commit',
+        'missing-source',
+      );
+    for (const mode of modes) {
       await fixture.packageRelease('v99.0.0', mode);
       const pid = app.child.pid;
       await install();
@@ -259,7 +275,8 @@ try {
     await fixture.packageRelease();
     const mode = (await stat(root)).mode & 0o777;
     try {
-      await chmod(root, 0o500);
+      if (windows) execFileSync('icacls.exe', [root, '/deny', '*S-1-1-0:(AD)']);
+      else await chmod(root, 0o500);
       await install();
       const denied = await wait(async () => {
         const v = await app.api('/api/updates');
@@ -269,11 +286,13 @@ try {
       assert.equal(sha(await readFile(executable)), originalHash);
       assert.equal((await app.api()).ready, true);
     } finally {
-      await chmod(root, mode);
+      if (windows) execFileSync('icacls.exe', [root, '/remove:d', '*S-1-1-0']);
+      else await chmod(root, mode);
     }
     pass('unwritable executable directory fails before restart and preserves the running instance');
   }
   if (enabled('waiting')) {
+    await fixture.packageRelease();
     const password = 'update integration backup password';
     await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
     const backup = await app.api('/api/publishing/backup?prepare=true&full=true');
@@ -302,7 +321,13 @@ try {
       'prepared backups delay restart, new sensitive work is rejected, and cancel resumes publication',
     );
   }
-  if (enabled('recovery')) {
+  if (windows) {
+    await app.stop();
+    app = null;
+    const { windowsHandoffs } = await import('./application-updates-windows.mjs');
+    await windowsHandoffs({ root, fixture, original, originalHash, pass, enabled, install });
+  }
+  if (!windows && enabled('recovery')) {
     await fixture.packageRelease('v99.0.0', 'exec-fail');
     const prior = await app.api('/api/updates');
     const recoverOperation = await install();
@@ -335,7 +360,7 @@ try {
       return v;
     };
   }
-  if (enabled('success')) {
+  if (!windows && enabled('success')) {
     await fixture.packageRelease('v99.0.0');
     const pid = app.child.pid,
       successOperation = await install();
@@ -368,7 +393,7 @@ try {
     );
     assert.equal(journal.status, 'installed');
   }
-  if (enabled('instances')) {
+  if (!windows && enabled('instances')) {
     const place = join(root, 'instances');
     await mkdir(place);
     const binary = join(place, 'feedtorrent');

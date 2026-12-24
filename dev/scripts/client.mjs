@@ -3,7 +3,7 @@ import { clientSources } from '../ci/client.mjs';
 import { build } from 'esbuild';
 import { readFile, mkdir, cp, rm, rename, writeFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -27,7 +27,7 @@ await mkdir(temp, { recursive: true });
 try {
   await cp(resolve(root, 'lib/client'), temp, {
     recursive: true,
-    filter: (path) => !path.includes('/wasm'),
+    filter: (path) => basename(path) !== 'wasm',
   });
   await cp(
     resolve(root, 'target/wasm32-unknown-unknown/release/feedtorrent_client.wasm'),

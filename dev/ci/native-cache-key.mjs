@@ -7,7 +7,9 @@ import { resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '../..');
 const run = (name, args) => execFileSync(name, args, { cwd: root, encoding: 'utf8' }).trim();
 const target = process.env.NATIVE_CACHE_TARGET;
-if (!['macos-arm64', 'linux-amd64'].includes(target)) throw Error('Unknown native cache target');
+const windows = target === 'windows-amd64';
+if (!windows && !['macos-arm64', 'linux-amd64'].includes(target))
+  throw Error('Unknown native cache target');
 
 const inputs = {
   target,
@@ -24,13 +26,14 @@ const inputs = {
     'rev-parse',
     'HEAD:deps/libdatachannel',
   ]),
-  platform: run('uname', ['-s', '-m']),
-  compiler: run('c++', ['--version']),
+  platform: windows ? [process.platform, process.arch, root] : run('uname', ['-s', '-m']),
+  compiler: windows ? process.env.VCToolsVersion : run('c++', ['--version']),
   cmake: run('cmake', ['--version']),
   ninja: run('ninja', ['--version']),
-  pkgConfig: run('pkg-config', ['--version']),
+  pkgConfig: windows ? undefined : run('pkg-config', ['--version']),
   scripts: [
     'dev/scripts/native-deps.sh',
+    ...(windows ? ['dev/cmake/windows.cmake', 'dev/scripts/windows.ps1'] : []),
     'dev/cmake/native.cmake',
     'dev/cmake/webtorrent-admission.cmake',
     'lib/backends/libtorrent/src/native/websocket_tracker_connection.cpp',
@@ -77,6 +80,17 @@ if (target === 'macos-arm64') {
   ]);
   inputs.sdk = run('xcrun', ['--show-sdk-path']);
   inputs.deployment = '15.0'; // native-deps.sh's default and dev/ci/run.sh's target
+} else if (windows) {
+  if (
+    process.platform !== 'win32' ||
+    process.arch !== 'x64' ||
+    !inputs.compiler ||
+    !process.env.WindowsSDKVersion
+  )
+    throw Error('Expected the x64 MSVC developer environment');
+  inputs.sdk = process.env.WindowsSDKVersion;
+  inputs.compilerPath = process.env.VCToolsInstallDir;
+  inputs.perl = run('perl', ['-v']);
 } else {
   inputs.packages = run('dpkg-query', [
     '-W',

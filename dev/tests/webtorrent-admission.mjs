@@ -37,9 +37,24 @@ export async function admissionRegression() {
     answers = 0,
     flooding = false;
   const rss = () =>
-    Number(
-      execFileSync('ps', ['-o', 'rss=', '-p', String(app.child.pid)], { encoding: 'utf8' }).trim(),
-    );
+    process.platform === 'win32'
+      ? Number(
+          execFileSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              '(Get-Process -Id ' + app.child.pid + ').WorkingSet64',
+            ],
+            { encoding: 'utf8' },
+          ).trim(),
+        ) / 1024
+      : Number(
+          execFileSync('ps', ['-o', 'rss=', '-p', String(app.child.pid)], {
+            encoding: 'utf8',
+          }).trim(),
+        );
   try {
     tr = await signaling(join(root, 'tls'), { ipv4Only: true });
     tr.setOfferer('browser');

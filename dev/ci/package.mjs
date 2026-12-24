@@ -14,11 +14,26 @@ import {
   readdir,
   stat,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve, basename } from 'node:path';
+import { release as osRelease, tmpdir } from 'node:os';
+import { join, resolve, basename, dirname, toNamespacedPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { workspaceVersion } from '../scripts/version.mjs';
+import { nativePlatform, sourceHash } from './prebuilt.mjs';
+
+const windows = process.platform === 'win32';
+// Reject third-party and redistributable DLLs even if the build machine has them installed.
+const systemDlls = new Set(
+  [
+    'advapi32 bcrypt bcryptprimitives cfgmgr32 combase comctl32 comdlg32 crypt32 cryptbase dbghelp',
+    'dnsapi gdi32 iphlpapi kernel32 kernelbase mswsock ncrypt netapi32 ntdll ole32 oleaut32',
+    'powrprof psapi rpcrt4 secur32 setupapi shell32 shcore shlwapi user32 userenv',
+    'version winmm ws2_32',
+  ]
+    .join(' ')
+    .split(' ')
+    .map((name) => name + '.dll'),
+);
 
 const command = (name, args = [], options = {}) =>
   execFileSync(name, args, {
@@ -66,6 +81,13 @@ export function auditDependencies(platform, output) {
         ),
         `Unexpected Linux library: ${path}`,
       );
+    } else if (platform === 'win32') {
+      if (!/\.dll$/i.test(line.trim())) continue;
+      path = line.trim().toLowerCase();
+      assert(
+        systemDlls.has(path) || /^api-ms-win-core-[a-z0-9-]+\.dll$/.test(path),
+        'Unexpected Windows library: ' + path,
+      );
     } else if (platform === 'openbsd') {
       const fields = line.trim().split(/\s+/);
       if (!['rlib', 'ld.so'].includes(fields[2])) continue;
@@ -79,7 +101,7 @@ export function auditDependencies(platform, output) {
     dependencies.push(path);
   }
   assert(dependencies.length, 'No runtime dependencies inspected');
-  return dependencies;
+  return platform === 'win32' ? [...new Set(dependencies)] : dependencies;
 }
 
 export async function verifyVersion(binary, version, tag = null) {
@@ -90,7 +112,7 @@ export async function verifyVersion(binary, version, tag = null) {
     const output = execFileSync(binary, ['--version'], {
       cwd: root,
       encoding: 'utf8',
-      env: { PATH: '', HOME: root },
+      env: windows ? { SystemRoot: process.env.SystemRoot, PATH: '' } : { PATH: '', HOME: root },
       timeout: 10000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -107,10 +129,17 @@ export async function smoke(binary, version) {
   const root = await mkdtemp(join(tmpdir(), 'feedtorrent-smoke-'));
   let child, exit;
   try {
+    const base = windows ? dirname(binary) : root;
+    if (windows) {
+      for (const name of ['user', 'torrents'])
+        await assert.rejects(stat(join(base, name)), { code: 'ENOENT' });
+    }
     await mkdir(join(root, 'home'));
     child = spawn(binary, ['--no-open', '--isolated', '--peer-port', '0', '--http-port', '0'], {
       cwd: root,
-      env: { ...process.env, HOME: join(root, 'home'), PATH: '/usr/bin:/bin' },
+      env: windows
+        ? { SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root, PATH: '' }
+        : { ...process.env, HOME: join(root, 'home'), PATH: '/usr/bin:/bin' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let logs = '';
@@ -156,7 +185,10 @@ export async function smoke(binary, version) {
     assert.equal(snapshot.status, 200);
     assert.equal(typeof (await snapshot.json()), 'object');
     // Match the service/native-suite shutdown in non-interactive CI sessions.
-    child.kill('SIGTERM');
+    if (windows) {
+      const { stopWindows } = await import('../tests/windows-stop.mjs');
+      await stopWindows(child.pid);
+    } else child.kill('SIGTERM');
     const [code] = await Promise.race([
       exit,
       new Promise((_, reject) => {
@@ -165,11 +197,18 @@ export async function smoke(binary, version) {
       }),
     ]);
     assert.equal(code, 0, 'Packaged executable shutdown failed');
-    const profile = join(root, 'user');
+    const profile = join(base, 'user');
+    const torrents = join(base, 'torrents');
     const registry = JSON.parse(await readFile(join(profile, 'transfers.json'), 'utf8'));
     assert.equal(JSON.parse(await readFile(join(profile, 'format.json'), 'utf8')).version, 1);
-    assert.equal(registry.settings.download_dir, 'torrents');
-    assert((await stat(join(root, 'torrents'))).isDirectory());
+    if (windows) {
+      const canonical = (path) => toNamespacedPath(path).toLowerCase();
+      assert.equal(canonical(registry.settings.download_dir), canonical(torrents));
+      assert.equal(canonical(registry.layout.current), canonical(torrents));
+      for (const name of ['user', 'torrents'])
+        await assert.rejects(stat(join(root, name)), { code: 'ENOENT' });
+    } else assert.equal(registry.settings.download_dir, 'torrents');
+    assert((await stat(torrents)).isDirectory());
     for (const old of ['downloads', 'published'])
       await assert.rejects(stat(join(profile, old)), { code: 'ENOENT' });
     assert.deepEqual(await readdir(join(root, 'home')), [], 'Packaged executable wrote under HOME');
@@ -184,11 +223,9 @@ export async function smoke(binary, version) {
 }
 
 export async function packageRelease() {
-  const platform = process.platform,
-    arch = process.arch;
-  assert(['darwin', 'linux', 'openbsd'].includes(platform));
-  assert.equal(arch, platform === 'darwin' ? 'arm64' : 'x64', 'Unsupported package architecture');
-  const release = command('uname', ['-r']);
+  const platform = process.platform;
+  const { executable, target } = nativePlatform();
+  const release = windows ? osRelease() : command('uname', ['-r']);
   if (platform === 'openbsd') assert.equal(release, '8.0');
   const root = resolve('.'),
     output = resolve('dist');
@@ -198,15 +235,15 @@ export async function packageRelease() {
   const declared = await workspaceVersion(root);
   const version = tag || revision.slice(0, 12);
   assert(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(version));
-  const os = platform === 'darwin' ? 'macos' : platform === 'openbsd' ? 'openbsd-8.0' : 'linux';
-  const target = `${os}-${arch === 'x64' ? 'amd64' : 'arm64'}`;
   const name = `feedtorrent-${version}-${target}`,
-    binary = resolve('target/release/feedtorrent');
+    binary = resolve('target/release', executable);
   const reported = await verifyVersion(binary, declared, tag);
-  const linkage = command(
-    platform === 'darwin' ? 'otool' : 'ldd',
-    platform === 'darwin' ? ['-L', binary] : [binary],
-  );
+  const linkage = windows
+    ? command('dumpbin', ['/nologo', '/dependents', binary])
+    : command(
+        platform === 'darwin' ? 'otool' : 'ldd',
+        platform === 'darwin' ? ['-L', binary] : [binary],
+      );
   const dependencies = auditDependencies(platform, linkage);
   if (platform === 'darwin') {
     auditMacTarget(command('otool', ['-l', binary]));
@@ -216,9 +253,7 @@ export async function packageRelease() {
   assert(include, 'Missing native TLS headers');
   const tlsHeaders = await readFile(join(include, 'openssl/opensslv.h'), 'utf8');
   const native = {
-    libtorrent: (
-      await readFile('.tools/native/lib/pkgconfig/libtorrent-rasterbar.pc', 'utf8')
-    ).match(/^Version: (.+)$/m)?.[1],
+    libtorrent: cache.match(/^CMAKE_PROJECT_VERSION:STATIC=(.+)$/m)?.[1],
     libtorrent_commit: command('git', [
       '-C',
       'lib/backends/libtorrent/vendor/libtorrent',
@@ -229,6 +264,7 @@ export async function packageRelease() {
       /^#\s*define\s+(?:LIBRESSL_VERSION_TEXT|OPENSSL_VERSION_TEXT)\s+"([^"]+)"/m,
     )?.[1],
   };
+  assert.equal(native.libtorrent, '2.1.2', 'Unexpected libtorrent version');
   assert(/^webtorrent:BOOL=ON$/m.test(cache), 'Native package lacks WebRTC support');
   native.webtorrent = true;
   native.libdatachannel_commit = command('git', [
@@ -246,28 +282,10 @@ export async function packageRelease() {
   try {
     const stage = join(temp, name);
     await mkdir(stage);
-    await copyFile(binary, join(stage, 'feedtorrent'));
-    await chmod(join(stage, 'feedtorrent'), 0o755);
+    await copyFile(binary, join(stage, executable));
+    if (!windows) await chmod(join(stage, executable), 0o755);
     await cp('target/release/licenses', join(stage, 'licenses'), { recursive: true });
     await copyFile('target/release/THIRD_PARTY.json', join(stage, 'THIRD_PARTY.json'));
-    const sourceFiles = command('git', [
-      'ls-files',
-      '--cached',
-      '--others',
-      '--exclude-standard',
-      '-z',
-    ])
-      .split('\0')
-      .filter(Boolean)
-      .sort();
-    const sources = [];
-    for (const file of sourceFiles) {
-      try {
-        sources.push([file, sha(await readFile(file))]);
-      } catch (error) {
-        if (error.code !== 'EISDIR' && error.code !== 'ENOENT') throw error;
-      }
-    }
     const info = {
       version: reported,
       license: 'GPL-3.0-only',
@@ -281,14 +299,22 @@ export async function packageRelease() {
           ? 'macOS >=15'
           : platform === 'linux'
             ? 'Ubuntu 24.04 x86_64'
-            : 'OpenBSD 8.0 amd64',
-      source_sha256: sha(JSON.stringify(sources)),
+            : windows
+              ? 'Windows 11 x64'
+              : 'OpenBSD 8.0 amd64',
+      source_sha256: await sourceHash(root),
       binary_sha256: sha(await readFile(binary)),
       tools: {
         rustc: command('rustc', ['--version']),
         cargo: command('cargo', ['--version']),
         node: process.version,
-        cxx: command('c++', ['--version']).split('\n')[0],
+        cxx: windows
+          ? command('powershell.exe', [
+              '-NoProfile',
+              '-Command',
+              '(Get-Item (Get-Command cl.exe).Source).VersionInfo.FileVersion',
+            ])
+          : command('c++', ['--version']).split('\n')[0],
         cmake: command('cmake', ['--version']).split('\n')[0],
       },
       native,
@@ -296,19 +322,28 @@ export async function packageRelease() {
       linkage,
     };
     await writeFile(join(stage, 'BUILD-INFO.json'), JSON.stringify(info, null, 2) + '\n');
-    const archive = join(output, name + '.tar.gz');
-    command('tar', ['-czf', archive, '-C', temp, name], {
-      env: { ...process.env, COPYFILE_DISABLE: '1' },
-    });
+    const archive = join(output, name + (windows ? '.zip' : '.tar.gz'));
+    if (windows) command('python', ['dev/ci/promote.py', 'pack-windows', stage, archive]);
+    else
+      command('tar', ['-czf', archive, '-C', temp, name], {
+        env: { ...process.env, COPYFILE_DISABLE: '1' },
+      });
     // Exercise the actual extracted payload, outside both the source and build trees.
     const extracted = await mkdtemp(join(tmpdir(), 'feedtorrent-package-'));
     try {
-      command('tar', ['-xzf', archive, '-C', extracted]);
+      if (windows) command('python', ['-m', 'zipfile', '-e', archive, extracted]);
+      else command('tar', ['-xzf', archive, '-C', extracted]);
+      const packaged = join(extracted, name, executable);
+      assert.equal(
+        sha(await readFile(packaged)),
+        info.binary_sha256,
+        'Packaged executable changed',
+      );
       console.log(
         JSON.stringify(
           {
             package: basename(archive),
-            smoke: await smoke(join(extracted, name, 'feedtorrent'), declared),
+            smoke: await smoke(packaged, declared),
             dependencies,
           },
           null,

@@ -2,6 +2,10 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 vendor=lib/backends/libtorrent/vendor/libtorrent
+case "$(uname -s)" in
+  MINGW*|MSYS*) root=$(cygpath -am "$root"); windows=1 ;;
+  *) windows=0 ;;
+esac
 source="$root/$vendor"
 build="$root/.tools/libtorrent-build"
 ready="$root/.tools/native/.ready"
@@ -41,6 +45,21 @@ set -- cmake -S "$source" \
 # Every distributable carries OpenSSL, including OpenBSD. LibreSSL rejects
 # modern DTLS supported_versions offers; never fall back to the base library.
 set -- "$@" -DOPENSSL_USE_STATIC_LIBS=TRUE
+if [ "$windows" = 1 ]; then
+  : "${OPENSSL_ROOT_DIR:?Set OPENSSL_ROOT_DIR to the static MSVC build}"
+  : "${BOOST_ROOT:?Set BOOST_ROOT to the Boost headers}"
+  OPENSSL_ROOT_DIR=$(cygpath -am "$OPENSSL_ROOT_DIR")
+  BOOST_ROOT=$(cygpath -am "$BOOST_ROOT")
+  for input in "$OPENSSL_ROOT_DIR/lib/libssl.lib" "$OPENSSL_ROOT_DIR/lib/libcrypto.lib" "$OPENSSL_ROOT_DIR/include/openssl/opensslv.h" "$BOOST_ROOT/boost/version.hpp"; do
+    test -s "$input" || { echo "Missing Windows build input: $input" >&2; exit 1; }
+  done
+  set -- "$@" -Dstatic_runtime=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+    -DOPENSSL_MSVC_STATIC_RT=ON "-DOPENSSL_INCLUDE_DIR=$OPENSSL_ROOT_DIR/include" \
+    "-DOPENSSL_SSL_LIBRARY=$OPENSSL_ROOT_DIR/lib/libssl.lib" \
+    "-DOPENSSL_CRYPTO_LIBRARY=$OPENSSL_ROOT_DIR/lib/libcrypto.lib" \
+    "-DBoost_INCLUDE_DIR=$BOOST_ROOT" -DBoost_NO_BOOST_CMAKE=ON \
+    -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+fi
 if [ "$(uname -s)" = OpenBSD ]; then
   tls_root=${OPENSSL_ROOT_DIR:-/usr/local}
   tls_include="$tls_root/include/eopenssl35"

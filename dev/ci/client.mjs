@@ -5,30 +5,15 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { workspaceVersion } from '../scripts/version.mjs';
-import { fileTree } from './prebuilt.mjs';
+import { fileTree, sourceHash } from './prebuilt.mjs';
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export async function clientSources(root = process.cwd()) {
   const git = (args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  const names = execFileSync(
-      'git',
-      ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-      { cwd: root, encoding: 'utf8' },
-    )
-      .split('\0')
-      .filter(Boolean)
-      .sort(),
-    sources = [];
-  for (const name of names)
-    try {
-      sources.push([name, sha(await readFile(join(root, name)))]);
-    } catch (e) {
-      if (!['ENOENT', 'EISDIR'].includes(e.code)) throw e;
-    }
   return {
     version: await workspaceVersion(root),
     commit: git(['rev-parse', 'HEAD']),
     dirty: !!git(['status', '--porcelain']),
-    source_sha256: sha(JSON.stringify(sources)),
+    source_sha256: await sourceHash(root),
   };
 }
 export function verifyClient(manifest, files, expected) {

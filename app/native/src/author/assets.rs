@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
-use std::os::unix::fs::OpenOptionsExt;
 
 fn digest_name(name: &str) -> bool {
     name.len() == 64
@@ -44,7 +43,7 @@ fn hash_reader(input: &mut File, mut output: Option<(&mut File, &AtomicBool)>) -
 fn check(path: &Path, size: u64) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("Missing draft file: {}", path.display()))?;
-    if !meta.is_file() || meta.len() != size {
+    if !meta.is_file() || platform_fs::is_link(&meta) || meta.len() != size {
         bail!("Draft file changed: {}", path.display())
     }
     Ok(())
@@ -76,14 +75,11 @@ fn copy(
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| anyhow!("Cannot obtain asset entropy"))?;
     let temp = folder.join(format!(".import-{}", hex(&nonce)));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut output = platform_fs::private_file(&temp)?;
     let result = (|| -> Result<String> {
         let digest = hash_reader(&mut File::open(path)?, Some((&mut output, cancel)))?;
         output.sync_all()?;
+        drop(output);
         check(&temp, length)?;
         if expected.is_some_and(|s| s != digest) {
             bail!("Restored asset digest mismatch")
@@ -95,7 +91,7 @@ fn copy(
                 bail!("Draft file contents changed; original preserved")
             }
         } else {
-            fs::rename(&temp, &target)?;
+            platform_fs::move_new(&temp, &target)?;
             transaction::sync(folder)?;
         }
         Ok(digest)

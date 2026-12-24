@@ -25,6 +25,7 @@ pub(super) fn paths(dir: &Path, hash: &str) -> Result<Package> {
         .files
         .iter()
         .map(|f| {
+            platform_fs::validate_member(Path::new(&f.name))?;
             let relative = f
                 .name
                 .strip_prefix(&format!("{}/", desc.name))
@@ -56,8 +57,8 @@ pub(crate) fn external(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut mapping = BTreeMap::new();
     for line in String::from_utf8(read_limited(&file)?)?.lines() {
         let (name, path) = line.split_once('\t').context("Invalid external manifest")?;
-        if Path::new(name).is_absolute()
-            || name.split('/').any(|p| matches!(p, ".." | "." | ""))
+        platform_fs::validate_member(Path::new(name))?;
+        if name.split('/').any(|p| matches!(p, ".." | "." | ""))
             || !Path::new(path).is_absolute()
             || mapping
                 .insert(name.to_owned(), PathBuf::from(path))
@@ -136,7 +137,7 @@ fn copy_atomic(from: &Path, target: &Path, cancel: &AtomicBool) -> Result<()> {
     getrandom::fill(&mut random).map_err(|_| anyhow!("Cannot obtain staging entropy"))?;
     let tmp = target.with_extension(format!("copy-{}", hex(&random)));
     let result = crate::creation::copy_stream(from, &tmp, cancel).and_then(|()| {
-        fs::rename(&tmp, target)?;
+        platform_fs::move_new(&tmp, target)?;
         Ok(())
     });
     if result.is_err() {
@@ -154,6 +155,7 @@ pub(super) fn store(dir: &Path, c: &StreamCatalog, work: &queue::Work) -> Result
     for f in &c.files {
         work.check()?;
         let name = format!("{}/{}", feed.name(), f.path.join("/"));
+        platform_fs::validate_member(Path::new(&name))?;
         let target = root.join(&name);
         fs::create_dir_all(target.parent().context("Missing catalog directory")?)?;
         match &f.data {
@@ -281,7 +283,7 @@ pub(super) fn build(
                             .exists();
                     if fresh {
                         fs::remove_dir(&target)?;
-                        fs::rename(&p.stage, &target)?;
+                        platform_fs::move_new(&p.stage, &target)?;
                         let _ = fs::remove_file(target.join(".creation-owner"));
                     } else {
                         fs::remove_dir_all(&p.stage)?;

@@ -3,7 +3,16 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPrebuilt, fileTree } from '../ci/prebuilt.mjs';
+import { verifyPrebuilt, fileTree, nativePlatform } from '../ci/prebuilt.mjs';
+test('Windows consumers select the exact x64 executable and target', () => {
+  assert.deepEqual(nativePlatform('win32', 'x64'), {
+    executable: 'feedtorrent.exe',
+    target: 'windows-amd64',
+  });
+  assert.throws(() => nativePlatform('win32', 'arm64'));
+  assert.throws(() => nativePlatform('win32', 'ia32'));
+  assert.throws(() => nativePlatform('unknown', 'x64'));
+});
 const expected = {
   format: 2,
   commit: 'a'.repeat(40),
@@ -58,7 +67,9 @@ test('Web manifests include nested files and detect bytes, missing files, additi
     assert.equal(Object.keys(first).length, 2);
     await writeFile(join(root, 'browser/entry.js'), 'two');
     assert.notDeepEqual(await fileTree(root), first);
-    await symlink('entry.js', join(root, 'browser/link.js'));
+    if (process.platform === 'win32')
+      await symlink(join(root, 'browser'), join(root, 'link'), 'junction');
+    else await symlink('entry.js', join(root, 'browser/link.js'));
     await assert.rejects(fileTree(root), /symlink/);
   } finally {
     await rm(root, { recursive: true, force: true });

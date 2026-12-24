@@ -891,10 +891,12 @@ pub(super) fn start(
     native: mpsc::SyncSender<NativeTask>,
     retry_delay: Duration,
 ) -> Result<(Client, std::thread::JoinHandle<()>)> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let dir = data_dir.to_path_buf();
     let initial = (|| -> Result<Library> {
         author::recover(&dir)?;
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         let mut lib = load(&dir)?;
         if recover(&mut lib)? {

@@ -77,7 +77,7 @@ impl Service {
         Ok(service)
     }
     fn owned(&self, path: &Path) -> Option<Manifest> {
-        if fs::symlink_metadata(path).ok()?.file_type().is_symlink() || !path.is_dir() {
+        if crate::platform_fs::is_link(&fs::symlink_metadata(path).ok()?) || !path.is_dir() {
             return None;
         }
         let name = path.file_name()?.to_str()?.strip_prefix("import-")?;

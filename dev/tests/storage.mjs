@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, toNamespacedPath } from 'node:path';
 import bencode from 'bencode';
 import {
   cleanup,
@@ -17,7 +17,12 @@ import { storageCatalogs } from './storage-catalogs.mjs';
 
 const root = await temporary();
 const open = (cwd, freshStart = false) =>
-  startApp(cwd, [], { cwd, defaultData: true, defaultDownloads: true, freshStart });
+  startApp(cwd, process.platform === 'win32' ? ['--data-dir', join(cwd, 'user')] : [], {
+    cwd,
+    defaultData: true,
+    defaultDownloads: true,
+    freshStart,
+  });
 const json = async (path) => JSON.parse(await readFile(path));
 let app, other, source, tr;
 const list = async () => (await app.command({ type: 'storage_list' })).orphans;
@@ -225,7 +230,7 @@ try {
   app = undefined;
   assert.equal(
     (await json(join(user, 'transfers.json'))).records[0].path,
-    join(legacy, 'torrents', id),
+    toNamespacedPath(join(legacy, 'torrents', id)),
   );
   await stat(join(user, 'storage-change.json'));
   for (const suffix of ['', '.transfer.json', '.source']) {
@@ -240,7 +245,10 @@ try {
   );
   assert.equal(resumed.save_path, join(movedAgain, id));
   assert.deepEqual(await readFile(join(movedAgain, id, file)), originals[0]);
-  assert.equal((await json(ledger)).filter((m) => m.id === id && m.to === movedAgain).length, 1);
+  assert.equal(
+    (await json(ledger)).filter((m) => m.id === id && m.to === toNamespacedPath(movedAgain)).length,
+    1,
+  );
   assert.deepEqual(await json(join(user, 'previous/transfers.json')), registry);
   for (const journal of ['storage-change.json', 'storage-moves.json']) {
     await assert.rejects(stat(join(user, journal)), { code: 'ENOENT' });

@@ -80,7 +80,7 @@ pub(super) fn discover(root: &Path) -> Result<(Vec<Discovered>, Vec<String>)> {
     if !root.exists() {
         return Ok((vec![], vec![]));
     }
-    if fs::symlink_metadata(root)?.is_symlink() {
+    if platform_fs::is_link(&fs::symlink_metadata(root)?) {
         bail!("Symlink in torrent root")
     }
     let mut records = vec![];

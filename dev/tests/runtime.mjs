@@ -124,7 +124,12 @@ const version = (cmd) => {
     return null;
   }
 };
-const testedBinary = resolve(process.env.FEEDTORRENT_TEST_BINARY || 'target/release/feedtorrent');
+export const testedBinary = resolve(
+  process.env.FEEDTORRENT_TEST_BINARY ||
+    (process.platform === 'win32'
+      ? 'target/release/feedtorrent.exe'
+      : 'target/release/feedtorrent'),
+);
 const record = {
   binary_path: testedBinary,
   command: process.argv,
