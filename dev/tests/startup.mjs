@@ -1,12 +1,13 @@
 // Startup must restore a real desktop-sized library under inherited limits.
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile, readFile, readdir, cp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import bencode from 'bencode';
-import { temporary, startApp, complete, wait, cleanup } from './helpers.mjs';
+import { temporary, startApp, stopApp, complete, wait, cleanup } from './helpers.mjs';
 import { signaling } from './webtorrent-fixture.mjs';
 
 function torrent(index) {
@@ -31,6 +32,59 @@ async function install(app, dir, index) {
   await app.command({ type: 'add_torrent', data: t.data });
   await complete(app, t.id);
   return t;
+}
+async function failedBootstrap() {
+  const root = await temporary();
+  const processes = channel('child_process');
+  const fetch = globalThis.fetch;
+  let child;
+  const capture = (event) => {
+    child ??= event.process;
+  };
+  try {
+    processes.subscribe(capture);
+    globalThis.fetch = async () => {
+      throw Error('Bootstrap failed');
+    };
+    await assert.rejects(startApp(root), /Bootstrap failed/);
+    assert.equal(child.exitCode, 0);
+    console.log('PASS failed bootstrap closes the app before rejecting startup');
+  } finally {
+    globalThis.fetch = fetch;
+    processes.unsubscribe(capture);
+    await cleanup(root, child && { stop: () => stopApp(child, 'bootstrap') });
+  }
+}
+
+async function registryRecovery() {
+  const root = await temporary();
+  const registry = join(root, 'state', 'transfers.json');
+  const stale = ['transfers.tmp-1', '0.tmp-1', '0.tmp-2'].map((name) => join(root, 'state', name));
+  let app;
+  try {
+    app = await startApp(root);
+    await app.stop();
+    const before = await readFile(registry);
+    for (const path of stale) await writeFile(path, 'interrupted', { flag: 'wx' });
+    app = await startApp(root);
+    await app.stop();
+    app = null;
+    assert.deepEqual(await readFile(registry), before);
+    for (const path of stale) assert.equal(await readFile(path, 'utf8'), 'interrupted');
+    console.log('PASS restart skips an existing registry temporary file without replacing it');
+
+    // The second refresh initializes retention once the publication view is attached.
+    const state = JSON.parse(before);
+    state.retention.initialized = false;
+    state.retention.revision = JSON.rawJSON('18446744073709551615');
+    await writeFile(registry, JSON.stringify(state));
+    await assert.rejects(async () => {
+      app = await startApp(root);
+    }, /Reference revision exhausted/);
+    console.log('PASS startup reports the cause of a failed initial retention refresh');
+  } finally {
+    await cleanup(root, app);
+  }
 }
 async function paths() {
   const root = await temporary();
@@ -166,6 +220,8 @@ async function descriptors() {
 if (process.argv.includes('--descriptors-only')) await descriptors();
 else if (process.argv.includes('--paths-only')) await paths();
 else {
+  await failedBootstrap();
+  await registryRecovery();
   await paths();
   await descriptors();
 }

@@ -2,6 +2,7 @@
 mod bridge;
 pub mod creation;
 mod dht;
+pub use dht::DhtCompletion;
 mod dht_bridge;
 use bridge::ffi;
 use feedtorrent_bep::{
@@ -204,4 +205,4 @@ mod tests;
 
 mod discovery;
 mod metadata;
-pub use metadata::TorrentDescription;
+pub use metadata::{StorageFile, TorrentDescription};

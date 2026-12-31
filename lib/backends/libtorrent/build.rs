@@ -34,6 +34,17 @@ fn unix(root: &Path) -> pkg_config::Library {
         let tls = matches!(name.as_str(), "ssl" | "crypto");
         let kind = if pinned || tls { "static" } else { "dylib" };
         println!("cargo:rustc-link-lib={kind}={name}");
+        if kind == "static" {
+            // Track the first matching archive in the same search order as the linker.
+            if let Some(archive) = lib
+                .link_paths
+                .iter()
+                .map(|path| path.join(format!("lib{name}.a")))
+                .find(|path| path.is_file())
+            {
+                println!("cargo:rerun-if-changed={}", archive.display());
+            }
+        }
     }
     for path in &lib.framework_paths {
         println!("cargo:rustc-link-search=framework={}", path.display());
@@ -43,17 +54,12 @@ fn unix(root: &Path) -> pkg_config::Library {
     }
     for path in &lib.link_files {
         println!("cargo:rustc-link-arg={}", path.display());
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     for args in &lib.ld_args {
         println!("cargo:rustc-link-arg=-Wl,{}", args.join(","));
     }
 
-    // Relink when the separately built static library changes.
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("../../../.tools/native/lib/libtorrent-rasterbar.a")
-            .display()
-    );
     lib
 }
 

@@ -25,8 +25,11 @@ function Initialize-Compiler {
         $vswhere = [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFilesX86'), 'Microsoft Visual Studio\Installer\vswhere.exe')
         $vs = Invoke-Checked $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         if (!$vs) { throw 'MSVC x64 build tools not found' }
-        $vc = "$vs\VC\Auxiliary\Build\vcvars64.bat"
-        $variables = Invoke-Checked cmd.exe /d /s /c ('""' + $vc + '" >nul && set"')
+        # Keep the Visual Studio path out of cmd's nested quoting rules.
+        Push-Location -LiteralPath "$vs\VC\Auxiliary\Build"
+        try {
+            $variables = Invoke-Checked cmd.exe /d /s /c 'call .\vcvars64.bat >nul && set'
+        } finally { Pop-Location }
         foreach ($line in $variables) {
             if ($line -match '^([^=]+)=(.*)$') {
                 [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')

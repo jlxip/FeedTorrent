@@ -1,5 +1,5 @@
 import { postTitle, resolvingPost, size } from './reader.js';
-import type { Command, OrganizationNode, Snapshot, RemovalPreview } from './types.js';
+import type { Command, OrganizationNode, Snapshot, RemovalPreview, PostOrigin } from './types.js';
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
 const el = (tag: string, text = '', cls = '') => {
   const e = document.createElement(tag);
@@ -36,7 +36,7 @@ function icon(own: boolean) {
     : '<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/>';
   return e;
 }
-type PostLink = { name: string; href: string; resolving?: boolean };
+type PostLink = { name: string; href: string; resolving?: boolean; instance?: string };
 type Item = OrganizationNode & PostLink;
 type Menu = HTMLElement & { close: (focus?: boolean) => void };
 type Drag = {
@@ -64,19 +64,24 @@ export class OrganizationUI {
   private folded = new Set<string>();
   private drag: Drag | null = null;
   private moving = '';
+  private movingInstance?: string;
   private moveRevision = '';
   private drafts = new Map<string, { parent: string; position: string }>();
   private busy = false;
   private suppressClick = false;
-  private removing: { key: string } | null = null;
-  private removeBusy = false;
+  private removing: { key: string; origin: PostOrigin } | null = null;
+  private removeBusy: typeof this.removing = null;
   private removePreview: RemovalPreview | null = null;
   private previewRequest = 0;
   private returnFocus: HTMLElement | null = null;
   constructor(
     private call: (c: Command) => Promise<unknown>,
-    private removeOwn: (id: string, revision: string) => Promise<void>,
-    private removedFollowed: (id: string) => void,
+    private removePost: (
+      kind: 'own' | 'followed',
+      id: string,
+      revision: string,
+      origin: PostOrigin,
+    ) => Promise<void>,
   ) {
     $('post-remove-form').onsubmit = (e) => {
       e.preventDefault();
@@ -228,7 +233,7 @@ export class OrganizationUI {
     }
     return result;
   }
-  private menu(item: Item) {
+  private menu(item: Item, organized: boolean) {
     const wrapper = el('div', '', 'dropdown-menu post-row-menu');
     wrapper.dataset.keepMobileSidebarOpen = '';
     const trigger = button('⋯', `Actions for ${item.name}`),
@@ -246,21 +251,22 @@ export class OrganizationUI {
     menu.id = id + '-menu';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-labelledby', id);
-    for (const [label, action] of [
-      ['Move…', 'move'],
-      [item.archived ? 'Restore' : 'Archive', item.archived ? 'restore' : 'archive'],
-    ]) {
-      const b = el('button', label) as HTMLButtonElement;
-      b.id = id + '-' + action;
-      b.type = 'button';
-      b.setAttribute('role', 'menuitem');
-      b.onclick = () => {
-        (wrapper as Menu).close();
-        if (action === 'move') this.openMove(item.key);
-        else void this.change(item.key, action as 'archive' | 'restore');
-      };
-      menu.append(b);
-    }
+    if (organized)
+      for (const [label, action] of [
+        ['Move…', 'move'],
+        [item.archived ? 'Restore' : 'Archive', item.archived ? 'restore' : 'archive'],
+      ]) {
+        const b = el('button', label) as HTMLButtonElement;
+        b.id = id + '-' + action;
+        b.type = 'button';
+        b.setAttribute('role', 'menuitem');
+        b.onclick = () => {
+          (wrapper as Menu).close();
+          if (action === 'move') this.openMove(item.key);
+          else void this.change(item.key, action as 'archive' | 'restore');
+        };
+        menu.append(b);
+      }
     const remove = el('button', 'Delete post…') as HTMLButtonElement;
     remove.id = id + '-remove';
     remove.type = 'button';
@@ -275,22 +281,30 @@ export class OrganizationUI {
     wrapper.append(trigger, popover);
     return wrapper;
   }
+  private removalName(key: string) {
+    if (!this.state) return;
+    const [kind, id] = key.split(':');
+    if (kind === 'own') return this.state.publishing.posts.find((p) => p.id === id)?.title;
+    if (kind !== 'followed') return;
+    const post = this.state.posts.find((p) => p.id === id);
+    if (!post) return;
+    const publishing = this.state.publishing;
+    if (post.magnet === publishing.profile_magnet || publishing.posts.some((p) => p.id === id))
+      return post.name;
+    return postTitle(post) || resolvingPost;
+  }
   openRemove(key: string, trigger?: HTMLElement) {
     if (!this.connected || !this.state?.ready || this.removeBusy) return;
-    const [kind, id] = key.split(':');
-    const profile = this.state.publishing.profile_magnet;
-    const own =
-      kind === 'own'
-        ? this.state.publishing.posts.find((p) => p.id === id && p.magnet === profile)
-        : undefined;
-    const followed =
-      kind === 'followed'
-        ? this.state.posts.find((p) => p.id === id && p.magnet === profile)
-        : undefined;
-    const item = this.items.find((n) => n.key === key);
-    const name = item?.name ?? own?.title ?? followed?.name;
+    const name = this.removalName(key);
     if (name === undefined) return;
-    this.removing = { key };
+    const [kind, id] = key.split(':');
+    this.removing = {
+      key,
+      origin:
+        kind === 'own'
+          ? { instance: this.state.publishing.posts.find((p) => p.id === id)?.instance }
+          : { subscription: this.state.subscriptions?.[id] },
+    };
     this.returnFocus = trigger || (document.activeElement as HTMLElement);
     $('post-remove-name').textContent = name;
     this.removePreview = null;
@@ -311,6 +325,7 @@ export class OrganizationUI {
     try {
       const p = (await this.call({
         type: 'preview_removal',
+        ...item.origin,
         target: { kind: 'post', post_kind: kind as 'own' | 'followed', id },
       })) as RemovalPreview;
       if (request !== this.previewRequest || this.removing?.key !== item.key) return;
@@ -332,21 +347,40 @@ export class OrganizationUI {
     }
   }
   private async submitRemove() {
-    const item = this.removing;
-    if (!item || !this.removePreview || this.removeBusy || !this.connected || !this.state?.ready)
+    const item = this.removing,
+      dialog = $<HTMLDialogElement>('post-remove-dialog');
+    if (
+      !item ||
+      !this.removePreview ||
+      this.removeBusy ||
+      !this.connected ||
+      !this.state?.ready ||
+      !dialog.open
+    )
       return;
-    this.removeBusy = true;
+    this.removeBusy = item;
     $<HTMLButtonElement>('post-remove-submit').disabled = true;
     const [kind, id] = item.key.split(':');
     try {
       const revision = this.removePreview.revision;
-      if (kind === 'own') await this.removeOwn(id, revision);
-      else {
-        await this.call({ type: 'delete_post', post_kind: 'followed', id, revision });
-        this.removedFollowed(id);
-      }
-      $<HTMLDialogElement>('post-remove-dialog').close();
+      await this.removePost(kind === 'own' ? 'own' : 'followed', id, revision, item.origin);
+      if (this.removing && this.removing !== item) return;
+      if (
+        kind === 'own' &&
+        item.origin.instance !== undefined &&
+        this.state?.publishing.posts.some((p) => p.id === id && p.instance !== item.origin.instance)
+      )
+        return;
+      if (
+        kind === 'followed' &&
+        item.origin.subscription !== undefined &&
+        this.state?.subscriptions?.[id] !== undefined &&
+        this.state.subscriptions[id] !== item.origin.subscription
+      )
+        return;
+      dialog.close();
       this.removing = null;
+      if (kind === 'followed' && this.state?.posts.some((post) => post.id === id)) return;
       const route = location.hash.split('/');
       if (route[1] === (kind === 'own' ? 'own' : 'posts') && route[2] === id) {
         this.returnFocus = null;
@@ -364,19 +398,45 @@ export class OrganizationUI {
         ? 'Post deleted; cleanup pending'
         : 'Post deleted';
     } catch (e) {
+      if (this.removing !== item) return;
       $('post-remove-error').textContent = String(e);
-      if (/References changed/.test(String(e))) await this.loadRemovePreview();
+      if (dialog.open && /References changed/.test(String(e))) await this.loadRemovePreview();
     } finally {
-      this.removeBusy = false;
-      $<HTMLButtonElement>('post-remove-submit').disabled =
-        !this.removePreview || !this.connected || !this.state?.ready;
+      if (this.removeBusy === item) {
+        this.removeBusy = null;
+        // A snapshot can retire this post during submission or the conflict refresh.
+        if (!this.removing && dialog.open) dialog.close();
+        $<HTMLButtonElement>('post-remove-submit').disabled =
+          !this.removePreview || !this.connected || !this.state?.ready;
+      }
     }
   }
   render(state: Snapshot | null, connected: boolean) {
     this.state = state;
     this.connected = connected;
+    if ((this.removing || this.removeBusy) && connected && state?.ready) {
+      const {
+        key,
+        origin: { subscription, instance },
+      } = (this.removing ?? this.removeBusy)!;
+      const id = key.split(':')[1];
+      const name = this.removalName(key);
+      const current = state.subscriptions?.[id];
+      const replaced =
+        (subscription !== undefined && current !== undefined && current !== subscription) ||
+        (instance !== undefined &&
+          state.publishing.posts.some((p) => p.id === id && p.instance !== instance));
+      if (replaced || (name === undefined && !state.post_error && !state.publishing.error)) {
+        // Following or restoring a post can reuse its ID while a preview is pending.
+        this.removing = null;
+        if (replaced) this.removeBusy = null;
+        this.removePreview = null;
+        this.previewRequest++;
+        if (replaced || !this.removeBusy) $<HTMLDialogElement>('post-remove-dialog').close();
+      } else if (name !== undefined) $('post-remove-name').textContent = name;
+    }
     $<HTMLButtonElement>('post-remove-submit').disabled =
-      this.removeBusy || !this.removePreview || !connected || !state?.ready;
+      !!this.removeBusy || !this.removePreview || !connected || !state?.ready;
     if (this.drag) return;
     const names = new Map<string, PostLink>();
     const profile = state?.publishing.profile_magnet;
@@ -385,23 +445,46 @@ export class OrganizationUI {
         const title = postTitle(f);
         names.set('followed:' + f.id, {
           name: title || resolvingPost,
+          instance: state?.subscriptions?.[f.id],
           resolving: !title,
           href: `#/posts/${f.id}`,
         });
       }
     for (const f of state?.publishing.posts || [])
       if (f.magnet !== profile)
-        names.set('own:' + f.id, { name: f.title, href: `#/own/${f.id}/read` });
+        names.set('own:' + f.id, {
+          name: f.title,
+          instance: f.instance,
+          href: `#/own/${f.id}/read`,
+        });
     const nodes = (state?.organization?.nodes || []).filter((n) => names.has(n.key));
-    for (const key of names.keys())
-      if (!nodes.some((n) => n.key === key)) nodes.push({ key, parent: null, archived: false });
+    const organized = new Set(nodes.map((n) => n.key));
+    for (const [key] of this.drafts) {
+      const previous = this.items.find((n) => n.key === key);
+      if (!organized.has(key) || previous?.instance !== names.get(key)?.instance)
+        this.drafts.delete(key);
+    }
+    if (
+      this.moving &&
+      (!organized.has(this.moving) || this.movingInstance !== names.get(this.moving)?.instance)
+    ) {
+      this.drafts.delete(this.moving);
+      this.moving = '';
+      $<HTMLDialogElement>('post-move-dialog').close();
+    }
     this.items = nodes.map((n) => ({
       ...n,
       parent: n.parent && names.has(n.parent) ? n.parent : null,
       ...names.get(n.key)!,
     }));
+    // A subscription can arrive before its node or outlive a full tree.
+    // Show it for reading and removal, but only real nodes can move.
+    const rows = this.items.slice();
+    for (const [key, link] of names)
+      if (!organized.has(key)) rows.push({ key, parent: null, archived: false, ...link });
     const signature = JSON.stringify([
-      this.items,
+      this.items.length,
+      rows,
       [...this.folded],
       connected,
       !!state?.ready,
@@ -417,8 +500,12 @@ export class OrganizationUI {
       connected &&
       state?.ready &&
       openRow &&
-      this.items.some(
-        (n) => n.key === openRow.dataset.key && n.archived === !!openRow.closest('#archived-posts'),
+      rows.some(
+        (n) =>
+          n.key === openRow.dataset.key &&
+          organized.has(n.key) === openRow.hasAttribute('data-organized') &&
+          n.instance === openRow.dataset.instance &&
+          n.archived === !!openRow.closest('#archived-posts'),
       );
     if (signature !== this.signature && !keepMenu) {
       this.signature = signature;
@@ -428,13 +515,12 @@ export class OrganizationUI {
         const list = $(archived ? 'archived-posts' : 'post-tree');
         list.replaceChildren();
         const draw = (parent: string | null, container: HTMLElement) => {
-          for (const item of this.items.filter(
-            (n) => n.parent === parent && n.archived === archived,
-          )) {
+          for (const item of rows.filter((n) => n.parent === parent && n.archived === archived)) {
             const li = el('li'),
               row = el('div', '', 'post-row');
             li.dataset.key = item.key;
             row.dataset.key = item.key;
+            if (item.instance !== undefined) row.dataset.instance = item.instance;
             const children = this.items.some((n) => n.parent === item.key),
               fold = button(
                 this.folded.has(item.key) ? '›' : '⌄',
@@ -469,10 +555,14 @@ export class OrganizationUI {
               ),
               el('span', item.name, item.resolving ? 'resolving-post' : ''),
             );
-            row.onpointerdown = (e) => this.startDrag(e, item.key, row);
-            row.ontouchstart = (e) => this.startTouch(e, item.key, row);
+            const canOrganize = organized.has(item.key);
+            if (canOrganize) {
+              row.setAttribute('data-organized', '');
+              row.onpointerdown = (e) => this.startDrag(e, item.key, row);
+              row.ontouchstart = (e) => this.startTouch(e, item.key, row);
+            }
             row.ondragstart = (e) => e.preventDefault();
-            row.append(fold, link, this.menu(item));
+            row.append(fold, link, this.menu(item, canOrganize));
             for (const b of row.querySelectorAll<HTMLButtonElement>('button'))
               b.disabled = !connected || !state?.ready || this.busy;
             li.append(row);
@@ -500,7 +590,7 @@ export class OrganizationUI {
         location.hash === root || location.hash.startsWith(root + '/') ? 'page' : 'false',
       );
     }
-    $('no-posts').hidden = this.items.some((n) => !n.archived);
+    $('no-posts').hidden = rows.some((n) => !n.archived);
     $('post-archive').hidden = !this.items.some((n) => n.archived);
     const error = state?.organization?.error || '';
     if (error) $('organization-error').textContent = error;
@@ -520,6 +610,7 @@ export class OrganizationUI {
     const item = this.items.find((n) => n.key === key);
     if (!item) return;
     this.moving = key;
+    this.movingInstance = item.instance;
     this.moveRevision = this.state?.organization?.revision || '0';
     const select = $<HTMLSelectElement>('post-move-parent');
     select.replaceChildren(new Option('Root', ''));
@@ -544,7 +635,7 @@ export class OrganizationUI {
   }
   private async submitMove() {
     const item = this.items.find((n) => n.key === this.moving);
-    if (!item) return;
+    if (!item || item.instance !== this.movingInstance) return;
     const parent = $<HTMLSelectElement>('post-move-parent').value || null,
       value = $<HTMLSelectElement>('post-move-position').value;
     const before =
@@ -561,6 +652,7 @@ export class OrganizationUI {
       this.drafts.delete(item.key);
       $<HTMLDialogElement>('post-move-dialog').close();
     } catch (e) {
+      if (this.moving !== item.key || this.movingInstance !== item.instance) return;
       $('post-move-error').textContent = String(e);
       this.moveRevision = this.state?.organization?.revision || '0';
     } finally {

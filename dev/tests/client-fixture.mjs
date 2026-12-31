@@ -21,8 +21,8 @@ export const identity = {
   salt: '00ff037f',
 };
 export const now = 1700000000000;
-export function signedRecord(hash, sequence, salt = identity.salt) {
-  const value = Buffer.from(bencode.encode({ ih: Buffer.from(hash, 'hex') })),
+export function signedRecord(hash, sequence, salt = identity.salt, extensions = {}) {
+  const value = Buffer.from(bencode.encode({ ...extensions, ih: Buffer.from(hash, 'hex') })),
     s = Buffer.from(salt, 'hex');
   const payload = Buffer.concat([
     ...(s.length ? [Buffer.from('4:salt' + s.length + ':'), s] : []),

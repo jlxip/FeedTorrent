@@ -1,3 +1,4 @@
+import { controlNotifications } from './snapshot-fixture';
 import { test, expect } from '@playwright/test';
 import bencode from 'bencode';
 import { createHash } from 'node:crypto';
@@ -157,7 +158,13 @@ test('Storage previews cross-volume conflicts before access and moves a verified
     await expect(preview).toContainText(destination);
     await expect(preview).toContainText('1 torrent');
     expect(await readFile(torrent.path)).toEqual(torrent.payload);
-    expect((await app.api()).settings.download_dir).toBe(folder);
+    const { settings } = await app.api();
+    expect(settings.download_dir).toBe(folder);
+    // Keep an unrelated setting changed by another tab while the user is deciding.
+    await app.command({
+      type: 'configure',
+      settings: { ...settings, seed_by_default: !settings.seed_by_default },
+    });
     let release = () => {};
     const moving = new Promise<void>((resolve) => (release = resolve));
     await page.route('**/api/commands', async (route) => {
@@ -171,16 +178,38 @@ test('Storage previews cross-volume conflicts before access and moves a verified
       release();
     }
     await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect((await app.api()).settings.seed_by_default).toBe(!settings.seed_by_default);
     const active = await complete(app, torrent.id);
     expect(active.save_path).toBe(join(destination, torrent.id));
     expect(await readFile(join(active.save_path, 'move.bin'))).toEqual(torrent.payload);
     await expect(readFile(torrent.path)).rejects.toThrow(/ENOENT/);
+
+    // A second tab picks the same destination but explicitly leaves the file where it is.
+    // The reviewed source changed. Moving now requires a new plan.
+    await page.unroute('**/api/commands');
+    await field.fill(folder);
+    await page.locator('#settings-title').click();
+    await expect(preview).toContainText(folder);
+    await expect(preview).toContainText('1 torrent');
+    await app.command({
+      type: 'configure',
+      settings: { ...(await app.api()).settings, download_dir: folder },
+      move_existing: false,
+    });
+    await submit.click();
+    await expect(preview).toBeHidden();
+    await expect(page.locator('#settings-save-status')).not.toHaveText('Saving…');
+    expect((await complete(app, torrent.id)).save_path).toBe(active.save_path);
+    expect(await readFile(join(active.save_path, 'move.bin'))).toEqual(torrent.payload);
+    await expect(page.locator('#settings-error')).toContainText('The download folder changed');
   } finally {
     await cleanup(root, app);
   }
 });
 
 test('Settings keeps a pending storage move separate from unrelated changes', async ({ page }) => {
+  const held = Promise.withResolvers<void>(),
+    queued = Promise.withResolvers<void>();
   const root = await temporary();
   let app;
   try {
@@ -202,8 +231,11 @@ test('Settings keeps a pending storage move separate from unrelated changes', as
         return route.fulfill({
           json: { bytes: 512, count: 1, cross_volume: true, conflicts: [] },
         });
-      if (command.type === 'configure' && 'move_existing' in command)
+      if (command.type === 'configure' && 'move_existing' in command) {
         choices.push(command.move_existing);
+        if (choices.length === 3) await held.promise;
+        if (choices.length === 4) await queued.promise;
+      }
       await route.continue();
     });
     await page.goto(app.url);
@@ -221,7 +253,140 @@ test('Settings keeps a pending storage move separate from unrelated changes', as
     await dialog.getByRole('button', { name: 'Keep in place' }).click();
     await expect(page.locator('#storage-pending')).toBeHidden();
     expect(choices).toEqual([false]);
+    const { settings } = await app.api();
+    expect(settings.download_dir).toBe(location);
+
+    const latest = join(root, 'new-folder');
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: latest } });
+    await page.locator('#storage-review').click();
+    await expect(dialog.locator('#storage-move-path')).toHaveText(latest);
+    const changed = join(root, 'changed-during-review');
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: changed } });
+    await dialog.getByRole('button', { name: 'Keep in place' }).click();
+    await expect(page.locator('#settings-error')).toContainText('The download folder changed');
+    expect(choices).toEqual([false]);
+    await expect(page.locator('#download-dir')).toHaveValue(changed);
+    // The path shown by the failed review is not an edit from this tab.
+    await app.command({ type: 'configure', settings });
+    await page.locator('#storage-review').click();
+    await expect(dialog.locator('#storage-move-path')).toHaveText(location);
+    await dialog.getByRole('button', { name: 'Keep in place' }).click();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect(choices).toEqual([false, false]);
     expect((await app.api()).settings.download_dir).toBe(location);
+
+    // Dismiss a review after another tab changes both the folder and image preference.
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: latest } });
+    await page.locator('#storage-review').click();
+    await expect(dialog.locator('#storage-move-path')).toHaveText(latest);
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: changed } });
+    const images = page.locator('#external-images-automatic');
+    const automatic = !(await images.isChecked());
+    await app.command({ type: 'set_image_preferences', update: { scope: 'global', automatic } });
+    await expect(images).toBeChecked({ checked: automatic });
+    await dialog.locator('[data-close]').click();
+    await expect(page.locator('#download-dir')).toHaveValue(changed);
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect(choices).toEqual([false, false]);
+    expect((await app.api()).settings.download_dir).toBe(changed);
+
+    // Even after the last read, the request can wait in transit before reaching the actor.
+    await page.locator('#settings-open').click();
+    await page.locator('#storage-review').click();
+    await expect(dialog.locator('#storage-move-path')).toHaveText(changed);
+    await dialog.getByRole('button', { name: 'Keep in place' }).click();
+    await expect.poll(() => choices.length).toBe(3);
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: latest } });
+    const reply = page.waitForResponse(
+      (r) => r.url().endsWith('/api/commands') && r.request().postDataJSON().type === 'configure',
+    );
+    held.resolve();
+    expect((await reply).status()).toBe(409);
+    await expect(page.locator('#settings-error')).toContainText('changed');
+    await expect(page.locator('#download-dir')).toHaveValue(latest);
+    expect((await app.api()).settings.download_dir).toBe(latest);
+
+    // An edit queued during a review must not send its obsolete path back as a new choice.
+    await controlNotifications(page);
+    await page.reload();
+    await page.locator('#settings-open').click();
+    await page.locator('#storage-review').click();
+    await expect(dialog.locator('#storage-move-path')).toHaveText(latest);
+    await dialog.getByRole('button', { name: 'Keep in place' }).click();
+    await expect.poll(() => choices.length).toBe(4);
+    await page.locator('#seed-by-default').check();
+    await app.command({ type: 'configure', settings: { ...settings, download_dir: changed } });
+    queued.resolve();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    await expect(page.locator('#download-dir')).toHaveValue(changed);
+    expect((await app.api()).settings).toMatchObject({
+      download_dir: changed,
+      seed_by_default: true,
+    });
+    expect(choices).toEqual([false, false, false, false]);
+  } finally {
+    held.resolve();
+    queued.resolve();
+    await cleanup(root, app);
+  }
+});
+
+test('Storage rejects a move if the files now live elsewhere under the same settings', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(root);
+    const { settings } = await app.api();
+    const torrent = await localTorrent(settings.download_dir, 'relocated.bin');
+    await app.command({ type: 'add_torrent', data: Array.from(torrent.bytes) });
+    await complete(app, torrent.id);
+    await page.goto(app.url);
+    await page.locator('#settings-open').click();
+    const to = join(root, 'chosen'),
+      via = join(root, 'elsewhere');
+    const folder = page.locator('#download-dir'),
+      title = page.locator('#settings-title');
+    await folder.fill(to);
+    await title.click();
+    const plan = page.locator('#storage-move-dialog');
+    await expect(plan).toContainText('1 torrent');
+    await app.command({
+      type: 'configure',
+      settings: { ...settings, download_dir: via },
+      move_existing: true,
+    });
+    await app.command({ type: 'configure', settings, move_existing: false });
+    expect((await app.api()).settings).toEqual(settings);
+    const kept = join(via, torrent.id);
+    expect((await complete(app, torrent.id)).save_path).toBe(kept);
+    await plan.locator('#storage-move').click();
+    await expect(plan).toBeHidden();
+    await expect(page.locator('#settings-save-status')).not.toHaveText('Saving…');
+    expect((await complete(app, torrent.id)).save_path).toBe(kept);
+    await expect(page.locator('#settings-error')).toContainText('Review the move again');
+    expect(await readFile(join(kept, 'relocated.bin'))).toEqual(torrent.payload);
+    expect((await app.api()).settings).toEqual(settings);
+    // When the source is already different at preview time, require an explicit edit.
+    await app.command({
+      type: 'configure',
+      settings: { ...settings, download_dir: via },
+      move_existing: false,
+    });
+    await folder.fill(join(root, 'other'));
+    await title.click();
+    await expect(page.locator('#settings-error')).toContainText('The download folder changed');
+    await expect(plan).toBeHidden();
+    await folder.fill(to);
+    await title.click();
+    await expect(plan).toContainText('1 torrent');
+    await plan.locator('#storage-move').click();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    const moved = (await complete(app, torrent.id)).save_path;
+    expect(moved).toBe(join(to, torrent.id));
+    expect(await readFile(join(moved, 'relocated.bin'))).toEqual(torrent.payload);
   } finally {
     await cleanup(root, app);
   }

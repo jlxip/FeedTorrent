@@ -144,8 +144,9 @@ fn legacy_confirmation_requires_unambiguous_success_before_recovery() {
     recover(&mut mismatch).unwrap();
     assert_eq!(mismatch.posts[id].published_sequence, None);
     let mut pending_lib = lib.clone();
-    let op = allocate(&mut pending_lib).unwrap();
-    pending_lib.posts.get_mut(id).unwrap().pending = Some(pending(&lib.posts[id], op, false));
+    let op = feedtorrent_core::publishing::allocate(&mut pending_lib).unwrap();
+    pending_lib.posts.get_mut(id).unwrap().pending =
+        Some(Pending::for_draft(&lib.posts[id], op, now_ms()));
     recover(&mut pending_lib).unwrap();
     assert_eq!(pending_lib.posts[id].published_sequence, None);
     lib.posts

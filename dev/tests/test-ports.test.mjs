@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { assertPortsAvailable, needsPorts } from '../scripts/test-ports.mjs';
+import { assertPortsAvailable, nativePorts, needsPorts } from '../scripts/test-ports.mjs';
 
 test('full validation checks ports while focused suites and standalone checks remain usable', () => {
   for (const goals of [
@@ -14,6 +14,13 @@ test('full validation checks ports while focused suites and standalone checks re
   assert(needsPorts(['test-integration'], ['peers', 'http-ports']));
   assert(!needsPorts(['test-integration'], ['peers']));
   assert(!needsPorts(['build', 'check-native', 'run'], ['http-ports']));
+});
+
+test('pending suites need only the HTTP ports they bind, even with whole-host exclusion', () => {
+  assert.deepEqual(nativePorts(['network', 'posts']), []);
+  for (const suite of ['private', 'peers', 'webtorrent'])
+    assert.deepEqual(nativePorts(['network', suite]), [8792]);
+  assert.deepEqual(nativePorts(['peers', 'http-ports']), [8790, 8791, 8792]);
 });
 
 async function reserve(port = 0) {
@@ -50,6 +57,11 @@ test('all occupied ports are reported, existing listeners survive and partial re
       );
       assert.match(error.message, /Close any open FeedTorrent instances/);
       assert.match(error.message, /8790, 8791 and 8792/);
+      return true;
+    });
+    await assert.rejects(assertPortsAvailable([ports[0]]), (error) => {
+      assert.match(error.message, new RegExp('This suite requires 127[.]0[.]0[.]1:' + ports[0]));
+      assert.doesNotMatch(error.message, /8790, 8791 and 8792/);
       return true;
     });
     assert(first.listening);

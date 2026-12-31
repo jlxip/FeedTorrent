@@ -261,26 +261,9 @@ fn run(caps: Capabilities) -> Value {
         .unwrap();
     assert_eq!(update.catalogs.len(), 1);
     assert_eq!(update.pages.len(), 2);
-    let refs =
-        |pages: &std::collections::BTreeMap<u64, feedtorrent_posts::publishing::Previous>| {
-            pages
-                .iter()
-                .map(|(id, p)| {
-                    (
-                        *id,
-                        publishing::PageRef {
-                            hash: feedtorrent_core::metadata::inspect(&p.metainfo).unwrap()["id"]
-                                .as_str()
-                                .unwrap()
-                                .into(),
-                            fingerprint: p.fingerprint.clone(),
-                        },
-                    )
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-    let old_refs = refs(&initial.pages);
-    let new_refs = refs(&update.pages);
+    // Compare the hosts' publication references with the independent v1 migration.
+    let old_refs = publishing::page_refs(initial.pages).unwrap();
+    let new_refs = publishing::page_refs(update.pages.clone()).unwrap();
     let pending_record = feedtorrent_posts::SignedRecord::from_record(
         TorrentPointer::sign(
             &Bep44Signer::from_seed(&[7; 32]),
@@ -326,6 +309,55 @@ fn run(caps: Capabilities) -> Value {
     assert!(post.history.contains(&hex(&update.root)));
     assert!(migrated.recovery_assets.contains_key(&1));
     trace.push(json!({"multi_page_migration":serde_json::to_string(&migrated).unwrap()}));
+    // A legacy pack belongs to its signed operation, including retries, but not to a canceled job.
+    let web = Capabilities::web();
+    let mut retry = migrated.clone();
+    let transient = request(
+        &mut retry,
+        json!({"kind":"event","event":{"type":"finished","id":a,"operation":1,"error":"offline","transient":true}}),
+        &web,
+        0,
+    );
+    assert_eq!(transient["reply"]["complete"], false);
+    assert_eq!(retry.recovery_assets, migrated.recovery_assets);
+    // Reconciliation can also retire a migrated operation, without a
+    // publication event or a restart to release its legacy packs.
+    let mut superseded = retry.clone();
+    let mut reader = PostManager::new();
+    reader
+        .follow(&post.magnet, feedtorrent_posts::Config::default(), 0)
+        .unwrap();
+    superseded.reconcile(&reader, &[], 1).unwrap();
+    assert_eq!(superseded.recovery_assets, retry.recovery_assets);
+    let incoming = TorrentPointer::sign(
+        &Bep44Signer::from_seed(&[7; 32]),
+        [9; 20],
+        2,
+        key.salt().to_vec(),
+    )
+    .unwrap();
+    reader
+        .receive_record(&a, incoming.record().clone(), 2)
+        .unwrap();
+    assert!(superseded.reconcile(&reader, &[], 3).unwrap());
+    assert!(superseded.library.posts[&a].pending.is_none());
+    assert!(superseded.recovery_assets.is_empty());
+    for command in [
+        json!({"action":"cancel_publication","id":a,"operation":1}),
+        json!({"action":"remove_post","id":a}),
+    ] {
+        let mut canceled = retry.clone();
+        let reply = pubcmd(&mut canceled, command, &web, 0);
+        assert_eq!(reply["effects"][0]["operation"], 1);
+        assert!(canceled.recovery_assets.is_empty());
+        // Checkpoints written by older versions can already have an orphaned pack.
+        canceled.recovery_assets = migrated.recovery_assets.clone();
+        let mut restored: State =
+            serde_json::from_str(&serde_json::to_string(&canceled).unwrap()).unwrap();
+        restored.restore(1_800_000_003_000, &web).unwrap();
+        assert!(restored.recovery_assets.is_empty());
+        trace.push(reply);
+    }
     legacy["library"]["posts"][&a]["pending"]["built"]["catalogs"][0]["id"] = json!(hex(&[0; 20]));
     assert!(feedtorrent_core::migration::web_legacy(&legacy, 1_800_000_002_000).is_err());
     // Unsigned interruption preserves the draft but cannot silently reuse a password.

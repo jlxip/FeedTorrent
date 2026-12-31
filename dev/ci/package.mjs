@@ -12,6 +12,7 @@ import {
   rm,
   chmod,
   readdir,
+  realpath,
   stat,
 } from 'node:fs/promises';
 import { release as osRelease, tmpdir } from 'node:os';
@@ -129,7 +130,8 @@ export async function smoke(binary, version) {
   const root = await mkdtemp(join(tmpdir(), 'feedtorrent-smoke-'));
   let child, exit;
   try {
-    const base = windows ? dirname(binary) : root;
+    // Windows TEMP can use an 8.3 alias for the profile directory.
+    const base = windows ? await realpath(dirname(binary)) : root;
     if (windows) {
       for (const name of ['user', 'torrents'])
         await assert.rejects(stat(join(base, name)), { code: 'ENOENT' });

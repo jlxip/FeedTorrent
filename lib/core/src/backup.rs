@@ -48,6 +48,10 @@ pub fn export_library(lib: &Library, full: bool) -> Result<Library> {
         f.synchronization.adopted_from = None;
         if !full {
             f.synchronization.target = None;
+            f.synchronization.unreadable = None;
+            f.synchronization.disputed = None;
+            f.synchronization.before_ack = None;
+            f.synchronization.awaiting_observation = false;
             f.synchronization.baseline = None;
             f.draft = Draft::new(f.title.clone());
             f.pages.clear();

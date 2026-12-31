@@ -1,9 +1,12 @@
-import { test, expect, chromium, firefox, webkit } from '@playwright/test';
-import { createServer } from 'node:http';
-import { readFile, mkdir, rm, rmdir, writeFile } from 'node:fs/promises';
-import { join, resolve, extname, sep } from 'node:path';
+import { controlNotifications } from './snapshot-fixture.js';
+import { test, expect, type BrowserContext, type Page } from '@playwright/test';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
+import { browserSite, storageWorkerURL, storageWasmURL } from './browser-site.mjs';
+import { readFile, mkdir, rmdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { temporary, startApp, cleanup } from './helpers.mjs';
-import { firefoxOptions } from './firefox.mjs';
+import { persistentContext } from './browser-profile.mjs';
 const ready = async (page: any) => {
   await expect(page.locator('#status')).toHaveText(/^[0-9]+ active$/);
   await expect(page.locator('#open-button')).toBeEnabled();
@@ -217,87 +220,78 @@ test('native initial navigation never replaces a later user choice, even after r
     await cleanup(root, app);
   }
 });
-test('Web first run, failed commits, existing/corrupt stores and early navigation', async ({
-  browserName,
-}) => {
-  const root = await temporary(),
-    assets = resolve('dist/browser');
-  let context: any;
-  const server = createServer(async (req, res) => {
-    try {
-      const path = new URL(req.url!, 'http://localhost').pathname;
-      if (path === '/empty') {
-        res.setHeader('Content-Type', 'text/html');
-        res.end('<!doctype html><title>Storage fixture</title>');
-        return;
-      }
-      const file = resolve(assets, '.' + (path === '/' ? '/index.html' : path));
-      if (!file.startsWith(assets + sep)) throw Error('Invalid path');
-      res.setHeader(
-        'Content-Type',
-        (
-          {
-            '.html': 'text/html',
-            '.js': 'text/javascript',
-            '.wasm': 'application/wasm',
-            '.css': 'text/css',
-          } as any
-        )[extname(file)] || 'application/octet-stream',
-      );
-      res.end(await readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
-  });
-  const sockets = new Set<any>();
-  server.on('connection', (s) => {
-    sockets.add(s);
-    s.on('close', () => sockets.delete(s));
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const base = 'http://127.0.0.1:' + (server.address() as any).port;
-  const type = { chromium, firefox, webkit }[browserName];
-  const launch = async (name: string) => {
-    context = await type.launchPersistentContext(join(root, name), {
-      headless: true,
-      ...(browserName === 'chromium'
-        ? { channel: 'chrome' }
-        : browserName === 'firefox'
-          ? firefoxOptions()
-          : {}),
-    });
-    await context.route('**/*', async (route: any) => {
-      const u = route.request().url();
-      if (!u.startsWith(base + '/') && !u.startsWith('blob:')) await route.abort();
-      else await route.continue();
-    });
-    return context.pages()[0] || (await context.newPage());
+const web = test.extend<{
+  installation: {
+    base: string;
+    storageRequests: Set<string>;
+    launch(name: string): Promise<Page>;
   };
-  const snapshot = (p: any) =>
-    p.evaluate(() => window.feedtorrentServices!.execute<any>({ kind: 'snapshot' }));
-  const row = (p: any) =>
-    p.evaluate(async () => {
-      const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const r = indexedDB.open('feedtorrent-browser', 1);
-        r.onupgradeneeded = () => r.result.createObjectStore('state');
-        r.onsuccess = () => resolve(r.result);
+}>({
+  installation: async ({ browserName }, use) => {
+    const storageRequests = new Set<string>();
+    const { base, root, localOnly, close } = await browserSite({
+      respond(path: string, res: ServerResponse, req: IncomingMessage) {
+        if (storageWorkerURL.test(path) || storageWasmURL.test(path)) storageRequests.add(req.url!);
+        if (path === '/empty') {
+          res.setHeader('Content-Type', 'text/html');
+          res.end('<!doctype html><title>Storage fixture</title>');
+        }
+      },
+    });
+    let context: BrowserContext | undefined;
+    try {
+      await use({
+        base,
+        storageRequests,
+        async launch(name) {
+          await context?.close();
+          context = await persistentContext(browserName, join(root, name));
+          await localOnly(context);
+          return context.pages()[0] || (await context.newPage());
+        },
+      });
+    } finally {
+      await close(context);
+    }
+  },
+});
+
+const snapshot = (p: Page) =>
+  p.evaluate(() => window.feedtorrentServices!.execute<any>({ kind: 'snapshot' }));
+const storedRow = (p: Page) =>
+  p.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const r = indexedDB.open('feedtorrent-browser', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('state');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    try {
+      return await new Promise<{ value: any } | undefined>((resolve, reject) => {
+        const r = db.transaction('state').objectStore('state').openCursor('app');
+        r.onsuccess = () => resolve(r.result ? { value: r.result.value } : undefined);
         r.onerror = () => reject(r.error);
       });
-      try {
-        return await new Promise<any>((resolve, reject) => {
-          const r = db.transaction('state').objectStore('state').get('app');
-          r.onsuccess = () => resolve(r.result);
-          r.onerror = () => reject(r.error);
-        });
-      } finally {
-        db.close();
-      }
-    });
-  try {
+    } finally {
+      db.close();
+    }
+  });
+const row = async (page: Page) => (await storedRow(page))?.value;
+
+web(
+  'Web first run saves the initial post once and recovers from failed commits',
+  async ({ installation }) => {
+    const { base, storageRequests, launch } = installation;
     let page = await launch('fresh');
     await page.goto(base);
     await ready(page);
+    const revision = createHash('sha256')
+      .update(await readFile('dist/browser/browser/worker.js'))
+      .update(await readFile('dist/browser/browser/feedtorrent.wasm'))
+      .digest('hex');
+    expect(storageRequests).toEqual(
+      new Set(['/browser/worker.js?v=' + revision, '/browser/feedtorrent.wasm?v=' + revision]),
+    );
     let state = await snapshot(page);
     expect(state.posts).toHaveLength(1);
     const id = state.posts[0].id;
@@ -310,7 +304,7 @@ test('Web first run, failed commits, existing/corrupt stores and early navigatio
       label = publisher.locator('.publisher-label');
     const key = state.posts[0].magnet.match(/urn:btpk:([0-9a-f]{64})/)[1];
     await expect(publisher).toHaveText('By jlxip');
-    await context.route('**/browser/worker.js', async (route) => {
+    await page.context().route(storageWorkerURL, async (route) => {
       const response = await route.fetch();
       const body = (await response.text()).replace(
         "case 'save':",
@@ -400,11 +394,9 @@ test('Web first run, failed commits, existing/corrupt stores and early navigatio
     await ready(page);
     expect((await snapshot(page)).posts).toHaveLength(0);
     await expect(page).toHaveURL(/#\/new$/);
-    await context.close();
-    context = null;
     // An initial commit failure leaves no app row; a reload can initialize normally.
     page = await launch('quota');
-    await context.route('**/browser/worker.js', async (route: any) => {
+    await page.context().route(storageWorkerURL, async (route: any) => {
       const response = await route.fetch();
       await route.fulfill({
         response,
@@ -416,75 +408,110 @@ test('Web first run, failed commits, existing/corrupt stores and early navigatio
     });
     await page.goto(base);
     await expect(page.locator('#status')).toHaveText('Unavailable');
-    expect(await row(page)).toBeUndefined();
-    await context.unroute('**/browser/worker.js');
+    expect(await storedRow(page)).toBeUndefined();
+    await page.context().unroute(storageWorkerURL);
     await page.reload();
     await ready(page);
     await expect(page).toHaveURL(new RegExp('#/posts/' + id + '$'));
-    await context.close();
-    context = null;
-    // An existing falsy/corrupt row must not be interpreted as an absent installation.
-    for (const [index, value] of [null, undefined, 0, false, ''].entries()) {
-      page = await launch('corrupt-' + index);
+  },
+);
+
+// An existing falsy row, including a stored undefined, is not an absent installation.
+for (const value of [null, undefined, 0, false, ''])
+  web(
+    `Web first run preserves a corrupt app row containing ${JSON.stringify(value)}`,
+    async ({ installation }) => {
+      const { base, launch } = installation;
+      const page = await launch('corrupt');
       await page.goto(base + '/empty');
       await page.evaluate(async (value) => {
-        const db = await new Promise<IDBDatabase>((resolve) => {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
           const r = indexedDB.open('feedtorrent-browser', 1);
           r.onupgradeneeded = () => r.result.createObjectStore('state');
           r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
         });
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction('state', 'readwrite');
-          tx.objectStore('state').put(value, 'app');
-          tx.oncomplete = () => resolve();
-          tx.onabort = () => reject(tx.error);
-        });
-        db.close();
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction('state', 'readwrite');
+            tx.objectStore('state').put(value, 'app');
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+          });
+        } finally {
+          db.close();
+        }
       }, value);
       await page.goto(base);
       await expect(page.locator('#status')).toHaveText('Unavailable');
-      expect(await row(page)).toBe(value);
-      await context.close();
-      context = null;
-    }
-    // Capture route intent before the browser adapter finishes its async startup.
-    page = await launch('navigation');
-    let release: () => void = () => {},
-      requested = false;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await context.route('**/browser/feedtorrent.wasm', async (route: any) => {
-      requested = true;
-      await gate;
-      await route.continue();
-    });
-    try {
-      await page.goto(base, { waitUntil: 'domcontentloaded' });
-      await expect.poll(() => requested).toBe(true);
-      await page.evaluate(() => (location.hash = '#/library'));
-      await page.evaluate(() => (location.hash = '#/new'));
-      release();
-      await ready(page);
-      await expect.poll(async () => (await row(page)).initial_post).toBeNull();
-      await expect(page).toHaveURL(/#\/new$/);
-    } finally {
-      release();
-    }
-    await context.close();
-    context = null;
-    page = await launch('explicit');
-    await page.goto(base + '/#/library');
+      const stored = await storedRow(page);
+      expect(stored).toBeDefined();
+      expect(stored?.value).toBe(value);
+    },
+  );
+
+web('Web first run respects early navigation', async ({ installation }) => {
+  const { base, launch } = installation;
+  // Capture route intent before the browser adapter finishes its async startup.
+  const page = await launch('navigation');
+  let release: () => void = () => {},
+    requested = false;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.context().route(storageWasmURL, async (route: any) => {
+    requested = true;
+    await gate;
+    await route.continue();
+  });
+  try {
+    await page.goto(base, { waitUntil: 'domcontentloaded' });
+    await expect.poll(() => requested).toBe(true);
+    await page.evaluate(() => (location.hash = '#/library'));
+    await page.evaluate(() => (location.hash = '#/new'));
+    release();
     await ready(page);
     await expect.poll(async () => (await row(page)).initial_post).toBeNull();
-    await expect(page).toHaveURL(/#\/library$/);
-    await page.goto(base);
-    await ready(page);
     await expect(page).toHaveURL(/#\/new$/);
   } finally {
-    if (context) await context.close();
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    release();
+  }
+});
+
+web('Web first run respects an explicit route', async ({ installation }) => {
+  const { base, launch } = installation;
+  const page = await launch('explicit');
+  await page.goto(base + '/#/library');
+  await ready(page);
+  await expect.poll(async () => (await row(page)).initial_post).toBeNull();
+  await expect(page).toHaveURL(/#\/library$/);
+  await page.goto(base);
+  await ready(page);
+  await expect(page).toHaveURL(/#\/new$/);
+});
+
+test('a confirmed publisher rename closes its editor after a failed refresh', async ({ page }) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'fresh'), [], { freshStart: true });
+    const post = (await app.api()).posts[0];
+    const notify = await controlNotifications(page);
+    await page.goto(app.url + '/#/posts/' + post.id);
+    const label = page.locator('#post-reader .publisher-label');
+    await label.click();
+    const key = await page.locator('#publisher-key').inputValue();
+    await page.locator('#publisher-name').fill('Edited here');
+    await page.route('**/api/snapshot', (route) =>
+      route.fulfill({ status: 503, json: { error: 'No publisher snapshot' } }),
+    );
+    await page.locator('#publisher-save').click();
+    await expect(page.locator('#publisher-dialog')).toBeHidden();
+    const current = await app.api();
+    expect(current.publisher_names[key]).toBe('Edited here');
+    await notify(current);
+    await expect(label).toContainText('Edited here');
+  } finally {
+    await cleanup(root, app);
   }
 });

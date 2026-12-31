@@ -36,20 +36,47 @@ export function action(
     ...(text ? [document.createTextNode(label)] : []),
   );
 }
-/** A release after a state transition cannot turn a Cancel press into Publish. */
-export function bindAction(control: HTMLElement, intent: () => string, run: () => void) {
-  let pressed: string | null = null;
+type Intent = string | { target: object; version?: string | number };
+function sameIntent(before: Intent, now: Intent) {
+  if (typeof before === 'string' || typeof now === 'string') return before === now;
+  return before.target === now.target && before.version === now.version;
+}
+/** A press can only activate its original action and target. */
+export function bindAction(control: HTMLElement, intent: () => Intent, run?: () => void) {
+  // A keyboard click can occur during a pointer press, or while Space
+  // is held. Neither activation consumes the other one's intent.
+  let pointer: Intent | null = null;
+  let space: Intent | null = null;
   control.addEventListener('pointerdown', () => {
-    pressed = intent();
+    pointer = intent();
   });
   control.addEventListener('pointercancel', () => {
-    pressed = null;
+    pointer = null;
   });
-  control.addEventListener('click', () => {
-    const before = pressed;
-    pressed = null;
-    if (before !== null && before !== intent()) return;
-    run();
+  control.addEventListener('keydown', (event) => {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    if (event.repeat) event.preventDefault();
+    else if (event.key === ' ') space = intent();
+  });
+  control.addEventListener('keyup', (event) => {
+    if (event.key !== ' ') return;
+    if (space !== null && !sameIntent(space, intent())) event.preventDefault();
+    space = null;
+  });
+  control.addEventListener('blur', () => {
+    space = null;
+  });
+  control.addEventListener('click', (event) => {
+    if (event.detail > 0) {
+      const before = pointer;
+      pointer = null;
+      if (before !== null && !sameIntent(before, intent())) {
+        // Labels and radio buttons also have native activation behavior.
+        event.preventDefault();
+        return;
+      }
+    }
+    run?.();
   });
 }
 export function setupActions() {

@@ -37,6 +37,13 @@ async function scenarios() {
     tr,
     ref,
     app;
+  const downloadTorrent = async () => {
+    const response = await fetch(app.url + '/api/torrent?id=' + ref.id, {
+      headers: { Cookie: app.cookie },
+    });
+    assert.equal(response.status, 200);
+    return Buffer.from(await response.arrayBuffer());
+  };
   try {
     tr = await tracker();
     ref = await seed(join(root, 'seed'), [131073, 270001, 0], {
@@ -68,6 +75,8 @@ async function scenarios() {
     await app.command({ type: 'add_torrent', data: ref.bytes });
     let t = await exact(app, ref);
     check('HTTP tracker + TCP download, cross-file and zero-byte files');
+    assert.deepEqual(await downloadTorrent(), Buffer.from(ref.bytes));
+    check('an imported torrent keeps its original metadata and tracker');
     await app.command({ type: 'add_magnet', uri: ref.magnet });
     assert.equal((await app.api()).transfers.length, 1);
     assert.equal((await app.api()).transfers[0].pinned, true);
@@ -203,6 +212,11 @@ async function scenarios() {
       uri: ref.id.toUpperCase(),
     });
     await exact(app, ref);
+    assert.deepEqual(
+      await downloadTorrent(),
+      Buffer.from(bencode.encode({ info: bencode.decode(Buffer.from(ref.bytes)).info })),
+    );
+    check('a bare magnet exports the exact info dictionary without a tracker');
     const s = await app.api();
     assert(s.dht_nodes > 0);
     check('bare magnet via isolated Mainline DHT, without tracker or manual peer', {

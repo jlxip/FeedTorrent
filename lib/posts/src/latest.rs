@@ -82,7 +82,8 @@ impl PostManager {
                     complete = false;
                     continue;
                 };
-                if v.reads.get(&item.index()) != Some(&true) || !row.error.is_empty() {
+                if v.reads.get(&item.index()) != Some(&EntryRead::Indexed) || !row.error.is_empty()
+                {
                     complete = false;
                 }
                 match row.kind.as_str() {
@@ -120,31 +121,59 @@ impl PostManager {
     }
     /// Old checkpoints know manual item indices but not their resolved hashes.
     /// Inspect only their authenticated ancestor path, without mirroring its siblings.
-    pub(super) fn manual_path_needed(&self, post: &str, id: &str) -> bool {
-        let s = &self.state.posts[post];
-        for item in &s.manual_items {
+    pub(super) fn manual_path_needed(
+        &self,
+        post: &str,
+        id: &str,
+        pass: Option<&CatalogPass>,
+    ) -> bool {
+        match pass {
+            Some(pass) => pass
+                .manual_paths
+                .get_or_init(|| self.manual_paths(post, None))
+                .contains(id),
+            None => self.manual_paths(post, Some(id)).contains(id),
+        }
+    }
+
+    // Stop at the first match for a single decision. A full pass shares all paths.
+    fn manual_paths(&self, post: &str, stop: Option<&str>) -> BTreeSet<String> {
+        let subscription = &self.state.posts[post];
+        let mut paths = BTreeSet::new();
+        // Resolved rows are a validated subset of the manual requests.
+        if subscription.manual_items.len()
+            == self
+                .state
+                .resolved_manual
+                .get(post)
+                .map_or(0, BTreeSet::len)
+        {
+            return paths;
+        }
+        let refs = self.state.references.get(post);
+        for item in &subscription.manual_items {
             if self.manual_resolved(post, item) {
                 continue;
             }
-            let mut parent = item.0.clone();
-            let mut seen = BTreeSet::new();
-            while seen.insert(parent.clone()) {
-                if parent == id {
-                    return true;
+            // Shared ancestors and cycles end at the first known path.
+            let mut parent = &item.0;
+            while paths.insert(parent.clone()) {
+                if stop == Some(parent.as_str()) {
+                    return paths;
                 }
-                match self
-                    .state
-                    .references
-                    .get(post)
-                    .and_then(|r| r.get(&parent))
-                    .map(|r| &r.origin)
-                {
-                    Some(Origin::Item(next, _)) => parent = next.clone(),
-                    _ => break,
-                }
+                let Some(Origin::Item(next, _)) =
+                    refs.and_then(|r| r.get(parent)).map(|r| &r.origin)
+                else {
+                    break;
+                };
+                parent = next;
+            }
+            // An isolated lookup only needs cycle detection on the current path.
+            if stop.is_some() {
+                paths.clear();
             }
         }
-        false
+        paths
     }
     pub(super) fn manual_resolved(&self, post: &str, item: &(String, usize)) -> bool {
         self.state
@@ -228,14 +257,107 @@ impl PostManager {
             }
         }
     }
+    /// Reconnect historical links from the host's saved retention graph.
+    /// These edges can keep local files, but never validate a visit or
+    /// authorize a download. The host still needs to read the parent.
+    pub fn restore_retention_edges(&mut self, edges: &BTreeMap<String, BTreeSet<String>>) {
+        for (post, refs) in &self.state.references {
+            for parent in refs.keys() {
+                let Some(children) = edges.get(parent) else {
+                    continue;
+                };
+                for child in children {
+                    if refs
+                        .get(child)
+                        .is_some_and(|r| matches!(r.origin, Origin::Link(_)))
+                    {
+                        if let Some(v) = self.visits.get_mut(&(post.clone(), child.clone())) {
+                            v.link_parents.insert(parent.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn needs_source(&self, post: &str, id: &str, v: &Visit) -> bool {
+        v.foreign.is_none()
+            && !self.state.suppressed.contains(id)
+            && !self.authorized.contains(id)
+            && v.meta
+                .as_ref()
+                .is_none_or(|meta| !v.approved && self.allowed(post, id, meta.total_length()))
+    }
+
+    // A staged file may still be held. Keep the exact local paths needed
+    // to revalidate its source on restart, up to the nearest signed root.
+    pub(super) fn pending_sources<'a>(
+        &'a self,
+        post: &str,
+        s: &'a Subscription,
+    ) -> BTreeSet<(&'a str, Option<usize>)> {
+        let mut sources = BTreeSet::new();
+        let mut todo = vec![];
+        let parents = |v: &'a Visit, todo: &mut Vec<(&'a str, Option<usize>)>| {
+            if v.head {
+                return;
+            }
+            match &v.origin {
+                Origin::Item(parent, index) => todo.push((parent, Some(*index))),
+                Origin::Link(_) => todo.extend(v.link_parents.iter().map(|p| (p.as_str(), None))),
+            }
+        };
+        for child in &s.manual_catalogs {
+            if let Some(v) = self.visits.get(&(post.to_owned(), child.clone())) {
+                if self.needs_source(post, child, v) {
+                    parents(v, &mut todo);
+                }
+            }
+        }
+        for (parent, index) in &s.manual_items {
+            let Some(v) = self.visits.get(&(post.to_owned(), parent.clone())) else {
+                continue;
+            };
+            if let Some(id) = v.entries.get(index).and_then(|row| row.infohash.as_ref()) {
+                if self.state.suppressed.contains(id) || self.authorized.contains(id) {
+                    continue;
+                }
+                if self
+                    .visits
+                    .get(&(post.to_owned(), id.clone()))
+                    .is_some_and(|child| !self.needs_source(post, id, child))
+                {
+                    continue;
+                }
+            }
+            // The chosen row can differ from the last link to this child.
+            todo.push((parent.as_str(), Some(*index)));
+        }
+        while let Some((id, index)) = todo.pop() {
+            if self.transfer_states.contains_key(id)
+                && !self.state.suppressed.contains(id)
+                && sources.insert((id, index))
+            {
+                if let Some(v) = self.visits.get(&(post.to_owned(), id.to_owned())) {
+                    parents(v, &mut todo);
+                }
+            }
+        }
+        sources
+    }
     /// Collection requires the checkpoint barrier and fresh whole-generation validation.
     pub fn latest_retention(&self) -> Vec<LatestRetention> {
         self.state
             .posts
             .iter()
             .filter(|(_, s)| s.followed && s.config.mode == Mode::LatestRecursiveMirror)
-            .map(|(post, _)| {
+            .map(|(post, s)| {
                 let (mut assets, complete) = self.latest_assets(post);
+                assets.extend(
+                    self.pending_sources(post, s)
+                        .into_iter()
+                        .map(|(h, _)| h.to_owned()),
+                );
                 let (manual, resolved) = self.manual_assets(post);
                 let latest = self.state.latest.get(post);
                 if let Some(latest) = latest {

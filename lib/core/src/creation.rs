@@ -36,6 +36,19 @@ pub fn check(d: &DraftView, revision: u64) -> Result<()> {
     Ok(())
 }
 
+// A bound draft can still be deleted. Its content has already moved to
+// the post, so binding it again would reuse the identity with an empty body.
+pub fn check_binding(d: &DraftView, revision: u64) -> Result<()> {
+    check(d, revision)?;
+    if !d.post {
+        bail!("Use Create torrent for common torrents");
+    }
+    if d.result.is_some() {
+        bail!("Completed drafts cannot be bound again");
+    }
+    Ok(())
+}
+
 pub fn recover(state: &mut Library) -> Result<()> {
     validate(state)?;
     for d in state.drafts.values_mut() {
@@ -153,9 +166,18 @@ pub fn save(
     d.error.clear();
     Ok(d.clone())
 }
-pub fn delete(state: &mut Library, id: &str, revision: u64) -> Result<()> {
+pub fn delete(
+    state: &mut Library,
+    id: &str,
+    revision: u64,
+    expected_result: Option<&str>,
+) -> Result<()> {
     if let Some(d) = state.drafts.get(id) {
         check(d, revision)?;
+        // A backup can restore an unfinished draft with the same ID and revision.
+        if expected_result.is_some() && d.result.as_deref() != expected_result {
+            bail!("Draft changed; reload it before continuing");
+        }
     }
     state.drafts.remove(id);
     Ok(())
@@ -225,7 +247,7 @@ pub fn bound(state: &mut Library, id: &str, revision: u64, bound: String) -> Res
         bail!("Invalid post identity");
     }
     let d = state.drafts.get_mut(id).context("Draft unavailable")?;
-    check(d, revision)?;
+    check_binding(d, revision)?;
     d.phase = "Bound".into();
     d.result = Some(bound);
     let title = d
@@ -239,11 +261,25 @@ pub fn bound(state: &mut Library, id: &str, revision: u64, bound: String) -> Res
     d.draft = Draft::new(title);
     Ok(())
 }
+pub fn summary(d: &DraftView) -> Value {
+    let title = d
+        .draft
+        .pages
+        .iter()
+        .find(|p| p.id == d.draft.root)
+        .map(|p| p.title.as_str())
+        .unwrap_or("Untitled");
+    json!({
+        "id": d.id, "revision": d.revision, "post": d.post, "profile": d.profile,
+        "copy_files": d.copy_files, "phase": d.phase, "error": d.error,
+        "done": d.done, "total": d.total, "operation": d.operation, "result": d.result,
+        "draft": {"root": d.draft.root, "pages": [{
+            "id": d.draft.root, "title": title, "body": "", "entries": []
+        }]}
+    })
+}
 pub fn list(state: &Library) -> Value {
-    let drafts=state.drafts.values().map(|d|{let title=d.draft.pages.iter().find(|p|p.id==d.draft.root).map(|p|p.title.as_str()).unwrap_or("Untitled");
-        json!({"id":d.id,"revision":d.revision,"post":d.post,"profile":d.profile,"copy_files":d.copy_files,"phase":d.phase,"error":d.error,"done":d.done,"total":d.total,"operation":d.operation,"result":d.result,"draft":{"root":d.draft.root,"pages":[{"id":d.draft.root,"title":title,"body":"","entries":[]}]}})
-    }).collect::<Vec<_>>();
-    json!({"drafts":drafts})
+    json!({"drafts":state.drafts.values().map(summary).collect::<Vec<_>>()})
 }
 
 #[derive(Deserialize)]
@@ -267,6 +303,7 @@ pub enum Action {
     DeleteDraft {
         id: String,
         revision: u64,
+        expected_result: Option<String>,
     },
     CreateTorrent {
         id: String,
@@ -358,8 +395,28 @@ pub fn common_files(draft: &Draft) -> Result<Vec<CommonFile>> {
 }
 
 #[cfg(test)]
-mod profile_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn completion_cleanup_only_removes_the_result_it_observed() {
+        let mut library = Library::default();
+        let draft = create(&mut library, [1; 20], false).unwrap();
+        let id = draft.id.as_str();
+        let revision = draft.revision;
+        let result = "23".repeat(20);
+        assert!(delete(&mut library, id, revision, Some(&result)).is_err());
+        assert_eq!(get(&library, id).unwrap().phase, "Draft");
+        bound(&mut library, id, revision, result.clone()).unwrap();
+        assert!(delete(&mut library, id, revision, Some(&"45".repeat(20))).is_err());
+        assert!(delete(&mut library, id, revision + 1, Some(&result)).is_err());
+        delete(&mut library, id, revision, Some(&result)).unwrap();
+        assert!(!library.drafts.contains_key(id));
+        delete(&mut library, id, revision, Some(&result)).unwrap();
+        library.drafts.insert(id.to_owned(), draft.clone());
+        delete(&mut library, id, revision, None).unwrap();
+        assert!(library.drafts.is_empty());
+    }
 
     #[test]
     fn one_profile_draft_survives_reload_and_cannot_become_a_torrent() {

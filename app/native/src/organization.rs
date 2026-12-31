@@ -236,6 +236,25 @@ mod tests {
         );
     }
     #[test]
+    fn legacy_surplus_preserves_archives_and_fills_vacancies() {
+        let mut state = State::default();
+        let entries = |start| (start..=1025).map(|id| input(id, 1)).collect();
+        state.synchronize(entries(1)).unwrap();
+        assert_eq!(state.nodes.len(), 1024);
+        assert!(!state.stamps.contains_key(&key(1025)));
+        state
+            .change(&state.revision.to_string(), &key(2), "archive", None, None)
+            .unwrap();
+        let archived = state.clone();
+        state.synchronize(entries(1)).unwrap();
+        assert_eq!(state, archived);
+        state.synchronize(entries(2)).unwrap();
+        assert!(state.nodes.iter().any(|n| n.key == key(2) && n.archived));
+        assert!(state.nodes.iter().any(|n| n.key == key(1025)));
+        assert_eq!(state.nodes.len(), 1024);
+        state.validate().unwrap();
+    }
+    #[test]
     fn depth_limit_and_corrupt_state_are_rejected() {
         let t = Temp::new();
         let p = &t.0;

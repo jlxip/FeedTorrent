@@ -84,7 +84,8 @@ pub(crate) fn retained_assets(dir: &Path) -> Result<BTreeSet<String>> {
 }
 
 fn save_moves(dir: &Path, movements: &[Movement]) -> Result<()> {
-    publishing::save(&dir.join("movements.json"), &serde_json::to_vec(movements)?)
+    platform_fs::atomic_write(&dir.join("movements.json"), &serde_json::to_vec(movements)?)?;
+    Ok(())
 }
 
 pub(crate) fn record_moves(dir: &Path, movements: &[Movement]) -> Result<()> {
@@ -300,16 +301,19 @@ fn prepare(
         bail!("Not enough free space to migrate author data; original profile preserved")
     }
     let refs = legacy::author_data(dir, &candidate, available - needed)?;
-    publishing::save(
+    platform_fs::atomic_write(
         &prior.join(GENERATION),
         &serde_json::to_vec(&Generation { from: 0, to: 1 })?,
     )?;
-    publishing::save(&prior.join("retained.json"), &serde_json::to_vec(&refs)?)?;
+    platform_fs::atomic_write(&prior.join("retained.json"), &serde_json::to_vec(&refs)?)?;
     save_moves(&prior, &movements)?;
     for name in ["posts.json", "session.state"] {
         let path = dir.join(name);
         if path.is_file() {
-            publishing::save(&prior.join(name), &fs::read(creation::source_path(&path)?)?)?;
+            platform_fs::atomic_write(
+                &prior.join(name),
+                &fs::read(creation::source_path(&path)?)?,
+            )?;
         }
     }
     let sidecars = prior.join("transfers");
@@ -323,7 +327,7 @@ fn prepare(
             .context("Missing previous download root")?;
         let path = base.join(format!("{}.transfer.json", record.id));
         if path.is_file() {
-            publishing::save(
+            platform_fs::atomic_write(
                 &sidecars.join(path.file_name().unwrap()),
                 &read_limited(&creation::source_path(&path)?)?,
             )?;
@@ -335,13 +339,13 @@ fn prepare(
             store.layout.detached.insert(m.id.clone(), m.to.clone());
         }
     }
-    publishing::save(
+    platform_fs::atomic_write(
         &candidate.join("transfers.json"),
         &serde_json::to_vec_pretty(&store)?,
     )?;
     let reopened = location::read_registry(&candidate)?;
     reopened.retention.validate()?;
-    publishing::save(
+    platform_fs::atomic_write(
         &candidate.join(MARKER),
         &serde_json::to_vec(&Format { version: 1 })?,
     )?;
@@ -351,7 +355,7 @@ fn prepare(
         moves: movements,
         originals,
     };
-    publishing::save(&stage.join("commit.json"), &serde_json::to_vec(&upgrade)?)?;
+    platform_fs::atomic_write(&stage.join("commit.json"), &serde_json::to_vec(&upgrade)?)?;
     platform_fs::sync_dir(dir)?;
     Ok(())
 }
@@ -508,6 +512,7 @@ pub(crate) fn open(dir: &Path, args: &Args, home: &Path) -> Result<(Store, Locks
     author::recover(dir)?;
     let version = read_version(dir)?;
     let mut store = read_store(dir, home)?;
+    post_state::recover(dir, &mut store)?;
     #[cfg(windows)]
     if version == FORMAT && store.layout.profile != dir {
         portable::protect_manifests(dir)?;
@@ -523,7 +528,8 @@ pub(crate) fn open(dir: &Path, args: &Args, home: &Path) -> Result<(Store, Locks
         let moves = plan_moves(dir, &mut store, &old, &mut locks)?;
         let stage = dir.join(STAGE);
         private_directory(&stage)?;
-        publishing::save(&stage.join("owner"), OWNER)?;
+        // Until the marker is complete, resume must see an empty stage.
+        platform_fs::atomic_write_from(dir, &stage.join("owner"), OWNER)?;
         prepare(dir, &stage, store, moves, moves::available(dir)?)?;
         activate(dir, &stage, &mut locks)?;
         store = read_store(dir, home)?;
@@ -532,7 +538,7 @@ pub(crate) fn open(dir: &Path, args: &Args, home: &Path) -> Result<(Store, Locks
             bail!("Missing FeedTorrent storage format marker; data preserved")
         }
         post_state::initialize(dir, &store.layout.current)?;
-        publishing::save(
+        platform_fs::atomic_write(
             &dir.join(MARKER),
             &serde_json::to_vec(&Format { version: FORMAT })?,
         )?;

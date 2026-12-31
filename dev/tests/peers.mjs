@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { createServer as httpServer } from 'node:http';
 import bencode from 'bencode';
 import { temporary, startApp, seed, tracker, wait, reference, cleanup } from './helpers.mjs';
+import { assertReadOnly } from './snapshot-events.mjs';
 
 const root = await temporary();
 let app, tr, source, downloader;
@@ -60,37 +61,14 @@ try {
     1,
   );
   console.log('PASS pause retains known endpoints and reconnect does not duplicate an endpoint');
-  const abort = new AbortController(),
-    response = await fetch(app.url + '/api/events', {
-      headers: { Cookie: app.cookie },
-      signal: abort.signal,
-    });
-  let events = 0;
-  const reader = response.body.getReader();
-  const listening = (async () => {
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        events += (new TextDecoder().decode(value).match(/event: snapshot/g) || []).length;
-      }
-    } catch (error) {
-      if (!abort.signal.aborted) throw error;
-    }
-  })();
-  await wait(() => events > 0, 'initial snapshot event');
   const metadata = join(root, 'app', 'state', 'transfers.json'),
     before = (await stat(metadata)).mtimeMs;
-  const started = Date.now(),
-    initial = events;
-  for (let i = 0; i < 20; i++) assert.equal((await peers()).id, source.id);
-  assert(
-    events - initial <= Math.ceil((Date.now() - started) / 1000) + 1,
+  await assertReadOnly(
+    app,
+    async () => assert.equal((await peers()).id, source.id),
     'peer reads caused extra snapshot events',
   );
   assert.equal((await stat(metadata)).mtimeMs, before, 'peer reads changed persistent state');
-  abort.abort();
-  await listening;
   console.log('PASS read-only peer calls do not write or force snapshots');
   await source.stop();
   source.stop = async () => {};

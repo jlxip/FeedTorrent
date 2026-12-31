@@ -1,3 +1,4 @@
+use crate::content::Description;
 use anyhow::{bail, Context, Result};
 use bendy::{
     decoding::{Decoder, FromBencode, Object},
@@ -101,6 +102,47 @@ pub fn inspect(bytes: &[u8]) -> Result<Value> {
     Ok(
         json!({"creation_date":creation_date,"pieces_offset":pieces_offset,"piece_count":piece_count,"multi_file":multi_file,"id":hex(&item.infohash()),"name":name,"total":total,"piece_length":number(info.get(b"piece length".as_slice()).context("Missing piece length")?)?,"catalog":item.is_feed(),"is_private":item.is_private(),"previous":feed.as_ref().and_then(|f|f.fields().previous.as_ref().map(|l|hex(&l.infohash()))),"archive":feed.as_ref().and_then(|f|f.fields().archive_next.as_ref().map(|l|hex(&l.infohash()))),"source_uri":feed.as_ref().and_then(|f|f.fields().source.as_ref().map(bep46::format_magnet)),"entries":entries}),
     )
+}
+
+/// Entries for real files, with the original positions used for piece and file reads.
+pub fn payload_entries(meta: &Value) -> Result<impl Iterator<Item = (usize, &Value)>> {
+    Ok(meta["entries"]
+        .as_array()
+        .context("Missing file entries")?
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["padding"] != true))
+}
+
+pub fn describe(meta: &Value) -> Result<Description> {
+    Ok(Description {
+        id: meta["id"]
+            .as_str()
+            .context("Missing torrent identity")?
+            .into(),
+        name: meta["name"].as_str().context("Missing name")?.into(),
+        total: meta["total"].as_u64().context("Missing total")?,
+        error: String::new(),
+        is_private: meta["is_private"].as_bool().unwrap_or(false),
+        creation_date: meta["creation_date"].as_u64(),
+        files: payload_entries(meta)?
+            .map(|(index, e)| {
+                Ok((
+                    index,
+                    feedtorrent_posts::FileDescription {
+                        name: e["path"]
+                            .as_array()
+                            .context("Missing path")?
+                            .iter()
+                            .map(|p| p.as_str().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                        length: e["length"].as_u64().context("Missing file length")?,
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?,
+    })
 }
 
 pub fn verified_files(meta: &Value, pieces: &[bool]) -> Result<Vec<crate::transfer::TorrentFile>> {

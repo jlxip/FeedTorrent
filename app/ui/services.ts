@@ -1,12 +1,12 @@
 import type { PostReadProgress, PostReadRequest } from './post-read.js';
-import type { Command, Snapshot, Capabilities } from './types.js';
-import type { Draft } from './creation.js';
+import type { Command, Snapshot, Capabilities, Settings } from './types.js';
+import type { Draft } from './draft.js';
 import type { ImportOwner } from './file-imports.js';
 export interface AppEvents extends EventTarget {
   onerror: ((event: Event) => void) | null;
   close: () => void;
 }
-export type PublishingCommand =
+export type PublishingCommand = { instance?: string } & (
   | { action: 'create_key'; password: string; confirmation: string }
   | { action: 'change_password'; old: string; password: string; confirmation: string }
   | { action: 'create_post'; title: string }
@@ -24,8 +24,9 @@ export type PublishingCommand =
   | { action: 'retry_publication' | 'cancel_publication'; id: string; operation: number }
   | { action: 'set_active'; id: string; active: boolean }
   | { action: 'inspect_entry'; id: string; page: number; infohash: string; sha256?: string }
-  | { action: 'preview'; body: string };
-export type CreationCommand =
+  | { action: 'preview'; body: string }
+);
+export type CreationCommand = { instance?: string } & (
   | { action: 'list' }
   | { action: 'create_draft'; profile?: boolean }
   | { action: 'get_draft'; id: string }
@@ -37,12 +38,22 @@ export type CreationCommand =
       copy_files: boolean;
       draft: Draft;
     }
-  | { action: 'delete_draft' | 'create_torrent'; id: string; revision: number }
+  | { action: 'delete_draft'; id: string; revision: number; expected_result?: string }
+  | { action: 'create_torrent'; id: string; revision: number }
   | { action: 'cancel'; id: string; operation: number }
-  | { action: 'bind_post'; id: string; revision: number; password: string; confirmation: string };
+  | { action: 'bind_post'; id: string; revision: number; password: string; confirmation: string }
+);
 export type ImageRef =
   | { kind: 'image'; context: 'torrent' | 'post_read'; id: string; path: string }
-  | { kind: 'image'; context: 'own'; id: string; path: string; page: number; revision: number };
+  | {
+      kind: 'image';
+      context: 'own';
+      id: string;
+      instance?: string;
+      path: string;
+      page: number;
+      revision: number;
+    };
 export type ResourceRef =
   | ImageRef
   | { kind: 'post_read_file'; id: string; index: number }
@@ -88,9 +99,31 @@ declare global {
     feedtorrentServices?: AppServices;
   }
 }
+export class ConfigurationConflict extends Error {
+  constructor(
+    message: string,
+    readonly field: keyof Settings,
+    readonly current: Settings,
+  ) {
+    super(message);
+  }
+}
+export class SettingsConflict extends Error {
+  constructor(
+    message: string,
+    readonly field: 'subscription' | 'name' | 'mode' | 'limit' | 'policy',
+  ) {
+    super(message);
+  }
+}
 const json = async <T>(response: Response): Promise<T> => {
   const value = await response.json();
-  if (!response.ok) throw Error(value.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    if (value.configuration_conflict)
+      throw new ConfigurationConflict(value.error, value.configuration_conflict, value.settings);
+    if (value.settings_conflict) throw new SettingsConflict(value.error, value.settings_conflict);
+    throw Error(value.error || `Request failed (${response.status})`);
+  }
   return value;
 };
 function resourcePath(resource: ResourceRef) {
@@ -125,6 +158,7 @@ function resourcePath(resource: ResourceRef) {
       if (resource.context === 'own') {
         params.set('page', String(resource.page));
         params.set('revision', String(resource.revision));
+        if (resource.instance) params.set('instance', resource.instance);
       }
       return './api/image?' + params;
     }

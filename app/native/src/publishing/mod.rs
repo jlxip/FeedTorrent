@@ -5,53 +5,27 @@ use crate::publishing_keys::{Password, Vault};
 use feedtorrent_bep::{
     bep44::{Bep44Signer, MutableKey, MutableRecord},
     bep46::{self, TorrentPointer},
-    bep49::{EntryKind, Feed},
+    bep49::{inspect_item, EntryKind, Feed, ItemContent},
 };
 use feedtorrent_posts::{
     hex,
-    publishing::{BuiltCatalog, Draft, Previous},
+    publishing::{BuiltCatalog, Draft, Previous, StreamData},
     unhex, SignedRecord,
 };
-use std::{
-    collections::BTreeSet,
-    io::Read,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{collections::BTreeSet, io::Read, sync::atomic::Ordering};
 mod backup;
 pub(crate) mod files;
 pub mod http;
 mod native;
 mod queue;
 pub use feedtorrent_core::publishing::{
-    confirmed, reader_torrent_ids, validate, view, CatalogData, Command, Library, Owned, PageRef,
-    View,
+    validate, view, CatalogData, Command, Library, Owned, PageRef, View,
 };
 pub use native::{Bridge, NativeTask};
 use native::{Native, NativeReply, Seed};
 const MAX_LIBRARY: usize = 256 * 1024 * 1024;
-fn reader_dates(dir: &Path, f: &Owned) -> serde_json::Value {
-    let Some(published) = confirmed(f) else {
-        return feedtorrent_core::publishing::reader_draft(f, &BTreeMap::new(), BTreeMap::new())
-            .unwrap_or_default();
-    };
-    let mut previous = BTreeMap::new();
-    let mut dates = BTreeMap::new();
-    for (&id, page) in &published.pages {
-        let pack = files::paths(dir, &page.hash).ok();
-        let date = files::dates(dir, &page.hash);
-        dates.insert(id, date);
-        if let Some(pack) = pack {
-            previous.insert(
-                id,
-                Previous {
-                    fingerprint: page.fingerprint.clone(),
-                    metainfo: pack.metainfo,
-                    dates: date,
-                },
-            );
-        }
-    }
-    feedtorrent_core::publishing::reader_draft(f, &previous, dates).unwrap_or_default()
+fn reader_post(dir: &Path, f: &Owned) -> serde_json::Value {
+    feedtorrent_core::publishing::reader_post(f, |page| files::previous(dir, page)).post
 }
 // No Debug implementation: even a future added secret cannot leak by accident.
 struct PublicationFailure {
@@ -61,28 +35,45 @@ struct PublicationFailure {
 }
 impl From<anyhow::Error> for PublicationFailure {
     fn from(e: anyhow::Error) -> Self {
-        let transient = e
-            .downcast_ref::<native::Failure>()
-            .is_some_and(|e| e.transient());
-        Self {
-            message: format!("{e:#}"),
-            transient,
-            external: e
+        let native = e.downcast_ref::<native::Failure>();
+        let external = match native {
+            Some(native::Failure::Dht(_, Some(record))) => Some(record.as_ref().clone()),
+            _ => e
                 .downcast_ref::<feedtorrent_core::publishing::ExternalRevision>()
                 .map(|error| error.0.clone()),
+        };
+        Self {
+            message: format!("{e:#}"),
+            transient: native.is_some_and(native::Failure::transient),
+            external,
         }
     }
 }
+fn can_add_post(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::PrepareEdit { .. } | Command::CreateFromDraft { .. } | Command::CreatePost { .. }
+    )
+}
+
+// Acquire this before enqueuing, never on the worker. FollowPost can itself
+// need the worker to drain observations before releasing its turn.
+type Admission = tokio::sync::OwnedMutexGuard<()>;
+
 enum Message {
     Observe(Vec<(String, SignedRecord)>),
+    RetryRemoval(u64, oneshot::Sender<std::result::Result<(), String>>),
     Command(
         Command,
+        Option<String>,
         oneshot::Sender<std::result::Result<serde_json::Value, String>>,
+        Option<Admission>,
     ),
     Phase {
         id: String,
         operation: u64,
         state: String,
+        observation: Option<SignedRecord>,
         reply: mpsc::Sender<std::result::Result<(), String>>,
     },
     Signed {
@@ -115,6 +106,7 @@ enum Message {
         reply: oneshot::Sender<std::result::Result<PathBuf, String>>,
     },
     Import {
+        _admission: Admission,
         path: PathBuf,
         password: Password,
         reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
@@ -131,12 +123,39 @@ pub struct Client {
     tx: mpsc::SyncSender<Message>,
     native: mpsc::SyncSender<NativeTask>,
     pub view: watch::Receiver<View>,
+    // Shared with cleanup so restored catalogs cannot lose their files
+    // between installing the package and announcing the new owner.
+    pub(crate) storage: Arc<std::sync::Mutex<()>>,
+    pub(crate) admission: Arc<tokio::sync::Mutex<()>>,
 }
 impl Client {
     pub fn observe(&self, revisions: Vec<(String, SignedRecord)>) {
         if !revisions.is_empty() {
             let _ = self.tx.try_send(Message::Observe(revisions));
         }
+    }
+
+    pub(crate) fn observe_verified(
+        &self,
+        pair: Option<&[MutableRecord; 2]>,
+        higher: Option<&MutableRecord>,
+    ) {
+        let Some(first) = pair.map(|pair| &pair[0]).or(higher) else {
+            return;
+        };
+        let id = hex(&first.key().target());
+        if !self.view.borrow().records.contains_key(&id) {
+            return;
+        }
+        // Periodic snapshots omit disputes and observations for retired
+        // work. Deliver the entire verified result in one author transaction.
+        let revisions = pair
+            .into_iter()
+            .flatten()
+            .chain(higher)
+            .map(|r| (id.clone(), SignedRecord::from_record(r)))
+            .collect();
+        let _ = self.tx.send(Message::Observe(revisions));
     }
 
     pub async fn recover_profile(&self) -> Result<serde_json::Value> {
@@ -194,9 +213,33 @@ impl Client {
             .map_err(|_| "Publishing service stopped".to_owned())
     }
     pub async fn call(&self, command: Command) -> std::result::Result<serde_json::Value, String> {
+        self.call_for(command, None).await
+    }
+    pub(crate) async fn call_for(
+        &self,
+        command: Command,
+        instance: Option<String>,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let (tx, rx) = oneshot::channel();
+        // The message keeps its turn through the view update if the caller leaves.
+        let admission = if can_add_post(&command) {
+            Some(self.admission.clone().lock_owned().await)
+        } else {
+            None
+        };
+        self.tx
+            .try_send(Message::Command(command, instance, tx, admission))
+            .map_err(|_| "Publishing service busy or stopped".to_string())?;
+        rx.await
+            .map_err(|_| "Publishing service stopped".to_string())?
+    }
+    pub async fn retry_removal(&self, job: &lifecycle::Cleanup) -> std::result::Result<(), String> {
+        if !matches!(&job.target,lifecycle::Target::Post{post_kind,..} if post_kind=="own") {
+            return Ok(());
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
-            .try_send(Message::Command(command, tx))
+            .try_send(Message::RetryRemoval(job.id, tx))
             .map_err(|_| "Publishing service busy or stopped".to_string())?;
         rx.await
             .map_err(|_| "Publishing service stopped".to_string())?
@@ -217,6 +260,7 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(Message::Import {
+                _admission: self.admission.clone().lock_owned().await,
                 path,
                 password,
                 reply: tx,
@@ -236,6 +280,49 @@ impl Client {
         let _ = self.tx.send(Message::Stop);
     }
 }
+// Own removal and unfollow commit separately. Until both finish, a retry
+// still has permission to remove this identity, including after a restart.
+// Check on the publisher thread, before installing any restored files.
+fn check_restores(dir: &Path, current: &Library, candidate: &Library) -> Result<()> {
+    if !candidate
+        .posts
+        .keys()
+        .any(|id| !current.posts.contains_key(id))
+    {
+        return Ok(());
+    }
+    if let Some(checkpoint) = crate::post_state::load(dir)?.checkpoint {
+        // The saved map includes unfollowed entries, so its size is an upper
+        // bound. Fall back to the full decoder for legacy checkpoints.
+        let fits = checkpoint
+            .get("posts")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|posts| {
+                feedtorrent_core::organization::fits(posts.len(), candidate.posts.len())
+            });
+        if !fits {
+            let posts = feedtorrent_posts::PostManager::restore(&serde_json::to_vec(&checkpoint)?)?;
+            feedtorrent_core::organization::check_publication(&posts, current, candidate)?;
+        }
+    }
+    #[cfg(test)]
+    if !dir.join("transfers.json").try_exists()? {
+        return Ok(());
+    }
+    let registry = storage::location::read_registry(dir)?;
+    for job in registry.retention.jobs.values().filter(|j| !j.detached) {
+        if let lifecycle::Target::Post { post_kind, id } = &job.target {
+            if post_kind == "own"
+                && !current.posts.contains_key(id)
+                && candidate.posts.contains_key(id)
+            {
+                bail!("Finish deleting the post before restoring it")
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let file = platform_fs::read_file(path)?;
     if file.metadata()?.len() > MAX_LIBRARY as u64 {
@@ -248,27 +335,6 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(super) fn save(path: &Path, data: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tmp = path.with_extension(format!("tmp-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut file = platform_fs::private_file(&tmp)?;
-    let result = (|| {
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        platform_fs::replace(&tmp, path)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        platform_fs::sync_dir(path.parent().context("Missing parent")?)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
 #[cfg(test)]
 fn persist(dir: &Path, lib: &Library) -> Result<()> {
     author::save_posts(dir, &Library::default(), &mut lib.clone(), None)
@@ -279,19 +345,14 @@ fn load(dir: &Path) -> Result<Library> {
 pub fn start(
     data_dir: &Path,
     native: mpsc::SyncSender<NativeTask>,
+    retention: &lifecycle::Graph,
 ) -> Result<(Client, std::thread::JoinHandle<()>)> {
-    start_with_retry_delay(
+    queue::start(
         data_dir,
         native,
         Duration::from_millis(feedtorrent_core::publishing::DEFAULT_RETRY_MS),
+        retention,
     )
-}
-fn start_with_retry_delay(
-    data_dir: &Path,
-    native: mpsc::SyncSender<NativeTask>,
-    retry_delay: Duration,
-) -> Result<(Client, std::thread::JoinHandle<()>)> {
-    queue::start(data_dir, native, retry_delay)
 }
 #[cfg(test)]
 fn call(native: &mpsc::SyncSender<NativeTask>, command: Native) -> Result<NativeReply> {
@@ -314,74 +375,116 @@ fn package(dir: &Path, hash: &str) -> Result<CatalogData> {
     reject_symlinks(&source)?;
     let metainfo = read(&source)?;
     let feed = Feed::from_metainfo(&metainfo)?;
-    let files = feed
+    if hex(&feed.infohash()) != hash {
+        bail!("Saved catalog identity mismatch")
+    }
+    let entries = feed
         .entries()
         .iter()
-        .filter(|entry| entry.kind() != EntryKind::Padding)
-        .map(|entry| {
-            let parts = entry.path();
-            let target = parts.iter().fold(root.join(feed.name()), |p, n| p.join(n));
-            Ok((parts.to_vec(), read(&target)?))
+        .filter(|e| e.kind() != EntryKind::Padding);
+    let desc = creation::layout(&metainfo, entries.clone().map(|e| e.length()))?;
+    let names = files::PayloadNames::stored(&root, &desc, &files::external(&root)?)?;
+    let files = entries
+        .zip(desc.files)
+        .map(|(entry, file)| {
+            Ok((
+                entry.path().to_vec(),
+                read(&root.join(names.member(&file)))?,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
     let p = CatalogData { metainfo, files };
     feedtorrent_posts::publishing::verify_payload(&p.metainfo, &p.files)?;
-    if hex(&Feed::from_metainfo(&p.metainfo)?.infohash()) != hash {
-        bail!("Saved catalog identity mismatch")
-    };
     Ok(p)
 }
 fn store_package(dir: &Path, c: &BuiltCatalog) -> Result<String> {
-    let id = hex(&Feed::from_metainfo(&c.metainfo)?.infohash());
-    let path = package_path(dir, &id)?;
+    let desc = files::catalog_layout(
+        &c.metainfo,
+        c.files
+            .iter()
+            .map(|file| (file.path.as_slice(), file.data.len() as u64)),
+    )?;
+    let id = desc.id.clone();
+    let storage = storage::root_for(dir, &id)?;
+    let path = storage.join(&id);
     fs::create_dir_all(&path)?;
     reject_symlinks(&path)?;
-    let feed = Feed::from_metainfo(&c.metainfo)?;
-    let source = storage::root_for(dir, &id)?.join(format!("{id}.source"));
+    let source = storage.join(format!("{id}.source"));
     if source.exists() {
         reject_symlinks(&source)?;
         if read(&source)? != c.metainfo {
             bail!("Existing catalog metadata differs; files preserved")
         }
     } else {
-        save(&source, &c.metainfo)?;
+        platform_fs::atomic_write(&source, &c.metainfo)?;
     }
-    for file in &c.files {
-        let target = file
-            .path
-            .iter()
-            .fold(path.join(feed.name()), |p, n| p.join(n));
+    let names = files::PayloadNames::stored(&path, &desc, &files::external(&path)?)?;
+    for (file, disk) in c.files.iter().zip(desc.files) {
+        let target = path.join(names.member(&disk));
         fs::create_dir_all(target.parent().context("Missing catalog directory")?)?;
-        if target.exists() {
-            if read(&target)? != file.data {
-                bail!("Existing catalog file differs; files preserved")
-            }
-        } else {
-            save(&target, &file.data)?;
-        }
+        files::store_bytes(&storage, &target, &file.data)?;
     }
     let _ = package(dir, &id)?;
     Ok(id)
 }
+fn reserve_and_link_catalog<'a>(
+    work: &queue::Work,
+    native: &mpsc::SyncSender<NativeTask>,
+    metainfo: &[u8],
+    payloads: impl Iterator<Item = &'a [u8]>,
+) -> Result<()> {
+    work.check()?;
+    let (post, operation) = work.identity();
+    work.call(
+        native,
+        Native::Reserve {
+            post: post.into(),
+            operation,
+            metainfo: metainfo.to_vec(),
+        },
+    )?;
+    let children = payloads
+        .filter_map(|bytes| match inspect_item(bytes) {
+            ItemContent::Torrent(t) => Some(hex(&t.infohash())),
+            _ => None,
+        })
+        .collect();
+    let parent = hex(&Feed::from_metainfo(metainfo)?.infohash());
+    work.call(
+        native,
+        Native::Link {
+            post: post.into(),
+            operation,
+            parent,
+            children,
+        },
+    )?;
+    Ok(())
+}
+
+fn prepared_job(post: &Owned) -> &queue::Pending {
+    post.pending
+        .as_ref()
+        .expect("Preparing requires a pending publication")
+}
+
 fn publish(
     dir: &Path,
-    f: &Owned,
-    pending: &queue::Pending,
+    mut post: Owned,
     native: &mpsc::SyncSender<NativeTask>,
-    work: &queue::Work,
+    work: &mut queue::Work,
 ) -> Result<u32> {
-    let key = bep46::parse_magnet(&f.magnet)?;
+    let key = bep46::parse_magnet(&post.magnet)?;
     work.phase("Checking DHT")?;
     let NativeReply::Record(remote) = work.call(native, Native::Lookup(key.clone()))? else {
         bail!("Unexpected DHT response")
     };
-    let known = feedtorrent_core::publishing::preflight(f, pending, remote.as_ref())?;
+    use feedtorrent_core::publishing::{ExternalRevision, Preflight};
+    let pending = prepared_job(&post);
+    let Preflight { known, observation } =
+        feedtorrent_core::publishing::preflight(&post, pending, remote.as_ref())?;
     let mut linked = Vec::new();
     let (record, pages) = if let Some(record) = &pending.signed {
-        let k = record.verify(&key)?;
-        if remote.as_ref().is_some_and(|r| r.sequence > k.sequence()) {
-            bail!("Newer external revision; republication blocked")
-        }
         work.phase("Checking catalogs")?;
         work.call(
             native,
@@ -389,30 +492,24 @@ fn publish(
         )?;
         (record.clone(), pending.pages.clone())
     } else {
-        work.phase("Preparing")?;
+        if let Some(record) = observation {
+            post.remember_lookup(record.clone())?;
+            work.phase_after_lookup("Preparing", Some(record))
+                .with_context(|| ExternalRevision(record.clone()))?;
+        } else {
+            work.phase("Preparing")?;
+        }
         let signer = work.signer()?;
-        let previous = f
-            .pages
-            .iter()
-            .map(|(id, p)| {
-                let pack = files::paths(dir, &p.hash)?;
-                let dates = files::dates(dir, &p.hash);
-                Ok((
-                    *id,
-                    Previous {
-                        fingerprint: p.fingerprint.clone(),
-                        metainfo: pack.metainfo,
-                        dates,
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let previous =
+            feedtorrent_core::publishing::previous_pages(&post, |page| files::previous(dir, page))?;
         let previous_root = known
             .as_ref()
             .map(|r| TorrentPointer::from_record(&key, r.clone()).map(|p| p.infohash()))
             .transpose()?;
-        let mut prepared = pending.clone();
-        author::materialize(&author::files(dir, &f.id, true), &mut prepared.draft)?;
+        // Materialization replaces file references with bytes. Keep it
+        // local to construction, separate from the job used for rechecks.
+        let mut prepared = prepared_job(&post).clone();
+        author::materialize(&author::files(dir, &post.id, true), &mut prepared.draft)?;
         let pending = &prepared;
         let streamed = pending.draft.pages.iter().any(|p| {
             p.entries
@@ -425,39 +522,11 @@ fn publish(
                 files::build(dir, pending, &key, &previous, previous_root, native, work)?;
             linked = children;
             for c in &built.catalogs {
-                work.check()?;
-                let (post, operation) = work.identity();
-                work.call(
-                    native,
-                    Native::Reserve {
-                        post: post.into(),
-                        operation,
-                        metainfo: c.metainfo.clone(),
-                    },
-                )?;
-                let children = c
-                    .files
-                    .iter()
-                    .filter_map(|file| {
-                        if let feedtorrent_posts::publishing::StreamData::Bytes(data) = &file.data {
-                            if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
-                                feedtorrent_bep::bep49::inspect_item(data)
-                            {
-                                return Some(hex(&t.infohash()));
-                            }
-                        }
-                        None
-                    })
-                    .collect();
-                work.call(
-                    native,
-                    Native::Link {
-                        post: post.into(),
-                        operation,
-                        parent: hex(&Feed::from_metainfo(&c.metainfo)?.infohash()),
-                        children,
-                    },
-                )?;
+                let payloads = c.files.iter().filter_map(|file| match &file.data {
+                    StreamData::Bytes(data) => Some(data.as_slice()),
+                    StreamData::File { .. } => None,
+                });
+                reserve_and_link_catalog(work, native, &c.metainfo, payloads)?;
                 files::store(dir, c, work)?;
             }
             (built.root, built.pages)
@@ -472,54 +541,13 @@ fn publish(
             )?;
             work.check()?;
             for c in &built.catalogs {
-                work.check()?;
-                let (post, operation) = work.identity();
-                work.call(
-                    native,
-                    Native::Reserve {
-                        post: post.into(),
-                        operation,
-                        metainfo: c.metainfo.clone(),
-                    },
-                )?;
-                let children = c
-                    .files
-                    .iter()
-                    .filter_map(
-                        |file| match feedtorrent_bep::bep49::inspect_item(&file.data) {
-                            feedtorrent_bep::bep49::ItemContent::Torrent(t) => {
-                                Some(hex(&t.infohash()))
-                            }
-                            _ => None,
-                        },
-                    )
-                    .collect();
-                let parent = hex(&Feed::from_metainfo(&c.metainfo)?.infohash());
-                work.call(
-                    native,
-                    Native::Link {
-                        post: post.into(),
-                        operation,
-                        parent,
-                        children,
-                    },
-                )?;
+                let payloads = c.files.iter().map(|file| file.data.as_slice());
+                reserve_and_link_catalog(work, native, &c.metainfo, payloads)?;
                 store_package(dir, c)?;
             }
             (built.root, built.pages)
         };
-        let pages = built_pages
-            .into_iter()
-            .map(|(id, p)| {
-                Ok((
-                    id,
-                    PageRef {
-                        fingerprint: p.fingerprint,
-                        hash: hex(&Feed::from_metainfo(&p.metainfo)?.infohash()),
-                    },
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let pages = feedtorrent_core::publishing::page_refs(built_pages)?;
         work.phase("Checking catalogs")?;
         seed_pages(dir, &pages, native, work)?;
         let seq = feedtorrent_core::publishing::next_sequence(
@@ -531,32 +559,37 @@ fn publish(
         let record = SignedRecord::from_record(pointer.record());
         (record, pages)
     };
-    if key.salt().is_empty() && f.published_revision == 0 {
+    let observed = if feedtorrent_core::publishing::needs_publication_recheck(&post, &key) {
         let NativeReply::Record(latest) = work.call(native, Native::Lookup(key.clone()))? else {
             bail!("Unexpected DHT response");
         };
-        feedtorrent_core::publishing::preflight(f, pending, latest.as_ref())?;
+        feedtorrent_core::publishing::check_prepared(
+            &post,
+            prepared_job(&post),
+            latest.as_ref(),
+            &record,
+        )?;
+        // A recheck can find the exact edition just prepared. Until the
+        // signature commits, that sequence is known only from the GET.
+        latest.filter(|r| prepared_job(&post).signed.is_none() && r.sequence == record.sequence)
+    } else {
+        None
+    };
+    if let Err(error) = work.signed(record.clone(), pages, linked) {
+        // Deliver the evidence and the original write error together.
+        work.rechecked = observed;
+        return Err(error);
     }
-    if f.published_revision > 0 {
-        let NativeReply::Record(latest) = work.call(native, Native::Lookup(key.clone()))? else {
-            bail!("Unexpected DHT response");
-        };
-        feedtorrent_core::publishing::preflight(f, pending, latest.as_ref())?;
-        if latest.is_some_and(|latest| {
-            latest.sequence >= record.sequence && latest.value != record.value
-        }) {
-            bail!("Publication sequence conflict");
-        }
-    }
-    work.signed(record.clone(), pages, linked)?;
     work.phase("Publishing")?;
     let NativeReply::Stored(count) = work.call(native, Native::Put(record.verify(&key)?))? else {
         bail!("Unexpected publication response")
     };
     if count == 0 {
-        return Err(
-            native::Failure::Dht(feedtorrent_bep::bep44::DhtError::NoAcknowledgements).into(),
-        );
+        return Err(native::Failure::Dht(
+            feedtorrent_bep::bep44::DhtError::NoAcknowledgements,
+            None,
+        )
+        .into());
     }
     Ok(count)
 }
@@ -584,10 +617,11 @@ fn seed_pages(
         else {
             bail!("Invalid transfer path response");
         };
-        let feed = Feed::from_metainfo(&pack.metainfo)?;
         if path != package_path(dir, &p.hash)? {
-            for (parts, source) in &pack.files {
-                let target = parts.iter().fold(path.join(feed.name()), |p, n| p.join(n));
+            let desc = LibtorrentBackend::describe_torrent(&pack.metainfo)?;
+            for ((_, source), file) in pack.files.iter().zip(desc.files) {
+                platform_fs::validate_member(Path::new(file.disk_name()))?;
+                let target = path.join(file.disk_name());
                 if !target.exists() {
                     crate::creation::copy_stream(source, &target, &work.cancel)?;
                 }
@@ -665,7 +699,7 @@ mod tests {
                 let _ = task.reply.send(reply);
             }
         });
-        let (client, worker) = start(&dir, tx.clone()).unwrap();
+        let (client, worker) = start(&dir, tx.clone(), &Default::default()).unwrap();
         let password = "worker test passphrase";
         client
             .call(Command::CreateKey {
@@ -710,7 +744,7 @@ mod tests {
         client.stop();
         worker.join().unwrap();
         drop(client);
-        let (client, worker) = start(&dir, tx.clone()).unwrap();
+        let (client, worker) = start(&dir, tx.clone(), &Default::default()).unwrap();
         until(&client, |v| {
             v.posts
                 .iter()
@@ -731,7 +765,7 @@ mod tests {
     async fn failed_draft_commit_preserves_memory_and_disk() {
         let dir = root();
         let (tx, _rx) = mpsc::sync_channel(1);
-        let (client, worker) = start(&dir, tx).unwrap();
+        let (client, worker) = start(&dir, tx, &Default::default()).unwrap();
         let password = "persistence test passphrase";
         client
             .call(Command::CreateKey {
@@ -749,6 +783,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let before = client
+            .call(Command::GetPost { id: id.clone() })
+            .await
+            .unwrap();
         let path = dir.join("author.json");
         let original = fs::read(&path).unwrap();
         fs::rename(&path, path.with_extension("preserved")).unwrap();
@@ -762,6 +800,8 @@ mod tests {
             .await;
         assert!(result.is_err());
         let draft = client.call(Command::GetPost { id }).await.unwrap();
+        assert!(before["instance"].is_string());
+        assert_eq!(before["instance"], draft["instance"]);
         assert_eq!(draft["revision"], 1);
         assert_eq!(draft["draft"]["pages"][0]["title"], "safe");
         assert_eq!(
@@ -779,7 +819,7 @@ mod tests {
         let path = dir.join("author.json");
         fs::write(&path, b"invalid original").unwrap();
         let (tx, _rx) = mpsc::sync_channel(1);
-        let (client, worker) = start(&dir, tx).unwrap();
+        let (client, worker) = start(&dir, tx, &Default::default()).unwrap();
         assert!(client
             .view
             .borrow()
@@ -791,6 +831,16 @@ mod tests {
             })
             .await
             .is_err());
+        let preview = client
+            .call(Command::Preview {
+                body: "Still readable".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            preview["body"],
+            serde_json::json!(feedtorrent_posts::markdown::parse("Still readable").unwrap())
+        );
         assert_eq!(fs::read(&path).unwrap(), b"invalid original");
         client.stop();
         worker.join().unwrap();
@@ -801,7 +851,7 @@ mod tests {
     async fn crash_before_signing_recovers_draft_without_publishing() {
         let dir = root();
         let (tx, rx) = mpsc::sync_channel(1);
-        let (client, worker) = start(&dir, tx.clone()).unwrap();
+        let (client, worker) = start(&dir, tx.clone(), &Default::default()).unwrap();
         let password = "interrupted test passphrase";
         client
             .call(Command::CreateKey {
@@ -826,7 +876,7 @@ mod tests {
         let mut lib = load(&folder).unwrap();
         lib.posts.get_mut(&id).unwrap().state = "Preparing".into();
         persist(&folder, &lib).unwrap();
-        let (client, worker) = start(&dir, tx).unwrap();
+        let (client, worker) = start(&dir, tx, &Default::default()).unwrap();
         assert!(client.view.borrow().posts[0].error.contains("interrupted"));
         assert_eq!(client.view.borrow().posts[0].operation, None);
         assert!(rx.try_recv().is_err());
@@ -858,7 +908,7 @@ mod tests {
                     Native::Lookup(_) => {
                         if puts == 1 && !lookup_failed {
                             lookup_failed = true;
-                            Err(native::Failure::Dht(DhtError::Timeout))
+                            Err(native::Failure::Dht(DhtError::Timeout, None))
                         } else {
                             Ok(NativeReply::Record(None))
                         }
@@ -876,7 +926,7 @@ mod tests {
                         puts += 1;
                         observed.lock().unwrap().push(record);
                         if puts == 1 {
-                            Err(native::Failure::Dht(DhtError::Timeout))
+                            Err(native::Failure::Dht(DhtError::Timeout, None))
                         } else {
                             Ok(NativeReply::Stored(2))
                         }
@@ -886,8 +936,13 @@ mod tests {
             }
             assert!(lookup_failed);
         });
-        let (client, worker) =
-            start_with_retry_delay(&dir, tx.clone(), Duration::from_millis(10)).unwrap();
+        let (client, worker) = queue::start(
+            &dir,
+            tx.clone(),
+            Duration::from_millis(10),
+            &Default::default(),
+        )
+        .unwrap();
         let password = "retry regression passphrase";
         client
             .call(Command::CreateKey {
@@ -943,12 +998,18 @@ mod tests {
     fn publication_conflicts_and_host_errors_are_not_retried_as_network_failures() {
         use feedtorrent_bep::bep44::DhtError;
         assert!(
-            PublicationFailure::from(anyhow::Error::new(native::Failure::Dht(DhtError::Timeout)))
-                .transient
+            PublicationFailure::from(anyhow::Error::new(native::Failure::Dht(
+                DhtError::Timeout,
+                None
+            )))
+            .transient
         );
         assert!(
-            !PublicationFailure::from(anyhow::Error::new(native::Failure::Dht(DhtError::Conflict)))
-                .transient
+            !PublicationFailure::from(anyhow::Error::new(native::Failure::Dht(
+                DhtError::Conflict,
+                None
+            )))
+            .transient
         );
         assert!(
             !PublicationFailure::from(anyhow::Error::new(native::Failure::Other(
@@ -985,7 +1046,7 @@ mod reader_tests {
             });
         let before = serde_json::to_vec(&draft).unwrap();
         assert_eq!(
-            reader_torrent_ids(&draft),
+            feedtorrent_core::publishing::reader_torrent_ids(&draft),
             vec![
                 serde_json::json!({"page":1,"index":0,"infohash":"2ff89194550e83efb975086f9b976f1bc5252e70"})
             ]

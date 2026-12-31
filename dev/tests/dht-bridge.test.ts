@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test';
+import { persistentContext } from './browser-profile.mjs';
+import { test, expect, type BrowserContext } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -252,7 +253,7 @@ for (const mode of ['controlled', 'mainline'] as const) {
                       throw Error('Unexpected randomness');
                     },
                     stage_metainfo() {},
-                    read_file() {
+                    read_source() {
                       return -1;
                     },
                   },
@@ -489,11 +490,21 @@ for (const mode of ['controlled', 'mainline'] as const) {
 
 test('Web keeps verification pending with one bridge and completes it after rediscovery', async ({
   page,
+  browserName,
 }) => {
   const root = await temporary();
   let tracker, network, writer, verifier;
+  let profile: BrowserContext | undefined;
   let httpDhtRequests = 0;
   try {
+    // WebKit's ephemeral context cannot open the application's OPFS storage.
+    if (browserName === 'webkit') {
+      profile = await persistentContext('webkit', join(root, 'profile'), {
+        headless: true,
+        ignoreHTTPSErrors: true,
+      });
+      page = profile.pages()[0] ?? (await profile.newPage());
+    }
     tracker = await signaling(join(root, 'tls'), { appOrigin: true });
     const origin = tracker.page;
     network = await dhtNetwork({ verify: checkSignature });
@@ -736,6 +747,10 @@ test('Web keeps verification pending with one bridge and completes it after redi
     expect(idle).toEqual({ created: 2, closed: 1, reused: true, released: true, idleMs: 300000 });
   } finally {
     await page.evaluate(() => (window as any).app?.close()).catch(() => {});
-    await cleanup(root, network, tracker, verifier, writer);
+    try {
+      await profile?.close();
+    } finally {
+      await cleanup(root, network, tracker, verifier, writer);
+    }
   }
 });

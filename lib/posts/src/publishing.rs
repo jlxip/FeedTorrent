@@ -173,6 +173,31 @@ pub struct StreamPayload {
     pub path: Vec<String>,
     pub data: StreamData,
 }
+const NEEDS_HOST: &str = "File references require the host streaming builder";
+
+impl StreamPayload {
+    fn dates(dates: crate::dates::Dates) -> Result<Self> {
+        Ok(Self {
+            path: vec!["metadata".into(), "dates.json".into()],
+            data: StreamData::Bytes(serde_json::to_vec(&dates).map_err(err)?),
+        })
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            StreamData::Bytes(bytes) => Some(bytes),
+            StreamData::File { .. } => None,
+        }
+    }
+
+    fn length(&self) -> u64 {
+        match &self.data {
+            StreamData::Bytes(data) => data.len() as u64,
+            StreamData::File { file, .. } => file.length,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamCatalog {
     pub page: u64,
@@ -185,324 +210,33 @@ pub struct StreamPublication {
     pub catalogs: Vec<StreamCatalog>,
 }
 
+mod build;
+mod fingerprint;
+pub use fingerprint::fingerprint_readers;
+
 impl Draft {
     pub fn fingerprint(&self) -> String {
         hex(&Sha1::digest(
             serde_json::to_vec(self).expect("serializable draft"),
         ))
     }
-
-    /// Host-provided readers keep payloads and local paths out of metainfo and RAM.
-    pub fn build_streaming<F, R>(
-        &self,
-        key: &MutableKey,
-        previous: &BTreeMap<u64, Previous>,
-        previous_root: Option<[u8; 20]>,
-        time: u64,
-        links: &BTreeMap<(u64, usize), Vec<u8>>,
-        mut open: F,
-    ) -> Result<StreamPublication>
-    where
-        F: FnMut(&SourceFile) -> std::io::Result<R>,
-        R: std::io::Read,
-    {
-        self.validate()?;
-        crate::dates::Dates::new(None, time)?;
-        struct Builder<'a, F> {
-            draft: &'a Draft,
-            key: &'a MutableKey,
-            previous: &'a BTreeMap<u64, Previous>,
-            previous_root: Option<[u8; 20]>,
-            time: u64,
-            links: &'a BTreeMap<(u64, usize), Vec<u8>>,
-            open: F,
-            out: StreamPublication,
-        }
-        impl<F, R> Builder<'_, F>
-        where
-            F: FnMut(&SourceFile) -> std::io::Result<R>,
-            R: std::io::Read,
-        {
-            fn page(&mut self, id: u64) -> Result<Vec<u8>> {
-                let p = self
-                    .draft
-                    .pages
-                    .iter()
-                    .find(|p| p.id == id)
-                    .ok_or_else(|| err("Unknown page"))?
-                    .clone();
-                let mut files = vec![];
-                if !p.body.is_empty() {
-                    files.push(StreamPayload {
-                        path: vec!["metadata".into(), "body.md".into()],
-                        data: StreamData::Bytes(p.body.as_bytes().to_vec()),
-                    });
-                }
-                let mut names = BTreeSet::new();
-                names.insert(vec!["metadata".to_owned(), "body.md".to_owned()]);
-                names.insert(vec!["metadata".to_owned(), "dates.json".to_owned()]);
-                for (index, e) in p.entries.iter().enumerate() {
-                    if let Entry::Files {
-                        files: selected,
-                        linked: false,
-                        copy,
-                        ..
-                    } = e
-                    {
-                        for f in selected {
-                            if f.path.first().is_some_and(|p| p == "metadata")
-                                || !names.insert(f.path.clone())
-                            {
-                                return Err(err("Duplicate or reserved payload path"));
-                            }
-                            files.push(StreamPayload {
-                                path: f.path.clone(),
-                                data: StreamData::File {
-                                    file: f.clone(),
-                                    copy: *copy,
-                                },
-                            });
-                        }
-                        continue;
-                    }
-                    let (base, data) = match e {
-                        Entry::Page { page } => {
-                            let title = self
-                                .draft
-                                .pages
-                                .iter()
-                                .find(|p| p.id == *page)
-                                .ok_or_else(|| err("Unknown page"))?
-                                .title
-                                .clone();
-                            (format!("{title}.torrent"), self.page(*page)?)
-                        }
-                        Entry::StoredTorrent { .. } => {
-                            return Err(err("Load torrent metadata before building"))
-                        }
-                        Entry::Torrent { name, data, .. } => (name.clone(), data.clone()),
-                        Entry::Files { name, .. } => (
-                            format!("{name}.torrent"),
-                            self.links
-                                .get(&(id, index))
-                                .ok_or_else(|| err("Linked torrent not prepared"))?
-                                .clone(),
-                        ),
-                    };
-                    let mut name = base.clone();
-                    let mut suffix = index + 1;
-                    while name == "metadata" || names.contains(&vec![name.clone()]) {
-                        name = format!("{suffix}-{base}");
-                        suffix += 1;
-                    }
-                    names.insert(vec![name.clone()]);
-                    files.push(StreamPayload {
-                        path: vec![name],
-                        data: StreamData::Bytes(data),
-                    });
-                }
-                if files.is_empty() {
-                    return Err(err(format!(
-                        "Page '{}' has no downloadable content",
-                        p.title
-                    )));
-                }
-                let mut fingerprint = Sha1::new();
-                fingerprint.update(p.title.as_bytes());
-                if id == self.draft.root {
-                    fingerprint.update(self.key.public_key());
-                    fingerprint.update(self.key.salt());
-                }
-                let mut buffer = [0; 65536];
-                for file in &files {
-                    fingerprint.update(serde_json::to_vec(&file.path).map_err(err)?);
-                    match &file.data {
-                        StreamData::Bytes(data) => {
-                            fingerprint.update((data.len() as u64).to_be_bytes());
-                            fingerprint.update(data);
-                        }
-                        StreamData::File { file, .. } => {
-                            fingerprint.update(file.length.to_be_bytes());
-                            let mut input = (self.open)(file).map_err(err)?;
-                            let mut count = 0;
-                            loop {
-                                let n =
-                                    std::io::Read::read(&mut input, &mut buffer).map_err(err)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                count += n as u64;
-                                fingerprint.update(&buffer[..n]);
-                            }
-                            if count != file.length {
-                                return Err(err("Source file changed length"));
-                            }
-                        }
-                    }
-                }
-                let fingerprint = hex(&fingerprint.finalize());
-                if let Some(old) = self
-                    .previous
-                    .get(&id)
-                    .filter(|p| p.fingerprint == fingerprint)
-                {
-                    self.out.pages.insert(id, old.clone());
-                    return Ok(old.metainfo.clone());
-                }
-                let prior = if id == self.draft.root {
-                    self.previous_root
-                        .and_then(|h| {
-                            self.previous.values().find(|p| {
-                                Feed::from_metainfo(&p.metainfo).is_ok_and(|f| f.infohash() == h)
-                            })
-                        })
-                        .or_else(|| self.previous.get(&id))
-                } else {
-                    self.previous.get(&id)
-                };
-                let created =
-                    if prior.is_some() || id == self.draft.root && self.previous_root.is_some() {
-                        prior.and_then(|p| p.dates).and_then(|d| d.created_at)
-                    } else {
-                        Some(self.time)
-                    };
-                let dates = crate::dates::Dates::new(created, self.time)?;
-                files.push(StreamPayload {
-                    path: vec!["metadata".into(), "dates.json".into()],
-                    data: StreamData::Bytes(serde_json::to_vec(&dates).map_err(err)?),
-                });
-                let mut b = FeedBuilder::new(&p.title);
-                b.outer.insert(
-                    Cow::Borrowed(b"creation date"),
-                    OuterValue::Integer(self.time as i64),
-                );
-                if id == self.draft.root {
-                    b.fields.source = Some(self.key.clone());
-                }
-                b.fields.previous = if id == self.draft.root {
-                    self.previous_root.map(TorrentLink::new)
-                } else {
-                    self.previous
-                        .get(&id)
-                        .map(|p| {
-                            Feed::from_metainfo(&p.metainfo).map(|f| TorrentLink::new(f.infohash()))
-                        })
-                        .transpose()
-                        .map_err(err)?
-                };
-                let total = files.iter().try_fold(0u64, |n, f| {
-                    n.checked_add(match &f.data {
-                        StreamData::Bytes(d) => d.len() as u64,
-                        StreamData::File { file, .. } => file.length,
-                    })
-                    .ok_or_else(|| err("Total length overflow"))
-                })?;
-                while total.div_ceil(u64::from(b.piece_length)) > 100_000
-                    && b.piece_length < 128 * 1024 * 1024
-                {
-                    b.piece_length *= 2;
-                }
-                b.entries = files
-                    .iter()
-                    .map(|f| {
-                        BuildEntry::file(
-                            f.path.clone(),
-                            match &f.data {
-                                StreamData::Bytes(d) => d.len() as u64,
-                                StreamData::File { file, .. } => file.length,
-                            },
-                        )
-                    })
-                    .collect();
-                let meta = b
-                    .build(|i| -> std::io::Result<Box<dyn std::io::Read + '_>> {
-                        match &files[i].data {
-                            StreamData::Bytes(d) => Ok(Box::new(Cursor::new(d))),
-                            StreamData::File { file, .. } => Ok(Box::new((self.open)(file)?)),
-                        }
-                    })
-                    .map_err(err)?
-                    .metainfo;
-                self.out.pages.insert(
-                    id,
-                    Previous {
-                        fingerprint,
-                        metainfo: meta.clone(),
-                        dates: Some(dates),
-                    },
-                );
-                self.out.catalogs.push(StreamCatalog {
-                    page: id,
-                    metainfo: meta.clone(),
-                    files,
-                });
-                Ok(meta)
-            }
-        }
-        let mut b = Builder {
-            draft: self,
-            key,
-            previous,
-            previous_root,
-            time,
-            links,
-            open: &mut open,
-            out: StreamPublication {
-                root: [0; 20],
-                pages: BTreeMap::new(),
-                catalogs: vec![],
-            },
-        };
-        let meta = b.page(self.root)?;
-        b.out.root = Feed::from_metainfo(&meta).map_err(err)?.infohash();
-        Ok(b.out)
-    }
 }
 
 /// Verify piece hashes and individual file hashes with bounded host readers.
-/// Recover the builder's fingerprint from an authenticated catalog and its payload.
-pub fn fingerprint_readers<R: std::io::Read>(
-    metainfo: &[u8],
-    root: Option<&MutableKey>,
-    mut open: impl FnMut(&FeedEntry) -> std::io::Result<R>,
-) -> Result<String> {
-    let feed = Feed::from_metainfo(metainfo).map_err(err)?;
-    let mut hash = Sha1::new();
-    hash.update(feed.name().as_bytes());
-    if let Some(key) = root {
-        hash.update(key.public_key());
-        hash.update(key.salt());
-    }
-    let mut buffer = [0; 65536];
-    for entry in feed.entries() {
-        if entry.kind() == EntryKind::Padding || entry.path() == ["metadata", "dates.json"] {
-            continue;
-        }
-        hash.update(serde_json::to_vec(entry.path()).map_err(err)?);
-        hash.update(entry.length().to_be_bytes());
-        let mut reader = open(entry).map_err(err)?;
-        let mut length = 0u64;
-        loop {
-            let count = reader.read(&mut buffer).map_err(err)?;
-            if count == 0 {
-                break;
-            }
-            length += count as u64;
-            hash.update(&buffer[..count]);
-        }
-        if length != entry.length() {
-            return Err(err("Catalog file length mismatch"));
-        }
-    }
-    Ok(hex(&hash.finalize()))
-}
-
-pub fn verify_readers<F, R>(metainfo: &[u8], mut open: F) -> Result<()>
+pub fn verify_readers<F, R>(metainfo: &[u8], open: F) -> Result<()>
 where
     F: FnMut(&FeedEntry) -> std::io::Result<R>,
     R: std::io::Read,
 {
     let post = Feed::from_metainfo(metainfo).map_err(err)?;
+    verify_feed(&post, open)
+}
+
+fn verify_feed<F, R>(post: &Feed, mut open: F) -> Result<()>
+where
+    F: FnMut(&FeedEntry) -> std::io::Result<R>,
+    R: std::io::Read,
+{
     let mut piece = Sha1::new();
     let mut filled = 0usize;
     let mut hashes = vec![];
@@ -686,213 +420,6 @@ impl Draft {
             return Err(err("Draft contains unreachable pages"));
         }
         Ok(())
-    }
-    pub fn build(
-        &self,
-        key: &MutableKey,
-        previous: &BTreeMap<u64, Previous>,
-        prepared_at: u64,
-    ) -> Result<Publication> {
-        self.build_with_previous_root(key, previous, None, prepared_at)
-    }
-    /// Build a real publication with one host-supplied, durable operation time.
-    pub fn build_with_previous_root(
-        &self,
-        key: &MutableKey,
-        previous: &BTreeMap<u64, Previous>,
-        previous_root: Option<[u8; 20]>,
-        prepared_at: u64,
-    ) -> Result<Publication> {
-        crate::dates::Dates::new(None, prepared_at)?;
-        self.construct(key, previous, previous_root, Some(prepared_at))
-    }
-    /// Virtual comparison only; never assigns publication dates to a draft.
-    pub fn preview(
-        &self,
-        key: &MutableKey,
-        previous: &BTreeMap<u64, Previous>,
-    ) -> Result<Publication> {
-        self.construct(key, previous, None, None)
-    }
-    fn construct(
-        &self,
-        key: &MutableKey,
-        previous: &BTreeMap<u64, Previous>,
-        previous_root: Option<[u8; 20]>,
-        prepared_at: Option<u64>,
-    ) -> Result<Publication> {
-        self.validate()?;
-        struct Builder<'a> {
-            prepared_at: Option<u64>,
-            previous_root: Option<[u8; 20]>,
-            draft: &'a Draft,
-            key: &'a MutableKey,
-            previous: &'a BTreeMap<u64, Previous>,
-            out: Publication,
-        }
-        impl Builder<'_> {
-            fn page(&mut self, id: u64) -> Result<Vec<u8>> {
-                let p = self
-                    .draft
-                    .pages
-                    .iter()
-                    .find(|p| p.id == id)
-                    .ok_or_else(|| err("Unknown page"))?
-                    .clone();
-                let mut files = vec![];
-                if !p.body.is_empty() {
-                    files.push(Payload {
-                        path: vec!["metadata".into(), "body.md".into()],
-                        data: p.body.as_bytes().to_vec(),
-                    })
-                }
-                for (index, e) in p.entries.iter().enumerate() {
-                    let (name, data) = match e {
-                        Entry::Page { page } => {
-                            let title = self
-                                .draft
-                                .pages
-                                .iter()
-                                .find(|p| p.id == *page)
-                                .ok_or_else(|| err("Unknown page"))?
-                                .title
-                                .clone();
-                            (format!("{title}.torrent"), self.page(*page)?)
-                        }
-                        Entry::StoredTorrent { .. } => {
-                            return Err(err("Load torrent metadata before building"))
-                        }
-                        Entry::Torrent { name, data, .. } => (name.clone(), data.clone()),
-                        Entry::Files { .. } => {
-                            return Err(err("File references require the host streaming builder"))
-                        }
-                    };
-                    // Ordered local names avoid collisions, including repeated .torrent names.
-                    let base = name;
-                    let mut name = base.clone();
-                    let mut suffix = index + 1;
-                    while name == "metadata"
-                        || files.iter().any(|f: &Payload| f.path == vec![name.clone()])
-                    {
-                        name = format!("{suffix}-{base}");
-                        suffix += 1;
-                    }
-                    files.push(Payload {
-                        path: vec![name],
-                        data,
-                    });
-                }
-                if files.iter().all(|f| f.data.is_empty()) {
-                    return Err(err(format!(
-                        "Page '{}' has no downloadable content",
-                        p.title
-                    )));
-                }
-                let mut hash = Sha1::new();
-                hash.update(serde_json::to_vec(&p).map_err(err)?);
-                if id == self.draft.root {
-                    hash.update(self.key.public_key());
-                    hash.update(self.key.salt());
-                }
-                for f in &files {
-                    hash.update((f.data.len() as u64).to_be_bytes());
-                    hash.update(&f.data)
-                }
-                let fingerprint = hex(&hash.finalize());
-                if let Some(old) = self
-                    .previous
-                    .get(&id)
-                    .filter(|old| old.fingerprint == fingerprint)
-                {
-                    Feed::from_metainfo(&old.metainfo).map_err(err)?;
-                    self.out.pages.insert(id, old.clone());
-                    return Ok(old.metainfo.clone());
-                }
-                let dates = if let Some(time) = self.prepared_at {
-                    let prior = if id == self.draft.root {
-                        if let Some(root) = self.previous_root {
-                            self.previous.values().find(|old| {
-                                Feed::from_metainfo(&old.metainfo)
-                                    .is_ok_and(|f| f.infohash() == root)
-                            })
-                        } else {
-                            self.previous.get(&id)
-                        }
-                    } else {
-                        self.previous.get(&id)
-                    };
-                    let has_previous =
-                        prior.is_some() || (id == self.draft.root && self.previous_root.is_some());
-                    let created = if has_previous {
-                        prior.and_then(|p| p.dates).and_then(|d| d.created_at)
-                    } else {
-                        Some(time)
-                    };
-                    let dates = crate::dates::Dates::new(created, time)?;
-                    files.push(Payload {
-                        path: vec!["metadata".into(), "dates.json".into()],
-                        data: serde_json::to_vec(&dates).map_err(err)?,
-                    });
-                    Some(dates)
-                } else {
-                    None
-                };
-                let mut b = FeedBuilder::new(&p.title);
-                if let Some(d) = dates {
-                    b.outer.insert(
-                        Cow::Borrowed(b"creation date"),
-                        OuterValue::Integer(d.updated_at as i64),
-                    );
-                }
-                if id == self.draft.root {
-                    b.fields.source = Some(self.key.clone())
-                }
-                if let Some(old) = self.previous.get(&id) {
-                    b.fields.previous = Some(TorrentLink::new(
-                        Feed::from_metainfo(&old.metainfo).map_err(err)?.infohash(),
-                    ))
-                }
-                if id == self.draft.root && self.previous_root.is_some() {
-                    b.fields.previous = self.previous_root.map(TorrentLink::new);
-                }
-                b.entries = files
-                    .iter()
-                    .map(|f| BuildEntry::file(f.path.clone(), f.data.len() as u64))
-                    .collect();
-                let built = b.build(|i| Ok(Cursor::new(&files[i].data))).map_err(err)?;
-                let meta = built.metainfo;
-                self.out.pages.insert(
-                    id,
-                    Previous {
-                        fingerprint: fingerprint.clone(),
-                        metainfo: meta.clone(),
-                        dates,
-                    },
-                );
-                self.out.catalogs.push(BuiltCatalog {
-                    page: id,
-                    fingerprint,
-                    metainfo: meta.clone(),
-                    files,
-                });
-                Ok(meta)
-            }
-        }
-        let mut b = Builder {
-            prepared_at,
-            previous_root,
-            draft: self,
-            key,
-            previous,
-            out: Publication {
-                root: [0; 20],
-                catalogs: vec![],
-                pages: BTreeMap::new(),
-            },
-        };
-        let root = b.page(self.root)?;
-        b.out.root = Feed::from_metainfo(&root).map_err(err)?.infohash();
-        Ok(b.out)
     }
 }
 

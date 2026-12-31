@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { join, toNamespacedPath } from 'node:path';
 import bencode from 'bencode';
 import {
@@ -58,6 +58,45 @@ try {
   await assert.rejects(async () => {
     other = await startApp(join(root, 'concurrent'), ['--download-dir', torrents], { cwd: root });
   }, /locked|already|in use|another/i);
+  // A blocked resume file must not lose the native handle before a Pin
+  // can rescue the transfer from its failed cleanup.
+  const resume = join(torrents, id + '.resume');
+  const obstacle = join(resume, 'keep');
+  await rm(resume, { force: true });
+  await mkdir(resume);
+  await writeFile(obstacle, 'keep');
+  const unpin = await app.command({ type: 'preview_removal', target: { kind: 'unpin', id } });
+  await app.command({ type: 'set_pin', id, pinned: false, revision: unpin.revision });
+  const blocked = await wait(
+    async () => (await app.api()).cleanup.find((job) => job.error),
+    'blocked cleanup',
+  );
+  assert.match(blocked.error, /resume/);
+  assert.equal(await readFile(obstacle, 'utf8'), 'keep');
+  await rm(obstacle);
+  await rmdir(resume);
+  await app.command({ type: 'set_pin', id, pinned: true });
+  await app.command({ type: 'retry_cleanup', id: blocked.id });
+  await wait(async () => !(await app.api()).cleanup.length, 'cleanup canceled by Pin');
+  const rescued = await find(id);
+  assert.equal(rescued.error, '');
+  assert.equal(rescued.active, first.active);
+  // A checkpoint can meet the same obstacle. Only its own temporary
+  // may be removed, even on failure.
+  await rm(resume, { force: true });
+  await mkdir(resume);
+  await writeFile(resume + '.tmp', 'keep', { flag: 'wx' });
+  await app.stop();
+  app = undefined;
+  assert.equal(await readFile(resume + '.tmp', 'utf8'), 'keep');
+  assert.deepEqual(
+    (await readdir(torrents)).filter((name) => name.startsWith(id + '.resume.')),
+    [id + '.resume.tmp'],
+  );
+  await rm(resume + '.tmp');
+  await rmdir(resume);
+  app = await open(original);
+  await exact(app, source);
   await retainForRemoval(app, id, data);
   await wait(async () => !(await app.api()).cleanup.length, 'Pin released');
   const target = { kind: 'torrent', id, delete_files: false };
@@ -135,6 +174,23 @@ try {
   assert.equal(preview.count, 1);
   assert(preview.bytes >= originals[0].length);
   assert.deepEqual(preview.conflicts, []);
+  const expected = (await app.api()).settings;
+  const proposed = { ...expected, download_dir: moved, seed_by_default: !expected.seed_by_default };
+  for (const move_revision of [undefined, (await plan(join(root, 'other-target'))).revision]) {
+    await assert.rejects(
+      app.command({
+        type: 'configure',
+        settings: proposed,
+        expected,
+        move_existing: true,
+        move_revision,
+      }),
+      /Review the move again/,
+    );
+    assert.deepEqual((await app.api()).settings, expected);
+    assert.deepEqual(await readFile(join(copied, id, file)), originals[0]);
+    await assert.rejects(stat(moved), { code: 'ENOENT' });
+  }
   await configure({ download_dir: moved }, true);
   await wait(async () => (await find(id))?.save_path === join(moved, id), 'moved transfer');
   await app.stop();
@@ -319,5 +375,75 @@ async function remount() {
   }
 }
 
+async function legacyNames() {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    // Padding reserves the .pad directory. The old publisher wrote
+    // .pad and .1.pad, while a new download uses .1.pad and .1.1.pad.
+    const first = Buffer.from('left');
+    const second = Buffer.from('next');
+    const padding = Buffer.alloc(16384 - first.length - second.length);
+    const info = {
+      name: 'Previous',
+      files: [
+        { path: ['.pad', String(padding.length)], length: padding.length, attr: 'p' },
+        { path: ['.pad'], length: first.length },
+        { path: ['.1.pad'], length: second.length },
+      ],
+      'piece length': 16384,
+      pieces: createHash('sha1')
+        .update(Buffer.concat([padding, first, second]))
+        .digest(),
+    };
+    const id = createHash('sha1').update(bencode.encode(info)).digest('hex');
+    const data = [...bencode.encode({ info })];
+    const dir = join(root, 'app', 'downloads', id, info.name);
+    const original = join(dir, '.pad');
+    const shared = join(dir, '.1.pad');
+    await mkdir(dir, { recursive: true });
+    await writeFile(original, second);
+    await writeFile(shared, second);
+    const recover = () => app.command({ type: 'storage_recover', id, data });
+    await assert.rejects(recover(), /original contents differ/);
+    await assert.rejects(app.command({ type: 'add_torrent', data }), /original contents differ/);
+    const base = join(root, 'app', 'downloads', id);
+    await assert.rejects(stat(base + '.source'), { code: 'ENOENT' });
+    await writeFile(base + '.source', Buffer.from(data));
+    await assert.rejects(
+      app.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + id }),
+      /original contents differ/,
+    );
+    assert.equal((await app.api()).transfers.length, 0);
+    await writeFile(original, first);
+    await writeFile(base + '.resume', '');
+    await recover();
+    const transfer = async () => (await app.api()).transfers.find((t) => t.id === id);
+    const ready = async () => (await transfer())?.progress === 1;
+    await wait(ready, 'previous layout');
+    await retainForRemoval(app, id, data);
+    await wait(async () => !(await app.api()).cleanup.length, 'Pin released');
+    const target = { kind: 'torrent', id, delete_files: false };
+    const { revision } = await app.command({ type: 'preview_removal', target });
+    await app.command({ type: 'remove', id, delete_files: false, revision });
+    await wait(async () => !(await transfer()), 'originals detached');
+    await rm(original);
+    await assert.rejects(recover(), /Incomplete legacy catalog/);
+    assert.deepEqual(await readFile(shared), second);
+    await writeFile(original, first);
+    await recover();
+    await wait(ready, 'restored originals');
+    assert.deepEqual(await readFile(original), first);
+    assert.deepEqual(await readFile(shared), second);
+    console.log(
+      'PASS an incomplete old layout cannot overwrite the original with a different member',
+    );
+  } finally {
+    await cleanup(root, app);
+  }
+}
+
+await legacyNames();
 await remount();
 await storageCatalogs();

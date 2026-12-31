@@ -291,6 +291,35 @@ test('held magnet does not claim approval before metadata is known', async ({ pa
   }
 });
 
+test('paused transfer offers only the action supported by its metadata and permission', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  try {
+    const t = f.snapshot.transfers[4];
+    const files = t.files;
+    Object.assign(t, { active: false, state: 'Paused', files: [], can_resume: true });
+    await page.goto(f.app.url + '/#/library/' + t.id);
+    const toggle = page.locator('#torrent-toggle');
+    const approve = page.locator('#torrent-approve');
+    await expect(toggle).toBeEnabled();
+    await expect(approve).toBeHidden();
+    t.files = files;
+    await f.publish();
+    await expect(toggle).toBeEnabled();
+    await expect(approve).toBeHidden();
+    t.can_resume = false;
+    await f.publish();
+    await expect(toggle).toBeDisabled();
+    await expect(approve).toBeVisible();
+    await approve.click();
+    await expect(approve).toBeHidden();
+    expect(f.commands.at(-1)).toMatchObject({ type: 'approve_transfer', id: t.id });
+  } finally {
+    await cleanup(f.root, f.app);
+  }
+});
+
 test('catalogue scroll survives Back, Forward, reload and direct detail links', async ({
   page,
   context,

@@ -87,6 +87,225 @@ fn latest_recurses_items_not_history_and_waits_for_verified_payload() {
             .collect()
     );
 }
+fn indexed_history(mode: Mode, data: &[Vec<u8>]) -> (PostManager, String, String, Vec<Action>) {
+    let old = catalog(data, Default::default());
+    let history = hex(&old.feed.infohash());
+    let note = [b"new".to_vec()];
+    let head = catalog(
+        &note,
+        FeedFields {
+            previous: Some(TorrentLink::new(old.feed.infohash())),
+            ..Default::default()
+        },
+    );
+
+    let (mut m, id) = setup(mode, None);
+    let work = stage(&mut m, &id, &head, 2);
+    let mut actions = load(&mut m, &id, work, &head, &note);
+    if mode == Mode::LatestRecursiveMirror {
+        assert!(snapshot(&mut m).collect);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Stage { .. })));
+        m.open_catalog(&id, &history).unwrap();
+        actions = acts(&mut m);
+    }
+    let work = work_for(&actions, &history);
+    assert_eq!(m.views()[0].mirror_status, "Syncing observed catalogs");
+    let actions = load(&mut m, &id, work, &old, data);
+
+    (m, id, history, actions)
+}
+#[test]
+fn leaving_full_mirror_keeps_the_transfer_error_without_blocking_the_latest_tree() {
+    let (mut m, id, history, actions) = indexed_history(Mode::MirrorAll, &[torrent()]);
+    let hash = m.page(&id, &history, 0).unwrap().entries[0]
+        .infohash
+        .clone()
+        .unwrap();
+    m.open_catalog(&id, &history).unwrap();
+    m.fail(work_for(&actions, &hash), "Transfer unavailable".into());
+    assert_eq!(m.views()[0].mirror_status, "Incomplete");
+    m.configure(
+        &id,
+        Config {
+            mode: Mode::LatestRecursiveMirror,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!m.should_stage(&id, &hash, Role::Content));
+    assert!(snapshot(&mut m).collect);
+    assert_eq!(
+        m.page(&id, &history, 0).unwrap().entries[0].error,
+        "Transfer unavailable"
+    );
+    assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+
+    // A recheck still needs the index, even if its payload is suppressed.
+    m.suppress(&hash).unwrap();
+    let recheck = |m: &mut PostManager, now| {
+        m.refresh(&id, now).unwrap();
+        assert_eq!(m.views()[0].mirror_status, "Syncing observed catalogs");
+        read_request(m, &history, 0)
+    };
+    let work = recheck(&mut m, 10);
+    m.fail(work, "Index unavailable".into());
+    assert_eq!(m.views()[0].mirror_status, "Incomplete");
+    assert!(!m.replica_scopes().iter().any(|(root, _)| root == &history));
+    let work = recheck(&mut m, 11);
+    m.item(work, torrent(), None).unwrap();
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a,Action::Stage{id,..} if id==&hash)));
+    assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+}
+#[test]
+fn download_from_local_history_does_not_request_its_parent_again() {
+    let payload = torrent();
+    let (mut m, id, history, _) =
+        indexed_history(Mode::MirrorCatalogs, std::slice::from_ref(&payload));
+    m.configure(
+        &id,
+        Config {
+            mode: Mode::LatestRecursiveMirror,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hash = m
+        .page(&id, &history, 0)
+        .unwrap()
+        .entries
+        .remove(0)
+        .infohash
+        .unwrap();
+    assert!(!m.should_stage(&id, &hash, Role::Content));
+    assert_eq!(m.download_item(&id, &history, 0).unwrap(), hash);
+    let work = read_request(&mut m, &history, 0);
+    assert_eq!(m.views()[0].mirror_status, "Syncing observed catalogs");
+    m.item(work, payload, None).unwrap();
+    let stage = work_for(&acts(&mut m), &hash);
+    assert!(m.should_stage(&id, &hash, Role::Content));
+    m.metadata(
+        stage,
+        Description {
+            id: hash.clone(),
+            total: 3,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )
+    .unwrap();
+    m.transfer(&hash, "Completed".into(), true);
+    assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+    m.transfer(&history, "Paused".into(), true);
+    assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+    m.removed(&history);
+    m.tick(10);
+    assert!(!m.should_stage(&id, &history, Role::Catalog));
+    assert!(acts(&mut m).is_empty());
+    let retained = snapshot(&mut m);
+    assert!(retained.collect);
+    assert_eq!(retained.manual, BTreeSet::from([hash]));
+    assert!(!retained.assets.contains(&history));
+}
+
+#[test]
+fn nested_history_waits_for_the_requested_read_and_retries_only_after_refresh() {
+    let child = catalog(&[b"child".to_vec()], Default::default());
+    let hash = hex(&child.feed.infohash());
+    let (mut m, id, history, actions) =
+        indexed_history(Mode::MirrorCatalogs, std::slice::from_ref(&child.metainfo));
+    m.cancel(work_for(&actions, &hash));
+    m.configure(
+        &id,
+        Config {
+            mode: Mode::LatestRecursiveMirror,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(m.download_item(&id, &history, 0).unwrap(), hash);
+    let work = read_request(&mut m, &history, 0);
+    let no_read = |m: &mut PostManager, now| {
+        m.tick(now);
+        assert!(!acts(m).iter().any(|a| matches!(a, Action::Read { .. })));
+    };
+    no_read(&mut m, 8);
+    m.fail(work, String::new());
+    no_read(&mut m, 9);
+    assert_eq!(m.views()[0].mirror_status, "Incomplete");
+    m.refresh(&id, 10).unwrap();
+    let work = read_request(&mut m, &history, 0);
+    m.item(work, child.metainfo.clone(), None).unwrap();
+    work_for(&acts(&mut m), &hash);
+}
+
+#[test]
+fn indexing_latest_history_does_not_require_its_payloads() {
+    let payload = torrent();
+    for mode in [Mode::MirrorAll, Mode::LatestRecursiveMirror] {
+        let (mut m, id, history, actions) = indexed_history(mode, std::slice::from_ref(&payload));
+        let item = m.page(&id, &history, 0).unwrap().entries.remove(0);
+        let hash = item.infohash.unwrap();
+        let actions = if mode == Mode::LatestRecursiveMirror {
+            assert!(!actions.iter().any(|a| matches!(a, Action::Stage { .. })));
+            assert!(!m.should_stage(&id, &hash, Role::Content));
+            assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+            m.download_item(&id, &history, item.index).unwrap();
+            // The explicit request rereads the torrent before staging it.
+            let read = read_request(&mut m, &history, item.index);
+            m.item(read, payload.clone(), None).unwrap();
+            acts(&mut m)
+        } else {
+            actions
+        };
+        let work = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Stage {
+                    work,
+                    post,
+                    id: target,
+                    source: Source::Torrent(data),
+                    role: Role::Content,
+                } if post == &id && target == &hash && data == &payload => Some(*work),
+                _ => None,
+            })
+            .expect("requested content");
+
+        assert!(m.should_stage(&id, &hash, Role::Content));
+        m.metadata(
+            work,
+            Description {
+                id: hash.clone(),
+                total: 3,
+                ..Default::default()
+            },
+            vec![],
+            false,
+        )
+        .unwrap();
+        let work = acts(&mut m)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Approve {
+                    work,
+                    post,
+                    id: target,
+                } if post == id && target == hash => Some(work),
+                _ => None,
+            })
+            .unwrap();
+        assert!(m.can_approve(&id, &hash));
+        m.approved(work);
+        assert_eq!(m.views()[0].mirror_status, "Syncing observed catalogs");
+        m.transfer(&hash, "Paused".into(), false);
+        assert_eq!(m.views()[0].mirror_status, "Incomplete");
+        m.transfer(&hash, "Completed".into(), true);
+        assert_eq!(m.views()[0].mirror_status, "Observed catalogs up to date");
+    }
+}
 #[test]
 fn incomplete_and_superseded_versions_keep_the_last_complete_generation() {
     let old_data = vec![b"old disk".to_vec()];
@@ -300,9 +519,186 @@ fn legacy_manual_download_in_a_historical_nested_catalog_is_resolved_before_coll
         std::slice::from_ref(&nested.metainfo),
     );
     let w = work_for(&a, &hex(&nested.feed.infohash()));
-    load(&mut m, &id, w, &nested, std::slice::from_ref(&payload));
+    let actions = load(&mut m, &id, w, &nested, std::slice::from_ref(&payload));
+    let staging = snapshot(&mut m);
+    assert!(staging.collect);
+    assert!(staging.manual.contains(&content));
+    assert_eq!(
+        staging.assets,
+        BTreeSet::from([
+            hex(&new.feed.infohash()),
+            hex(&old.feed.infohash()),
+            hex(&nested.feed.infohash())
+        ])
+    );
+    m.metadata(
+        work_for(&actions, &content),
+        Description {
+            id: content.clone(),
+            total: 3,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )
+    .unwrap();
     let r = snapshot(&mut m);
     assert!(r.collect);
     assert!(r.manual.contains(&content));
     assert_eq!(r.assets, BTreeSet::from([hex(&new.feed.infohash())]));
+}
+
+#[test]
+fn opening_a_nested_catalog_rechecks_only_its_source_until_metadata_arrives() {
+    let child = catalog(&[b"child".to_vec()], Default::default());
+    let hash = hex(&child.feed.infohash());
+    let (mut m, id, history, actions) = indexed_history(
+        Mode::MirrorCatalogs,
+        &[child.metainfo.clone(), b"sibling".to_vec()],
+    );
+    m.cancel(work_for(&actions, &hash));
+    m.configure(
+        &id,
+        Config {
+            mode: Mode::LatestRecursiveMirror,
+            automatic_limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    m.open_catalog(&id, &hash).unwrap();
+    let read = read_request(&mut m, &history, 0);
+    m.fail(read, "Missing file".into());
+    assert_eq!(m.page(&id, &hash, 0).unwrap().catalog.error, "Missing file");
+    assert!(snapshot(&mut m).assets.contains(&history));
+    m.open_catalog(&id, &hash).unwrap();
+    let read = read_request(&mut m, &history, 0);
+    m.item(read, child.metainfo.clone(), None).unwrap();
+    let stage = work_for(&acts(&mut m), &hash);
+    assert!(snapshot(&mut m).assets.contains(&history));
+    metadata(&mut m, stage, &child, false);
+    assert!(!m.can_approve(&id, &hash));
+    let retained = snapshot(&mut m);
+    assert!(retained.collect && !retained.assets.contains(&history));
+    assert!(!retained.manual.contains(&history));
+}
+
+#[test]
+fn historical_links_survive_restart_as_claims_until_the_last_user_finishes() {
+    let foreign = catalog(
+        &[torrent()],
+        FeedFields {
+            source: Some(
+                feedtorrent_bep::bep44::MutableKey::new(signer().public_key(), vec![9]).unwrap(),
+            ),
+            ..Default::default()
+        },
+    );
+    let own = catalog(&[b"ours".to_vec()], Default::default());
+    let note = [b"old".to_vec()];
+    let parent = catalog(
+        &note,
+        FeedFields {
+            previous: Some(TorrentLink::new(foreign.feed.infohash())),
+            archive_next: Some(TorrentLink::new(own.feed.infohash())),
+            ..Default::default()
+        },
+    );
+    let head = catalog(
+        &[b"new".to_vec()],
+        FeedFields {
+            previous: Some(TorrentLink::new(parent.feed.infohash())),
+            ..Default::default()
+        },
+    );
+    let old = hex(&parent.feed.infohash());
+    let outside = hex(&foreign.feed.infohash());
+    let local = hex(&own.feed.infohash());
+    let (mut m, id) = setup(Mode::MirrorCatalogs, None);
+    let work = stage(&mut m, &id, &head, 1);
+    let actions = load(&mut m, &id, work, &head, &[b"new".to_vec()]);
+    let children = load(&mut m, &id, work_for(&actions, &old), &parent, &note);
+    for hash in [&outside, &local] {
+        m.cancel(work_for(&children, hash));
+    }
+    m.configure(
+        &id,
+        Config {
+            mode: Mode::LatestRecursiveMirror,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for hash in [&outside, &local] {
+        m.open_catalog(&id, hash).unwrap();
+    }
+    let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
+    for (from, to) in m.retention_edges() {
+        edges.entry(from).or_default().insert(to);
+    }
+    let mut m = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
+    m.restore_retention_edges(&edges);
+    m.transfer(&old, "Completed".into(), true);
+    m.start(1);
+    let work = work_for(&acts(&mut m), &hex(&head.feed.infohash()));
+    let actions = load(&mut m, &id, work, &head, &[b"new".to_vec()]);
+    assert!(!m.should_stage(&id, &outside, Role::Catalog));
+    assert!(snapshot(&mut m).assets.contains(&old));
+    let children = load(&mut m, &id, work_for(&actions, &old), &parent, &note);
+    metadata(&mut m, work_for(&children, &local), &own, true);
+    assert!(snapshot(&mut m).assets.contains(&old));
+    metadata(&mut m, work_for(&children, &outside), &foreign, false);
+    assert!(!m.can_approve(&id, &outside));
+    assert!(!snapshot(&mut m).assets.contains(&old));
+}
+
+#[test]
+fn promotion_reuses_a_pending_stage_but_retires_reads_of_previous_metadata() {
+    let child = catalog(&[torrent()], Default::default());
+    let hash = hex(&child.feed.infohash());
+    let head = catalog(
+        &[b"old".to_vec()],
+        FeedFields {
+            previous: Some(TorrentLink::new(child.feed.infohash())),
+            ..Default::default()
+        },
+    );
+    for queued in [false, true] {
+        let (mut m, id) = setup(Mode::MirrorCatalogs, None);
+        let work = stage(&mut m, &id, &head, 1);
+        let actions = load(&mut m, &id, work, &head, &[b"old".to_vec()]);
+        let prior = work_for(&actions, &hash);
+        if queued {
+            metadata(&mut m, prior, &child, true);
+            m.transfer(&hash, "Completed".into(), true);
+            m.tick(7);
+        }
+        m.receive_record(&id, record(child.feed.infohash(), 2), 8)
+            .unwrap();
+        let actions = acts(&mut m);
+        assert!(!actions
+            .iter()
+            .any(|a| matches!(a,Action::Read{catalog,..}if *catalog==hash)));
+        let work = if queued {
+            work_for(&actions, &hash)
+        } else {
+            assert!(m.work_is_current(prior));
+            assert!(!actions
+                .iter()
+                .any(|a| matches!(a,Action::Stage{id,..}if *id==hash)));
+            prior
+        };
+        m.approve_once(&hash).unwrap();
+        assert!(!acts(&mut m)
+            .iter()
+            .any(|a| matches!(a,Action::Stage{id,..}if *id==hash)));
+        metadata(&mut m, work, &child, true);
+        m.transfer(&hash, "Completed".into(), true);
+        m.tick(9);
+        let read = read_request(&mut m, &hash, 0);
+        m.removed(&hash);
+        assert!(!m.work_is_current(read));
+        m.fail(read, "Late failure".into());
+        assert!(m.views()[0].error.is_empty());
+    }
 }

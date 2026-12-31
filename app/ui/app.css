@@ -329,7 +329,9 @@ body > footer {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-#own-view[data-unavailable] > :not(#own-unavailable) {
+#creation-view[data-unavailable] > :not(:first-child, #creation-error),
+#creation-view[data-unavailable] #creation-delete,
+#own-view[data-unavailable] > :not(#own-unavailable, #own-unsaved) {
   display: none !important;
 }
 
@@ -1403,7 +1405,9 @@ body > footer {
   white-space: nowrap;
   font-size: 13px;
 }
-.content-sharing .alert {
+.content-sharing .alert,
+#post-reader > .alert[role='alert'],
+#post-reading > .alert[role='status'] {
   margin: 4px 0 0;
   white-space: pre-line;
   min-width: 0;

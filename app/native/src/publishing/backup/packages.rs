@@ -108,7 +108,8 @@ fn prepare(record: &Record, pack: &mut files::Package) -> Result<Scratch> {
     let desc = LibtorrentBackend::describe_torrent(&pack.metainfo)?;
     let mut copied = false;
     for ((_, source), file) in pack.files.iter_mut().zip(&desc.files) {
-        let target = staging.0.join(&file.name);
+        platform_fs::validate_member(Path::new(file.disk_name()))?;
+        let target = staging.0.join(file.disk_name());
         fs::create_dir_all(target.parent().context("Missing payload parent")?)?;
         if exists(&target)? {
             bail!("Duplicate file in backup: {}", file.name);

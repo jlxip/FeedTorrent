@@ -6,7 +6,7 @@ import { decryptVault, encryptVault } from './key-vault-fixture.mjs';
 import assert from 'node:assert/strict';
 import { checkPrivateFile } from './private-file.mjs';
 import { join } from 'node:path';
-import { readFile, readdir, writeFile, stat, mkdir } from 'node:fs/promises';
+import { readFile, readdir, writeFile, stat, mkdir, chmod, rename } from 'node:fs/promises';
 import { createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import DHT from 'bittorrent-dht';
 import bencode from 'bencode';
@@ -424,20 +424,77 @@ try {
     assert.equal(bytes.readUInt32LE(0), 0x04034b50);
     await writeFile(join(root, name), bytes);
     if (!full) {
+      const importKeys = async (target) => {
+        const imported = await fetch(target.url + '/api/publishing/import', {
+          method: 'POST',
+          headers: {
+            Cookie: target.cookie,
+            Origin: target.url,
+            'Content-Type': 'application/zip',
+            'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
+          },
+          body: keysWithoutPosts(bytes),
+        });
+        assert.equal(imported.status, 200, await imported.text());
+        assert.equal((await target.api()).publishing.posts.length, 0);
+      };
+      // Without a bootstrap peer, recovery stops at the reserved catalog.
+      // No Follow was requested and this profile has no subscription checkpoint.
+      const isolated = join(root, 'private-recovery');
+      const pending = await startApp(isolated);
+      resources.push(pending);
+      await importKeys(pending);
+      await pending.api('/api/publishing', {
+        action: 'prepare_edit',
+        title: 'Private recovery',
+        magnet: own.magnet,
+        record: JSON.stringify(recoveryBefore.record),
+      });
+      await wait(
+        async () => (await pending.api()).transfers.some((t) => t.kind === 'owned_catalog'),
+        'pending catalog',
+      );
+      await pending.stop();
+      const resumed = await startApp(isolated);
+      resources.push(resumed);
+      const snapshot = await resumed.api();
+      assert.equal(snapshot.post_error, '');
+      assert.equal(snapshot.posts.length, 0);
+      const { retention } = JSON.parse(
+        await readFile(join(isolated, 'state/transfers.json'), 'utf8'),
+      );
+      assert(retention.roots['own:' + id].length);
+      assert(!retention.roots['followed:' + id]);
+      await resumed.stop();
+
+      // Previous versions recorded a synthetic Follow during private recovery.
+      // Migrate it before deletion can erase the evidence for that origin.
+      const registry = join(isolated, 'state/transfers.json');
+      const old = JSON.parse(await readFile(registry, 'utf8'));
+      old.retention.roots['followed:' + id] = old.retention.roots['own:' + id];
+      old.retention.revision++;
+      await writeFile(registry, JSON.stringify(old));
+      // A real Follow may have been saved alongside the recovery. A missing
+      // index must remain available for repair, not be replaced by an empty one.
+      const index = join(isolated, 'state/posts.json');
+      await rename(index, index + '.saved');
+      const unavailable = await startApp(isolated, [], { freshStart: true });
+      resources.push(unavailable);
+      assert.match((await unavailable.api()).post_error, /Missing checkpoint/);
+      await unavailable.stop();
+      await assert.rejects(readFile(index), { code: 'ENOENT' });
+      await rename(index + '.saved', index);
+      const legacy = await startApp(isolated);
+      resources.push(legacy);
+      assert.equal((await legacy.api()).post_error, '');
+      assert.equal((await legacy.api()).posts.length, 0);
+      assert(JSON.parse(await readFile(join(isolated, 'state/posts.json'), 'utf8')).checkpoint);
+      await legacy.deletePost('own', id);
+      await legacy.stop();
+
       const missing = await startApp(join(root, 'missing-owned-post'), args);
       resources.push(missing);
-      const imported = await fetch(missing.url + '/api/publishing/import', {
-        method: 'POST',
-        headers: {
-          Cookie: missing.cookie,
-          Origin: missing.url,
-          'Content-Type': 'application/zip',
-          'X-FeedTorrent-Password': Buffer.from(pw).toString('hex'),
-        },
-        body: keysWithoutPosts(bytes),
-      });
-      assert.equal(imported.status, 200, await imported.text());
-      assert.equal((await missing.api()).publishing.posts.length, 0);
+      await importKeys(missing);
       await missing.command({
         type: 'follow_post',
         uri: own.magnet,
@@ -673,6 +730,68 @@ try {
   );
   assert.equal((await stat(catalogDir, { bigint: true })).ino, inode);
   pass('deleting an own post keeps a still-pinned catalog in its original directory');
+  // A detached cleanup can outlive its author. A restored owner must be
+  // able to publish a new catalog before anyone retries the obsolete job.
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    const password = 'new test password';
+    const { id } = await pub({ action: 'create_post', title: 'Restored owner' });
+    const post = await pub({ action: 'get_post', id });
+    post.draft.pages[0].entries.push({ kind: 'torrent', name: 'old.torrent', data: [...metainfo] });
+    const { revision } = await pub({
+      action: 'save_draft',
+      id,
+      revision: post.revision,
+      draft: post.draft,
+    });
+    const headers = { Cookie: app.cookie, Origin: app.url };
+    const backup = await fetch(app.url + '/api/publishing/backup?full=true', { headers });
+    assert(backup.ok);
+    const zip = await backup.arrayBuffer();
+    const folder = join(authorDir, 'posts', id, 'draft/files');
+    const mode = (await stat(folder)).mode & 0o777;
+    let job;
+    await chmod(folder, 0o500);
+    try {
+      const removed = await app.deletePost('own', id);
+      job = await wait(
+        async () =>
+          (await app.api()).cleanup.find((j) => j.id === removed.job && j.detached && j.error),
+        'detached cleanup',
+      );
+    } finally {
+      await chmod(folder, mode);
+    }
+    const result = await fetch(app.url + '/api/publishing/import', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'application/zip',
+        'X-FeedTorrent-Password': Buffer.from(password).toString('hex'),
+      },
+      body: zip,
+    });
+    assert.equal(result.status, 200, await result.text());
+    await pub({ action: 'publish', id, revision, password });
+    await wait(
+      async () => {
+        const f = (await app.api()).publishing.posts.find((p) => p.id === id);
+        if (f.error) throw Error(f.error);
+        return f.state === 'Published' && f.published_revision === revision;
+      },
+      'published after restore',
+      90000,
+    );
+    await app.command({ type: 'retry_cleanup', id: job.id });
+    await wait(
+      async () => !(await app.api()).cleanup.some((j) => j.id === job.id),
+      'retired cleanup',
+    );
+    assert.deepEqual(
+      (await pub({ action: 'get_post', id })).draft.pages[0].entries.map((e) => e.name),
+      ['old.torrent'],
+    );
+    pass('a restored owner can publish while its old files await cleanup');
+  }
   await publicationFlow();
   report.status = 'passed';
 } finally {

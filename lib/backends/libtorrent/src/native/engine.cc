@@ -91,17 +91,26 @@ TorrentBuilder::TorrentBuilder(rust::Slice<const std::uint8_t> data, rust::Slice
   auto params=lt::load_torrent_buffer(lt::span<char const>(reinterpret_cast<char const*>(data.data()),int(data.size())));
   auto& b=*impl; b.expected=params.ti;
   if (!b.expected || !b.expected->info_hashes().has_v1()) throw std::runtime_error("Expected v1 metainfo");
-  std::set<std::string> used;
-  for(auto index:b.expected->layout().file_range()) {
-    auto const& layout=b.expected->layout();auto name=torrent_name(layout.file_path(index));std::string source;
-    if (!layout.pad_file_at(index)) {
-      auto it=std::find_if(files.begin(),files.end(),[&](auto const& f){return std::string(f.name)==name;});
-      if(it==files.end() || it->length!=std::uint64_t(layout.file_size(index)) || !used.insert(name).second) throw std::runtime_error("Missing or mismatched torrent payload");
-      source=std::string(it->source);
-    }
-    b.files.emplace_back(name,layout.file_size(index),layout.file_flags(index));b.sources.push_back(source);
+  std::map<std::string, NativeInput const*> inputs;
+  for (auto const& file : files) {
+    if (!inputs.emplace(std::string(file.name), &file).second)
+      throw std::runtime_error("Unexpected torrent payload files");
   }
-  if(used.size()!=files.size())throw std::runtime_error("Unexpected torrent payload files");
+  auto const& layout = b.expected->layout();
+  for (auto index : layout.file_range()) {
+    auto name = torrent_name(layout.file_path(index));
+    std::string source;
+    if (!layout.pad_file_at(index)) {
+      auto it = inputs.find(name);
+      if (it == inputs.end() || it->second->length != std::uint64_t(layout.file_size(index)))
+        throw std::runtime_error("Missing or mismatched torrent payload");
+      source = std::string(it->second->source);
+      inputs.erase(it);
+    }
+    b.files.emplace_back(name, layout.file_size(index), layout.file_flags(index));
+    b.sources.push_back(source);
+  }
+  if (!inputs.empty()) throw std::runtime_error("Unexpected torrent payload files");
   b.torrent=std::make_unique<lt::create_torrent>(b.files,b.expected->piece_length(),lt::create_torrent::v1_only);
   b.original.assign(data.begin(),data.end());
 }
@@ -204,6 +213,21 @@ torrent_params(rust::Slice<const std::uint8_t> bytes) {
   p.info_hashes = p.ti->info_hashes();
   return p;
 }
+// Recompute libtorrent's relative disk names from the original info dictionary.
+// Resume data can carry other mappings, including external absolute paths.
+static lt::add_torrent_params cached_metadata(lt::span<char const> info, std::string const& key) {
+  if (info.size() > 8 * 1024 * 1024)
+    throw std::runtime_error("Cached metadata exceeds 8 MiB");
+  std::string data = "d4:info";
+  data.append(info.data(), info.size());
+  data += 'e';
+  auto metadata = lt::load_torrent_buffer(
+      lt::span<char const>(data.data(), static_cast<int>(data.size())));
+  validate(*metadata.ti);
+  if (hash(metadata.ti->info_hashes()) != key)
+    throw std::runtime_error("Cached metadata infohash mismatch");
+  return metadata;
+}
 rust::String inspect_magnet(rust::Str s) {
   return hash(magnet_params(s).info_hashes);
 }
@@ -221,16 +245,8 @@ static std::vector<char> read(fs::path const &p) {
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 static void write(fs::path const &p, std::vector<char> const &data) {
-  auto tmp = p;
-  tmp += ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f.write(data.data(), data.size());
-    f.flush();
-    if (!f)
-      throw std::runtime_error("Cannot persist " + p.u8string());
-  }
-  fs::rename(tmp, p);
+  write_state(p.u8string(), rust::Slice<const std::uint8_t>(
+      reinterpret_cast<std::uint8_t const*>(data.data()), data.size()));
 }
 // A native lookup has no caller userdata. Keep its key reserved until its
 // terminal alert is consumed, including after a host-side timeout.
@@ -238,6 +254,8 @@ struct DhtSlot {
   std::uint64_t id;
   std::uint8_t kind;
   std::shared_ptr<std::atomic<bool>> conflict;
+  std::int64_t compare_sequence = -1;
+  std::vector<char> comparison{};
 };
 static std::string dht_key(lt::sha1_hash const &hash) {
   return hash.to_string();
@@ -476,7 +494,8 @@ struct Session::Impl {
     h.force_reannounce();
   }
   std::map<std::string, std::shared_ptr<KnownPeers>> known_peers;
-  std::map<std::string, fs::path> transfer_roots;
+  struct TransferRoot { fs::path directory; bool original_names; };
+  std::map<std::string, TransferRoot> transfer_roots;
   std::map<std::string, std::pair<bool, std::int64_t>> dates;
   std::map<std::string, std::string> errors, warnings;
   std::set<std::string> metadata_guard, approval_guard, pending, external_guard;
@@ -493,7 +512,73 @@ struct Session::Impl {
   std::shared_ptr<bridge_requests> bridge;
   std::shared_ptr<bridge_notifier> bridge_signal;
   std::map<std::string, DhtSlot> dht_slots;
-  std::map<std::uint64_t, NativeDhtEvent> dht_events;
+  class DhtBatch {
+    NativeDhtEvent last{};
+    // At most the two sides of the latest fork, even if a newer value
+    // replaces the head before Rust polls. Rust verifies both signatures.
+    std::vector<NativeDhtEvent> fork;
+    // One reply can also contradict the local catalog below the head.
+    std::optional<NativeDhtEvent> competing;
+
+  public:
+    void immutable_item(DhtSlot const &slot,
+                        lt::dht_immutable_item_alert const &item) {
+      last.id = slot.id;
+      last.terminal = true;
+      if (item.item.type() != lt::entry::undefined_t)
+        item_event(last, item.item);
+    }
+    void mutable_item(DhtSlot const &slot,
+                      lt::dht_mutable_item_alert const &item) {
+      last.id = slot.id;
+      last.terminal = last.terminal || item.authoritative;
+      if (item.item.type() != lt::entry::undefined_t) {
+        auto record = [&](NativeDhtEvent &out) {
+          out.id = slot.id;
+          item_event(out, item.item);
+          out.key = binary(item.key);
+          out.signature = binary(item.signature);
+          out.salt = binary(item.salt);
+          out.sequence = item.seq;
+        };
+        if (!competing && item.seq == slot.compare_sequence &&
+            encoded(item.item) != slot.comparison)
+          record(competing.emplace());
+        if (!last.has_value || item.seq > last.sequence) {
+          record(last);
+        } else if (item.seq == last.sequence &&
+                   (!last.conflict || item.seq > last.conflict_sequence) &&
+                   encoded(item.item) !=
+                       std::vector<char>(last.value.begin(),
+                                         last.value.end())) {
+          fork.clear();
+          fork.push_back(last);
+          fork.front().terminal = false;
+          record(fork.emplace_back());
+          last.conflict = true;
+          last.conflict_sequence = item.seq;
+        }
+      }
+    }
+    void put_result(DhtSlot const &slot, lt::dht_put_alert const &item) {
+      last.id = slot.id;
+      last.terminal = true;
+      last.acknowledged_nodes = std::uint32_t(std::max(item.num_success, 0));
+      last.conflict = slot.conflict && slot.conflict->load();
+    }
+    void append_to(rust::Vec<NativeDhtEvent> &out) {
+      // A lower fork does not describe the competing catalog. Keep both
+      // until Rust can verify the replies and select the higher dispute.
+      if (competing && competing->sequence < last.sequence &&
+          (fork.empty() ||
+           fork.front().sequence < competing->sequence))
+        out.push_back(std::move(*competing));
+      for (auto &branch : fork)
+        out.push_back(std::move(branch));
+      out.push_back(std::move(last));
+    }
+  };
+  std::map<std::uint64_t, DhtBatch> dht_events;
   std::map<std::string, std::set<std::string>> peer_events;
   lt::torrent_handle handle(rust::Str id) { return handles.at(str(id)); }
   void alerts() {
@@ -529,32 +614,13 @@ struct Session::Impl {
       if (auto *t = lt::alert_cast<lt::dht_immutable_item_alert>(a)) {
         auto slot = dht_slots.find(dht_key(t->target));
         if (slot != dht_slots.end() && slot->second.kind == 0) {
-          auto &event = dht_events[slot->second.id];
-          event.id = slot->second.id;
-          event.terminal = true;
-          if (t->item.type() != lt::entry::undefined_t)
-            item_event(event, t->item);
+          dht_events[slot->second.id].immutable_item(slot->second, *t);
         }
       }
       if (auto *t = lt::alert_cast<lt::dht_mutable_item_alert>(a)) {
         auto slot = dht_slots.find(dht_key(t->key, t->salt));
         if (slot != dht_slots.end() && slot->second.kind == 1) {
-          auto &event = dht_events[slot->second.id];
-          event.id = slot->second.id;
-          event.terminal = event.terminal || t->authoritative;
-          if (t->item.type() != lt::entry::undefined_t) {
-            if (!event.has_value || t->seq > event.sequence) {
-              item_event(event, t->item);
-              event.key = binary(t->key);
-              event.signature = binary(t->signature);
-              event.salt = binary(t->salt);
-              event.sequence = t->seq;
-            } else if (t->seq == event.sequence &&
-                       encoded(t->item) !=
-                           std::vector<char>(event.value.begin(),
-                                             event.value.end()))
-              event.conflict = true;
-          }
+          dht_events[slot->second.id].mutable_item(slot->second, *t);
         }
       }
       if (auto *t = lt::alert_cast<lt::dht_put_alert>(a)) {
@@ -563,12 +629,7 @@ struct Session::Impl {
                        : dht_key(t->target);
         auto slot = dht_slots.find(key);
         if (slot != dht_slots.end() && slot->second.kind >= 2) {
-          auto &event = dht_events[slot->second.id];
-          event.id = slot->second.id;
-          event.terminal = true;
-          event.acknowledged_nodes = std::uint32_t(std::max(t->num_success, 0));
-          event.conflict =
-              slot->second.conflict && slot->second.conflict->load();
+          dht_events[slot->second.id].put_result(slot->second, *t);
         }
       }
 
@@ -641,7 +702,7 @@ struct Session::Impl {
         auto id = hash(t->params.info_hashes);
         try {
           if (transfer_roots.count(id))
-            write(transfer_roots.at(id) / (id + ".resume"), lt::write_resume_data_buf(t->params));
+            write(transfer_roots.at(id).directory / (id + ".resume"), lt::write_resume_data_buf(t->params));
         } catch (std::exception const &e) {
           warning = e.what();
         }
@@ -723,7 +784,7 @@ std::unique_ptr<Session> new_session(rust::Str d, std::uint16_t p, rust::Str b,
 }
 void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
                   bool magnet, rust::Str path, bool active, bool restore, bool held,
-                  rust::Slice<const std::uint8_t> metainfo) {
+                  rust::Slice<const std::uint8_t> metainfo, bool original_names) {
   std::string uri(reinterpret_cast<char const *>(bytes.data()), bytes.size());
   auto p = magnet ? magnet_params(uri) : torrent_params(bytes);
   auto key = str(id);
@@ -736,6 +797,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     if (hash(cached.info_hashes) != key)
       throw std::runtime_error("Cached metadata infohash mismatch");
     p.ti = std::move(cached.ti);
+    p.renamed_files = std::move(cached.renamed_files);
   }
   if (restore) {
     try {
@@ -750,7 +812,11 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
         // force_recheck() issued during checking_resume_data is ignored by
         // libtorrent. Fresh add parameters force ordinary disk hashing even
         // when a corrupted file retains the recorded size and timestamp.
-        if (!p.ti && saved.ti) p.ti = std::move(saved.ti);
+        if (!p.ti && saved.ti) {
+          auto metadata = cached_metadata(saved.ti->info_section(), key);
+          p.ti = std::move(saved.ti);
+          p.renamed_files = std::move(metadata.renamed_files);
+        }
         p.peers = std::move(saved.peers);
       }
     } catch (std::exception const &e) {
@@ -761,13 +827,9 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     try {
       auto cached = read(fs::u8path(str(path)).parent_path() / (key + ".info"));
       if (!cached.empty()) {
-        if (cached.size() > 8 * 1024 * 1024) throw std::runtime_error("Cached metadata exceeds 8 MiB");
-        std::string data = "d4:info";
-        data.append(cached.data(), cached.size()); data += 'e';
-        auto metadata = lt::load_torrent_buffer(lt::span<char const>(data.data(), static_cast<int>(data.size())));
-        validate(*metadata.ti);
-        if (hash(metadata.ti->info_hashes()) != key) throw std::runtime_error("Cached metadata infohash mismatch");
+        auto metadata = cached_metadata(lt::span<char const>(cached), key);
         p.ti = std::move(metadata.ti);
+        p.renamed_files = std::move(metadata.renamed_files);
       }
     } catch (std::exception const &e) { impl->warning = "Rebuilding cached metadata: " + std::string(e.what()); }
   }
@@ -788,6 +850,18 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     p.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
   }
   p.save_path = str(path);
+  if (original_names) {
+    if (!p.ti || magnet) throw std::runtime_error("Missing legacy catalog metadata");
+    // An empty map lets the storage backend assign its own aliases again.
+    // Supply the original relative names explicitly for a complete old layout.
+    auto const& layout = p.ti->layout();
+    for (auto& [index, name] : p.renamed_files) name = layout.file_path(index);
+    // When padding comes first, its directory may be a regular file in
+    // the old layout. Give these virtual entries independent disk names.
+    for (auto i : layout.file_range()) {
+      if (layout.pad_file_at(i)) p.renamed_files[i] = "." + key + ".pad-" + std::to_string(int(i));
+    }
+  }
   // This local-only sidecar is never part of metainfo or received from peers.
   // Storage mappings are installed before adding the torrent, not after checking starts.
   auto mapping = fs::u8path(str(path)).parent_path() / (key + ".external");
@@ -801,7 +875,12 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
       auto tab = line.find('\t');
       if (tab == std::string::npos) throw std::runtime_error("Invalid external source entry");
       int index = -1;
-      for (auto i : p.ti->layout().file_range()) if (torrent_name(p.ti->layout().file_path(i)) == line.substr(0, tab)) index = int(i);
+      auto const& layout = p.ti->layout();
+      for (auto i : layout.file_range()) {
+        if (layout.pad_file_at(i) || torrent_name(layout.file_path(i)) != line.substr(0, tab)) continue;
+        if (index >= 0) throw std::runtime_error("Ambiguous external source");
+        index = int(i);
+      }
       auto original = fs::u8path(line.substr(tab + 1));
       if (index < 0 || index >= p.ti->num_files() || !original.is_absolute() ||
           !fs::is_regular_file(fs::symlink_status(original)))
@@ -818,6 +897,17 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
     if (originals.empty()) throw std::runtime_error("Empty external source manifest");
     impl->external_guard.insert(key);
     impl->originals[key] = std::move(originals);
+  }
+  if (original_names) {
+    // A transfer can be detached or moved before its first checkpoint.
+    // Preserve the name mapping for as long as the original files remain.
+    auto const resume = fs::u8path(str(path)).parent_path() / (key + ".resume");
+    if (fs::exists(resume) && !fs::is_regular_file(fs::symlink_status(resume)))
+      throw std::runtime_error("Invalid resume file");
+    write(resume, lt::write_resume_data_buf(p));
+    // Recheck the older layout in upload mode, without writing to it.
+    impl->external_guard.insert(key);
+    impl->originals.try_emplace(key);
   }
   p.flags &= ~lt::torrent_flags::auto_managed;
   p.flags &= ~lt::torrent_flags::seed_mode;
@@ -861,7 +951,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   impl->update_announce_policy();
   impl->update_trackers(key);
   impl->known_peers[key] = std::move(known);
-  impl->transfer_roots[key] = fs::u8path(str(path)).parent_path();
+  impl->transfer_roots[key] = {fs::u8path(str(path)).parent_path(), original_names};
   impl->dates[key] = magnet ? std::make_pair(false, std::int64_t(0)) : creation_date(bytes);
   if (active)
     h.resume();
@@ -914,6 +1004,19 @@ void Session::resume(rust::Str id) {
 void Session::remove(rust::Str id) {
   auto key = str(id);
   auto h = impl->handle(id);
+  // Removing the cached state can fail. Leave the handle usable in that
+  // case so the caller can retry or cancel the cleanup. Originals need
+  // their saved name mapping even after a successful detach.
+  auto const root = impl->transfer_roots.find(key);
+  if (root != impl->transfer_roots.end() && !root->second.original_names) {
+    auto const resume = root->second.directory / (key + ".resume");
+    auto const status = fs::symlink_status(resume);
+    if (fs::exists(status)) {
+      if (!fs::is_regular_file(status) || fs::hard_link_count(resume) != 1)
+        throw std::runtime_error("Invalid resume file");
+      fs::remove(resume);
+    }
+  }
   impl->session->remove_torrent(h);
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (h.is_valid() && std::chrono::steady_clock::now() < deadline)
@@ -936,10 +1039,7 @@ void Session::remove(rust::Str id) {
   impl->originals.erase(key);
   impl->errors.erase(key);
   impl->warnings.erase(key);
-  if (impl->transfer_roots.count(key)) {
-    fs::remove(impl->transfer_roots.at(key) / (key + ".resume"));
-    impl->transfer_roots.erase(key);
-  }
+  impl->transfer_roots.erase(key);
 }
 rust::Vec<NativePeer> Session::read_peers(rust::Str id) const {
   auto it = impl->handles.find(str(id));
@@ -1066,8 +1166,7 @@ NativeSnapshot Session::snapshot() {
       for (auto i : files.file_range()) {
         if (files.pad_file_at(i))
           continue;
-        NativeFile f;
-        f.padding = false;
+        NativeProgress f;
         f.name = torrent_name(files.file_path(i));
         f.length = files.file_size(i);
         f.verified = std::max<std::int64_t>(progress.at(int(i)), 0);
@@ -1291,7 +1390,13 @@ void Session::dht_start(NativeDhtRequest const &r) {
   if (r.kind == 3 && (r.signature.size() != 64 || r.sequence < 0))
     throw std::runtime_error("Invalid signed DHT record");
   auto conflict = std::make_shared<std::atomic<bool>>(false);
-  impl->dht_slots.emplace(key, DhtSlot{r.id, r.kind, conflict});
+  DhtSlot slot{r.id, r.kind, conflict};
+  if (r.kind == 1 && !r.value.empty()) {
+    // Match locally while coalescing alerts. Only key and salt go on the wire.
+    slot.compare_sequence = r.sequence;
+    slot.comparison.assign(r.value.begin(), r.value.end());
+  }
+  impl->dht_slots.emplace(key, std::move(slot));
   if (r.kind == 0)
     impl->session->dht_get_item(target);
   else if (r.kind == 1)
@@ -1326,8 +1431,9 @@ void Session::dht_start(NativeDhtRequest const &r) {
 rust::Vec<NativeDhtEvent> Session::dht_poll() {
   impl->alerts();
   rust::Vec<NativeDhtEvent> out;
-  for (auto &item : impl->dht_events)
-    out.push_back(std::move(item.second));
+  for (auto &[id, batch] : impl->dht_events) {
+    batch.append_to(out);
+  }
   impl->dht_events.clear();
   return out;
 }
@@ -1369,7 +1475,22 @@ void Session::shutdown() {
 } // namespace ft
 
 namespace ft {
-static NativeDescription describe(lt::torrent_info const &ti) {
+static NativeFile member(lt::file_storage const& layout, lt::file_index_t i,
+                         lt::renamed_files const& names) {
+  NativeFile file;
+  auto logical = torrent_name(layout.file_path(i));
+  file.name = logical;
+  file.length = std::uint64_t(layout.file_size(i));
+  file.verified = 0;
+  file.padding = layout.pad_file_at(i);
+  if (!file.padding) {
+    auto disk = names.file_path(layout, i);
+    if (!names.file_absolute_path(layout, i)) disk = torrent_name(std::move(disk));
+    if (disk != logical) file.renamed = disk;
+  }
+  return file;
+}
+static NativeDescription describe(lt::torrent_info const &ti, lt::renamed_files const& names) {
   NativeDescription out;
   out.name = ti.name();
   out.is_private = ti.priv();
@@ -1378,11 +1499,7 @@ static NativeDescription describe(lt::torrent_info const &ti) {
   for (char c : info) out.info.push_back(static_cast<std::uint8_t>(c));
   auto const &files = ti.layout();
   for (auto i : files.file_range()) {
-    NativeFile file;
-    file.name = torrent_name(files.file_path(i));
-    file.verified = 0;
-    file.length = std::uint64_t(files.file_size(i));
-    file.padding = files.pad_file_at(i);
+    auto file = member(files, i, names);
     out.total += file.length;
     out.files.push_back(std::move(file));
   }
@@ -1390,11 +1507,27 @@ static NativeDescription describe(lt::torrent_info const &ti) {
   catch (std::exception const &e) { out.error = e.what(); }
   return out;
 }
+bool saved_original_names(rust::Slice<const std::uint8_t> resume, rust::Str id) {
+  auto const saved = lt::read_resume_data(lt::span<char const>(
+      reinterpret_cast<char const*>(resume.data()), static_cast<int>(resume.size())));
+  if (!saved.ti || hash(saved.info_hashes) != str(id)) return false;
+  auto const expected = cached_metadata(saved.ti->info_section(), str(id));
+  auto const& layout = expected.ti->layout();
+  for (auto const& entry : expected.renamed_files) {
+    auto const index = entry.first;
+    auto const name = saved.renamed_files.find(index);
+    if (!layout.pad_file_at(index) && name != saved.renamed_files.end() &&
+        name->second == layout.file_path(index)) return true;
+  }
+  return false;
+}
 NativeDescription describe_torrent(rust::Slice<const std::uint8_t> data) {
   if (data.size()>8*1024*1024) throw std::runtime_error("Torrent metadata exceeds 8 MiB");
   auto p=lt::load_torrent_buffer(lt::span<char const>(reinterpret_cast<char const *>(data.data()),static_cast<int>(data.size())));
   if (!p.ti) throw std::runtime_error("Missing torrent metadata");
-  auto out = describe(*p.ti);
+  lt::renamed_files names;
+  names.import_filenames(p.ti->layout(), p.renamed_files);
+  auto out = describe(*p.ti, names);
   try { validate_private_trackers(p); } catch (std::exception const& e) { out.error = e.what(); }
   auto date = creation_date(data);
   out.has_creation_date = date.first; out.creation_date = date.second;
@@ -1406,7 +1539,7 @@ NativeDescription Session::description(rust::Str id) const {
   if(it==impl->handles.end()) throw std::runtime_error("Unknown transfer");
   auto ti=it->second.torrent_file();
   if(!ti) throw std::runtime_error("Metadata unavailable");
-  auto out = describe(*ti);
+  auto out = describe(*ti, it->second.get_renamed_files());
   auto date = impl->dates.at(str(id));
   out.has_creation_date = date.first; out.creation_date = date.second;
   return out;
@@ -1426,10 +1559,7 @@ rust::Vec<NativeFile> Session::Impl::read_files(lt::torrent_handle const& handle
   files.reserve(end - start);
   for (int n = start; n < end; ++n) {
     auto i = lt::file_index_t(n);
-    NativeFile out;
-    out.padding = layout.pad_file_at(i);
-    out.name = torrent_name(layout.file_path(i));
-    out.length = std::uint64_t(layout.file_size(i));
+    auto out = member(layout, i, status.renamed_files);
     out.verified = checking ? 0 : std::uint64_t(std::max<std::int64_t>(progress.at(n), 0));
     files.push_back(std::move(out));
   }
@@ -1445,8 +1575,14 @@ NativeFile Session::file_at(rust::Str id, std::uint32_t index) const {
   return std::move(files[0]);
 }
 void Session::allow_download(rust::Str id) {
-  if (impl->external_guard.count(str(id))) throw std::runtime_error("External originals are read-only; recreate this torrent to change its content");
   if (impl->stopped) throw std::runtime_error("Backend closed");
+  if (impl->external_guard.count(str(id))) {
+    // Following an existing external catalog may authorize reading it. Recheck
+    // the originals without ever enabling payload writes to them.
+    resume(id);
+    impl->approval_guard.erase(str(id));
+    return;
+  }
   auto h=impl->handle(id);
   auto ti=h.torrent_file();
   if(!ti) throw std::runtime_error("Metadata unavailable");

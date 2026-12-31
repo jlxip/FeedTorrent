@@ -41,6 +41,19 @@ enum Update {
 }
 type Updates = watch::Sender<Update>;
 
+// A deferred stream can already have seen the candidate before joining a
+// lookup. Compare with that recipient's last event, including for JSON-led work.
+fn send_candidate(stream: &Updates, value: &Value) {
+    stream.send_if_modified(|update| match update {
+        Update::Done(_) => false,
+        Update::Record(previous) if previous == value => false,
+        _ => {
+            *update = Update::Record(value.clone());
+            true
+        }
+    });
+}
+
 pub use feedtorrent_core::settings::Gateway as Config;
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct View {
@@ -607,7 +620,7 @@ impl Gateway {
                     pending.streams.retain(|s| !s.is_closed());
                     if let Some(stream) = job.stream {
                         if let Some(record) = &pending.observation {
-                            stream.send_replace(Update::Record(record.clone()));
+                            send_candidate(&stream, record);
                         }
                         pending.streams.push(stream);
                     }
@@ -650,10 +663,8 @@ impl Gateway {
                             if record.verify_for(key).is_ok() {
                                 let value = result_json(&Ok(DhtOutcome::Mutable(Some(record))))
                                     .expect("signed shared observation");
-                                if job.observed.as_ref() != Some(&value) {
-                                    stream.send_replace(Update::Record(value.clone()));
-                                    job.observed = Some(value);
-                                }
+                                send_candidate(stream, &value);
+                                job.observed = Some(value);
                             }
                         }
                     }
@@ -697,7 +708,7 @@ impl Gateway {
                         .expect("mutable observation");
                     if pending.observation.as_ref() != Some(&value) {
                         for stream in &pending.streams {
-                            stream.send_replace(Update::Record(value.clone()));
+                            send_candidate(stream, &value);
                         }
                         pending.observation = Some(value);
                     }

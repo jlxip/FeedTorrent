@@ -1,6 +1,6 @@
 // Current FTKV key storage; no protocol or live publishing operations.
 import assert from 'node:assert/strict';
-import { readFile, chmod, stat } from 'node:fs/promises';
+import { readFile, writeFile, chmod, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { checkPrivateFile } from './private-file.mjs';
@@ -72,6 +72,25 @@ try {
   console.log(
     'PASS: independent Node/Rust FTKV interoperability, atomic password change, permissions and restart preserve identity',
   );
+
+  // A damaged post disables publishing even though the key index is healthy.
+  await app.stop();
+  const index = await readFile(file),
+    metadata = join(folder, 'posts', id, 'post.json'),
+    original = await readFile(metadata);
+  await writeFile(metadata, 'invalid post');
+  app = await startApp(join(root, 'app'));
+  assert.match((await app.api()).publishing.error, /original data preserved/);
+  const preview = await pub({ action: 'preview', body: 'Still readable' });
+  assert.match(JSON.stringify(preview.body), /Still readable/);
+  await app.stop();
+  assert((await readFile(file)).equals(index), 'Preview replaced the author index');
+  await writeFile(metadata, original);
+  app = await startApp(join(root, 'app'));
+  const { publishing } = await app.api();
+  assert.equal(publishing.public_key, identity);
+  assert.equal(publishing.posts[0].magnet, post);
+  console.log('PASS preview preserves the key and post index when a post cannot be loaded');
 } finally {
   await cleanup(root, app);
 }

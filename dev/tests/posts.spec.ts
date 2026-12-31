@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
 
+import { holdConfirmation } from './snapshot-fixture.js';
 import { postFixture } from './post-fixtures.mjs';
 import { cleanup, startApp, temporary, wait } from './helpers.mjs';
 
@@ -28,14 +29,7 @@ test('follow real post, catalog item, settings, 320px, reload and Unfollow', asy
     });
     await page.goto(app.url);
     await expect(page.locator('#open-button')).toBeEnabled();
-    // A failed outgoing handshake can defer reconnection beyond the UI deadline.
-    const { listen_port: port } = await app.api();
-    const offerCatalog = (peer, hash) => {
-      if (peer.port !== port || Buffer.from(hash).toString('hex') !== fx.head.id) return;
-      for (const node of fx.nodes) node.off('announce', offerCatalog);
-      fx.head.torrent.addPeer(`127.0.0.1:${port}`);
-    };
-    for (const node of fx.nodes) node.on('announce', offerCatalog);
+    fx.offerHeadOnAnnounce((await app.api()).listen_port);
     await page.locator('#open-button').click();
     await page.locator('#magnet').fill(fx.postMagnet);
     await page.locator('#magnet-form button[type=submit]').click();
@@ -246,5 +240,41 @@ test('follow real post, catalog item, settings, 320px, reload and Unfollow', asy
     if (app) await app.stop();
     if (fx) await fx.stop();
     await cleanup(root);
+  }
+});
+
+test('an accepted follow leaves a later draft intact', async ({ page }) => {
+  const root = await temporary(),
+    save = await holdConfirmation(page, 'follow_post', true);
+  let fx, app;
+  try {
+    fx = await postFixture(root);
+    app = await startApp(join(root, 'app'), ['--dht-bootstrap', fx.bootstrap]);
+    await page.goto(app.url);
+    fx.offerHeadOnAnnounce((await app.api()).listen_port);
+    await page.locator('#open-button').click();
+    await page.locator('#magnet').fill(fx.postMagnet);
+    await page.locator('#magnet-form button[type=submit]').click();
+    await page
+      .locator('#post-reading')
+      .getByRole('button', { name: 'Follow', exact: true })
+      .click();
+    const field = page.locator('#post-name'),
+      submit = page.locator('#post-submit');
+    await field.fill('First');
+    await submit.click();
+    await save.refreshing;
+    await field.fill('Next');
+    await save.notify(await app.api());
+    await expect(submit).toBeDisabled();
+    save.release();
+    await expect(submit).toBeEnabled();
+    expect(await field.inputValue()).toBe('Next');
+    await expect(page.locator('#post-dialog')).toHaveJSProperty('open', true);
+    expect(save.count()).toBe(1);
+    expect((await app.api()).posts.map((p) => p.local_name)).toEqual(['First']);
+  } finally {
+    save.release();
+    await cleanup(root, fx, app);
   }
 });

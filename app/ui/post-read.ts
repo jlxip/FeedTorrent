@@ -1,13 +1,14 @@
-import { action, icon } from './actions.js';
-import { ContentReader } from './content.js';
+import { action, bindAction, icon } from './actions.js';
+import { ContentReader, needsIndex } from './content.js';
 import { navigateFromMagnet } from './magnet-url.js';
 import { publisher } from './publisher.js';
-import { resolvingPost, size, type Crumb, type ReaderEntry } from './reader.js';
+import { resolvingPost, size, uniqueLink, type Crumb, type ReaderEntry } from './reader.js';
 import { download, execute } from './services.js';
 import type { PreviewTitle } from './source-preview.js';
 import type { ContentData, PostEntry, Snapshot } from './types.js';
 
-type Source = { kind: 'post'; uri: string } | { kind: 'entry'; parent: string; id: string };
+type Step = { id: string; index?: number };
+type Source = { kind: 'post'; uri: string } | ({ kind: 'entry'; parent: string } & Step);
 type Query =
   | { type: 'page'; offset: number }
   | { type: 'reference'; id: string; index: number }
@@ -30,26 +31,44 @@ const postRead = <T>(
   signal?: AbortSignal,
   progress?: (value: PostReadProgress) => void,
 ) => execute<T>({ kind: 'post_read', request, progress }, signal);
+const queryPost = <T>(id: string, query: Query, signal?: AbortSignal) =>
+  postRead<T>({ type: 'query', id, query }, signal);
 export const isPostReading = () => location.hash.startsWith('#/read?');
-export function postReadingRoute(uri: string, pages: string[] = [], remote = false) {
+export function postReadingRoute(uri: string, pages: Step[] = [], remote = false) {
   const params = new URLSearchParams({ magnet: uri });
   if (remote) params.set('remote', '1');
-  for (const id of pages) params.append('page', id);
+  pages.forEach(({ id, index }, depth) => {
+    params.append('page', id);
+    if (index !== undefined) params.set('entry' + depth, String(index));
+  });
   return '#/read?' + params;
 }
 function currentRoute() {
   const params = new URLSearchParams(location.hash.slice('#/read?'.length));
   const uri = params.get('magnet') || '';
-  const pages = params.getAll('page');
+  const ids = params.getAll('page');
   if (
     params.getAll('magnet').length !== 1 ||
     uri.length > 16384 ||
     !uri.startsWith('magnet:') ||
-    pages.length > 32 ||
-    pages.some((id) => !/^[a-f0-9]{40}$/.test(id))
+    ids.length > 32 ||
+    ids.some((id) => !/^[a-f0-9]{40}$/.test(id))
   ) {
     throw Error('Invalid post link');
   }
+  const pages = ids.map((id, depth): Step => {
+    const indices = params.getAll('entry' + depth);
+    if (!indices.length) return { id };
+    const index = Number(indices[0]);
+    if (
+      indices.length !== 1 ||
+      !Number.isSafeInteger(index) ||
+      index < 0 ||
+      String(index) !== indices[0]
+    )
+      throw Error('Invalid post link');
+    return { id, index };
+  });
   return { uri, pages, remote: params.get('remote') === '1' };
 }
 
@@ -63,17 +82,27 @@ interface Host {
 export class PostReading {
   private view = element('post-reading-view');
   private reader = new ContentReader(element('post-reading'), 'post-reading');
-  private button(label: string, work: () => void, glyph: string | null = null) {
+  private button(
+    label: string,
+    work: () => void,
+    glyph: string | null = null,
+    target = () => this.route,
+  ) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'btn';
     button.dataset.variant = 'ghost';
     action(button, glyph, label, glyph === null);
-    button.onclick = work;
+    bindAction(button, target, work);
     this.reader.toolbar.append(button);
     return button;
   }
-  private retry = this.button('Retry', () => void this.load(this.retryRefresh));
+  private retry = this.button(
+    'Retry',
+    () => void this.load(this.retryRefresh),
+    null,
+    () => JSON.stringify([this.route, this.retryRefresh, this.summary?.id]),
+  );
   private copy = this.button('Copy post magnet', () => void this.copyMagnet(), 'magnet');
   private refresh = this.button('Refresh', () => void this.load(true), 'refresh-cw');
   private follow = this.button('Follow', () =>
@@ -83,8 +112,14 @@ export class PostReading {
   private pendingTitle?: Promise<string | undefined>;
   private approval = document.createElement('div');
   private amount = document.createElement('span');
-  private once = this.button('Download once', () => void this.load(false, this.pendingSource));
+  private once = this.button(
+    'Download once',
+    () => void this.load(false, this.pendingSource),
+    null,
+    () => JSON.stringify([this.route, this.pendingSource, this.summary?.id]),
+  );
   private pendingSource?: Source;
+  private childLink?: { href: string; source: Source; trail: Crumb[] };
   private status = document.createElement('span');
   private route = '';
   private uri = '';
@@ -115,11 +150,14 @@ export class PostReading {
     message.append(title, this.amount);
     this.approval.append(icon('triangle-alert'), message, this.once);
     this.reader.actions.before(this.approval);
+    // Temporary pages hide torrent activity once loaded. Keep body errors visible.
+    this.reader.header.root.after(this.reader.header.warning);
     this.status.className = 'sr-only';
     this.status.setAttribute('role', 'status');
     this.reader.actions.after(this.status);
-    this.previous.onclick = () => void this.turn(-100);
-    this.next.onclick = () => void this.turn(100);
+    const position = () => JSON.stringify([this.route, this.page?.id, this.page?.offset]);
+    bindAction(this.previous, position, () => void this.turn(-100));
+    bindAction(this.next, position, () => void this.turn(100));
     addEventListener('pagehide', () => {
       this.controller?.abort();
       this.attempted = false;
@@ -136,6 +174,8 @@ export class PostReading {
     const route = this.view.hidden ? '' : location.hash;
     if (this.route !== route) {
       this.controller?.abort();
+      const link = this.childLink?.href === route ? this.childLink : undefined;
+      this.childLink = link;
       this.route = route;
       this.uri = '';
       this.copyGeneration++;
@@ -143,9 +183,9 @@ export class PostReading {
       this.page = null;
       this.summary = null;
       this.pendingSource = undefined;
-      this.rootTitle = undefined;
+      if (!link) this.rootTitle = undefined;
       this.pendingTitle = undefined;
-      this.trail = [];
+      this.trail = link?.trail || [];
       this.busy = false;
       this.progress = null;
       this.error = '';
@@ -163,8 +203,11 @@ export class PostReading {
       }
     }
     if (!route) return;
-    if (this.connected && this.uri && !this.attempted) void this.load();
-    else this.draw();
+    if (this.connected && this.uri && !this.attempted) {
+      const source = this.childLink?.source;
+      this.childLink = undefined;
+      void this.load(false, source);
+    } else this.draw();
   }
 
   private same(signal: AbortSignal) {
@@ -203,7 +246,7 @@ export class PostReading {
         navigateFromMagnet(existing, true);
         return;
       }
-      const trail: Crumb[] = pending ? this.trail.slice(0, -1) : [];
+      const trail = pending ? this.trail.slice(0, -1) : resume ? this.trail.slice() : [];
       let source: Source = resume || { kind: 'post', uri };
       let approved = pending?.id || null;
       let result: Summary;
@@ -225,17 +268,27 @@ export class PostReading {
           href: postReadingRoute(uri, pages.slice(0, depth), remote),
         });
         if (result.phase === 'approval' || depth === pages.length) break;
+        // A successful load consumes the approval even if a child later fails.
+        if (this.summary?.phase === 'approval' && trail.length === this.trail.length) {
+          this.summary = result;
+          this.pendingSource = undefined;
+          this.trail = trail.slice();
+        }
         approved = null;
-        source = { kind: 'entry', parent: result.id, id: pages[depth] };
+        source = { kind: 'entry', parent: result.id, ...pages[depth] };
       }
-      this.trail = trail;
-      this.summary = result;
-      this.pendingSource = result.phase === 'approval' ? source : undefined;
-      const page =
-        result.phase === 'ready'
-          ? await this.query<ContentData>({ type: 'page', offset: 0 }, signal)
-          : null;
-      if (this.same(signal)) this.page = page;
+      const show = (page: ContentData | null) => {
+        this.trail = trail;
+        this.summary = result;
+        this.pendingSource = result.phase === 'approval' ? source : undefined;
+        this.page = page;
+      };
+      // Keep a readable edition intact until its replacement is available.
+      if (!this.page || result.phase === 'approval') show(null);
+      if (result.phase === 'ready') {
+        const page = await queryPost<ContentData>(result.id, { type: 'page', offset: 0 }, signal);
+        if (this.same(signal)) show(page);
+      }
     } catch (error) {
       if (this.same(signal)) this.error = String(error);
     } finally {
@@ -247,10 +300,6 @@ export class PostReading {
         this.draw();
       }
     }
-  }
-
-  private query<T>(query: Query, signal?: AbortSignal) {
-    return postRead<T>({ type: 'query', id: this.summary!.id, query }, signal);
   }
 
   private draw() {
@@ -272,7 +321,7 @@ export class PostReading {
       if (this.amount.textContent !== text) this.amount.textContent = text;
     }
     this.once.disabled = !this.connected || this.busy;
-    const title = progress?.phase === 'downloading' ? progress.name : summary?.name;
+    const title = !page && progress?.phase === 'downloading' ? progress.name : summary?.name;
     let status = '';
     if (progress?.phase === 'downloading')
       status = 'Downloading · ' + size(progress.verified) + ' / ' + size(progress.total);
@@ -316,16 +365,13 @@ export class PostReading {
                 revision: summary.id,
                 read: (command) =>
                   command.type === 'read_link_targets'
-                    ? this.query({ type: 'link_targets', paths: command.paths }, signal)
+                    ? queryPost(summary.id, { type: 'link_targets', paths: command.paths }, signal)
                     : Promise.resolve({}),
               }
             : undefined,
       },
     );
-    this.reader.entries(
-      (page?.entries || []).map((entry) => this.row(entry)),
-      !!page,
-    );
+    this.reader.entries(page?.entries.map((entry) => this.row(page, entry)) || [], !!page);
     element('post-reading-pages').hidden = !page || page.count <= 100;
     element('post-reading-range').textContent = page
       ? page.offset + 1 + '–' + (page.offset + page.entries.length) + ' / ' + page.count
@@ -334,9 +380,11 @@ export class PostReading {
     this.next.disabled = this.busy || !page || page.offset + page.entries.length >= page.count;
   }
 
-  private row(entry: PostEntry): ReaderEntry {
+  private row(page: ContentData, entry: PostEntry): ReaderEntry {
+    const catalog = page.id;
     const item: ReaderEntry = {
       key: String(entry.index),
+      sourceDigest: catalog,
       name: entry.name,
       kind: entry.kind,
       size: entry.total ?? entry.length,
@@ -347,7 +395,18 @@ export class PostReading {
       item.href = '#/open?magnet=' + encodeURIComponent(entry.post_magnet);
     } else if (entry.kind === 'catalog' && entry.infohash) {
       const { uri, pages, remote } = currentRoute();
-      item.href = postReadingRoute(uri, [...pages, entry.infohash], remote);
+      const step: Step = { id: entry.infohash };
+      if (needsIndex(entry, page)) step.index = entry.index;
+      const href = postReadingRoute(uri, [...pages, step], remote);
+      item.href = href;
+      // Only a direct link uses the displayed parent. Deep URLs and retries resolve the root.
+      item.prepare = () => {
+        this.childLink = {
+          href,
+          source: { kind: 'entry', parent: catalog, ...step },
+          trail: this.trail,
+        };
+      };
     } else if (entry.kind === 'torrent' && entry.infohash) {
       const id = entry.infohash,
         known = this.state?.transfers.some((transfer) => transfer.id === id);
@@ -358,7 +417,8 @@ export class PostReading {
         item.actionDisabled = !this.connected || this.busy;
         item.action = () =>
           void this.act(async (signal) => {
-            const data = await this.query<number[]>(
+            const data = await queryPost<number[]>(
+              catalog,
               { type: 'reference', id, index: entry.index },
               signal,
             );
@@ -372,7 +432,7 @@ export class PostReading {
           download(
             {
               kind: 'post_read_file',
-              id: this.summary!.id,
+              id: catalog,
               index: entry.index,
             },
             entry.name.split('/').at(-1) || 'download',
@@ -402,9 +462,13 @@ export class PostReading {
 
   private async turn(delta: number) {
     if (!this.page) return;
-    const offset = this.page.offset + delta;
+    const { id, offset } = this.page;
     await this.act(async (signal) => {
-      const page = await this.query<ContentData>({ type: 'page', offset }, signal);
+      const page = await queryPost<ContentData>(
+        id,
+        { type: 'page', offset: offset + delta },
+        signal,
+      );
       if (this.same(signal)) {
         this.page = page;
         scrollTo({ top: 0, behavior: 'instant' });
@@ -417,28 +481,33 @@ export class PostReading {
       await this.host.openMagnet(target);
       return;
     }
+    const page = this.page;
+    if (!page) return;
     await this.act(async (signal) => {
       const path = decodeURIComponent(target).replace(/^\.\//, '');
       if (!path || path.startsWith('/') || path.split('/').includes('..'))
         throw Error('Link unavailable');
       const entry =
-        this.page?.entries.find((row) => row.source_name === path) ||
-        (await this.query<PostEntry>({ type: 'entry', path }, signal));
+        (page.count === page.entries.length &&
+          uniqueLink(page.entries, (row) => row.source_name === path)) ||
+        (await queryPost<PostEntry>(page.id, { type: 'entry', path }, signal));
       if (!this.same(signal)) return;
-      const item = this.row(entry);
+      const item = this.row(page, entry);
       if (item.href) {
+        item.prepare?.();
         location.hash = item.href;
         return;
       }
-      if (entry.kind === 'file' && this.summary) {
+      if (entry.kind === 'file') {
         await download(
-          { kind: 'post_read_file', id: this.summary.id, index: entry.index },
+          { kind: 'post_read_file', id: page.id, index: entry.index },
           entry.name.split('/').at(-1) || 'download',
         );
         return;
       }
       if (entry.kind === 'torrent' && entry.infohash) {
-        const data = await this.query<number[]>(
+        const data = await queryPost<number[]>(
+          page.id,
           { type: 'reference', id: entry.infohash, index: entry.index },
           signal,
         );

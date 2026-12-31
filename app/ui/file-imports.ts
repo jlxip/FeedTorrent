@@ -1,6 +1,8 @@
+import type { Page } from './draft.js';
 import { execute, services } from './services.js';
 export interface ImportOwner {
   kind: 'creation' | 'own';
+  instance?: string;
   id: string;
 }
 export interface ImportTask {
@@ -9,7 +11,8 @@ export interface ImportTask {
   total: number;
 }
 const tasks = new Map<string, ImportTask>();
-export const importing = (owner: ImportOwner) => tasks.get(`${owner.kind}/${owner.id}`);
+const taskKey = ({ kind, id, instance }: ImportOwner) => `${kind}/${id}/${instance ?? ''}`;
+export const importing = (owner: ImportOwner) => tasks.get(taskKey(owner));
 /** File objects remain owned by the operation across internal route changes. */
 export async function importFiles(
   owner: ImportOwner,
@@ -18,7 +21,7 @@ export async function importFiles(
   files: File[],
   update: () => void,
 ) {
-  const key = `${owner.kind}/${owner.id}`;
+  const key = taskKey(owner);
   if (tasks.has(key)) throw Error('An import is already running');
   let cancelled = false,
     committed = false,
@@ -65,7 +68,12 @@ export async function importFiles(
   }
 }
 /** Basecoat owns menu opening, dismissal and menu semantics. */
-export function fileMenu(trigger: HTMLElement, choose: (files: File[]) => void) {
+export function fileMenu(
+  trigger: HTMLButtonElement,
+  page: () => Page | undefined,
+  choose: (files: File[]) => void,
+) {
+  const destination = () => (trigger.disabled || trigger.closest('[hidden]') ? undefined : page());
   const root = document.createElement('div');
   root.className = 'dropdown-menu file-menu';
   trigger.replaceWith(root);
@@ -89,16 +97,27 @@ export function fileMenu(trigger: HTMLElement, choose: (files: File[]) => void) 
     input.hidden = true;
     input.id = trigger.id + (folder ? '-folder' : '-files');
     if (folder) input.setAttribute('webkitdirectory', '');
+    // The active draft or page can change while the native picker is open.
+    let target: Page | undefined;
+    input.addEventListener('cancel', () => {
+      target = undefined;
+    });
     input.onchange = () => {
+      const current = destination(),
+        original = target;
+      target = undefined;
       const files = Array.from(input.files || []);
       input.value = '';
-      if (files.length) choose(files);
+      if (files.length && current && (!original || original === current)) choose(files);
     };
     const button = document.createElement('button');
     button.type = 'button';
     button.role = 'menuitem';
     button.textContent = label;
-    button.onclick = () => input.click();
+    button.onclick = () => {
+      target = destination();
+      if (target) input.click();
+    };
     menu.append(button);
     root.append(input);
   }

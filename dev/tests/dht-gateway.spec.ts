@@ -65,14 +65,34 @@ test('DHT gateway settings apply live, recover failures and remain accessible', 
     await page.goto(app.url);
     await page.locator('#settings-open').click();
     await expect(page.locator('#dht-gateway-status')).toContainText('Cannot open');
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+    await page.locator('#settings-open').click();
+    await expect(page.locator('#dht-gateway-status')).toContainText('Cannot open');
     await occupied.stop();
     occupied = null;
     await page.locator('#dht-gateway-retry').click();
     await expect.poll(async () => (await app.api()).dht_gateway.running).toBe(true);
+    // Another tab edits two fields while this dialog remains open.
+    const { settings } = await app.api();
+    const address = '127.0.0.1:' + (await freePort());
+    await app.command({
+      type: 'configure',
+      settings: {
+        ...settings,
+        seed_by_default: !settings.seed_by_default,
+        dht_gateway: { ...settings.dht_gateway, listen: address },
+      },
+    });
+    await expect(page.locator('#dht-gateway-status')).toHaveText('Listening on ' + address);
     await enabled.uncheck();
     await expect.poll(async () => (await app.api()).dht_gateway.running).toBe(false);
     await page.mouse.click(2, 2);
     await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect((await app.api()).settings).toMatchObject({
+      seed_by_default: !settings.seed_by_default,
+      dht_gateway: { enabled: false, listen: address },
+    });
     expect(errors).toEqual([]);
   } finally {
     await occupied?.stop();

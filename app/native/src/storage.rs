@@ -168,16 +168,13 @@ impl Engine {
                 {
                     continue;
                 }
-                if let Err(error) = self.restore_record(&record) {
-                    self.failures
-                        .insert(record.id.clone(), format!("Restore: {error:#}"));
-                }
                 self.store.retention.register_asset(&record.id)?;
                 if item.pinned {
                     self.store.retention.pin(&record.id)?;
                 }
                 self.store.layout.detached.remove(&record.id);
                 self.store.records.push(record);
+                self.restore_registered(self.store.records.len() - 1);
                 changed = true;
             }
         }

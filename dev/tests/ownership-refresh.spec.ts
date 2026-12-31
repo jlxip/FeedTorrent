@@ -169,6 +169,8 @@ test('a synchronization conflict preserves the draft and fences its discard conf
       return s.publishing.posts.some((p) => p.id === id) && s;
     }, 'own fixture');
     const own = state.publishing.posts.find((p) => p.id === id);
+    expect(value.instance).toEqual(expect.any(String));
+    expect(own.instance).toBe(value.instance);
     own.synchronization = {
       sequence: '9007199254740993',
       conflict: true,
@@ -234,6 +236,7 @@ test('a synchronization conflict preserves the draft and fences its discard conf
       .toEqual({
         action: 'synchronize_post',
         id,
+        instance: value.instance,
         revision: value.revision,
         sequence: '9007199254740994',
         discard: true,

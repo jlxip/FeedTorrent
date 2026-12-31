@@ -107,6 +107,23 @@ pub(crate) fn write_registry(dir: &Path, store: &Store) -> Result<()> {
     .context("Cannot save transfer registry")
 }
 
+// A failed directory sync can follow a successful replacement. Only undo
+// the rejected version, and only while the engine holds the storage locks.
+pub(crate) fn commit_registry(dir: &Path, previous: &Store, next: &Store) -> Result<()> {
+    let Err(mut error) = write_registry(dir, next) else {
+        return Ok(());
+    };
+    if let Ok(saved) = read_registry(dir) {
+        let proposed = serde_json::to_value(next)?;
+        if proposed != serde_json::to_value(previous)? && proposed == serde_json::to_value(saved)? {
+            if let Err(restore) = write_registry(dir, previous) {
+                error = error.context(format!("Restoring transfer registry: {restore:#}"));
+            }
+        }
+    }
+    Err(error)
+}
+
 pub(crate) fn read_registry(dir: &Path) -> Result<Store> {
     if dir.join(CHANGE).try_exists()? {
         bail!("Restart FeedTorrent to resume the pending storage move")
@@ -279,6 +296,7 @@ impl Engine {
         &mut self,
         settings: Settings,
         move_existing: Option<bool>,
+        reviewed: Option<Plan>,
     ) -> Result<()> {
         let changed = settings.download_dir != self.store.settings.download_dir;
         if !changed && move_existing.is_none() {
@@ -289,7 +307,10 @@ impl Engine {
             return Ok(());
         }
         let target = PathBuf::from(&settings.download_dir);
-        let plan = self.storage_plan(&target)?;
+        let plan = match reviewed {
+            Some(plan) => plan,
+            None => self.storage_plan(&target)?,
+        };
         if move_existing == Some(true) && !plan.conflicts.is_empty() {
             bail!("Cannot move torrents: {}", plan.conflicts.join("; "))
         }
@@ -348,7 +369,10 @@ impl Engine {
             for id in &ids {
                 if !self.failures.contains_key(id) {
                     self.native.remove(id)?;
-                    self.failures.insert(id.clone(), "Moving torrent".into());
+                    self.failures.insert(
+                        id.clone(),
+                        TransferFailure::Message("Moving torrent".into()),
+                    );
                 }
             }
             atomic(&path, &serde_json::to_vec(&change)?)?;
@@ -380,7 +404,8 @@ impl Engine {
                     self.failures.remove(&id);
                 }
                 Err(error) => {
-                    self.failures.insert(id, format!("Restore: {error:#}"));
+                    self.failures
+                        .insert(id, TransferFailure::Message(format!("Restore: {error:#}")));
                 }
             }
         }

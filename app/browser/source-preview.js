@@ -1,4 +1,5 @@
 import WebTorrent from './webtorrent.js';
+import { webTorrentOptions } from './webtorrent-options.js';
 export class SourcePreviews {
   constructor(storage, settings, reading) {
     this.reading = reading;
@@ -31,18 +32,7 @@ export class SourcePreviews {
       let bytes = this.reading.metainfo(target.id);
       if (!bytes) {
         const settings = this.settings();
-        client = new WebTorrent({
-          dht: false,
-          lsd: false,
-          webSeeds: false,
-          tracker: {
-            rtcConfig: {
-              iceServers: settings.webtorrent_stun_server
-                ? [{ urls: 'stun:' + settings.webtorrent_stun_server }]
-                : [],
-            },
-          },
-        });
+        client = new WebTorrent(webTorrentOptions(settings.webtorrent_stun_server));
         bytes = await new Promise((resolve, reject) => {
           const stop = () => reject(controller.signal.reason || Error('Preview canceled'));
           controller.signal.addEventListener('abort', stop, { once: true });

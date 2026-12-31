@@ -1,7 +1,15 @@
+import { assetURL } from './services.js';
 import { catalogPublisher } from './publisher.js';
-import { ReadingVersion, routeParts, routeQuery, withQuery } from './post-version.js';
+import {
+  ReadingVersion,
+  routeParts,
+  routeQuery,
+  withQuery,
+  historyVersionSource,
+  torrentRoute,
+} from './post-version.js';
 import type { Command, Snapshot, Transfer, LibraryPost } from './types.js';
-import { ContentReader, ContentPage, torrentRoute, type ContentHost } from './content.js';
+import { ContentReader, ContentPage, type ContentHost } from './content.js';
 import { ReaderHistory, canRestoreFocus } from './reader.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
@@ -65,6 +73,7 @@ export class LibraryUI {
   private state: Snapshot | null = null;
   private connected = false;
   private route = '';
+  private sharing?: { id: string; loading: boolean; error?: string };
   private awaitingRemoval: string | null = null;
   private restoring = '';
   private pendingOrigin: string | null = null;
@@ -82,6 +91,8 @@ export class LibraryUI {
   constructor(private host: Host) {
     this.content = new ContentPage(this.reader, host);
     this.reader.toolbar.prepend($('creation-share'));
+    $('creation-copy-magnet').onclick = () => void this.copyMagnet();
+    $<HTMLAnchorElement>('creation-download').download = 'torrent.torrent';
     this.version = new ReadingVersion(
       (c) => this.host.call(c, false),
       () => this.drawDetail(),
@@ -191,8 +202,41 @@ export class LibraryUI {
     const parts = routeParts();
     return parts[1] === 'library' ? torrentRoute()?.id || parts[2] || '' : '';
   }
-  private current() {
-    return this.state?.transfers.find((t) => t.id === this.currentId());
+  private async copyMagnet() {
+    const share = this.sharing;
+    if (!share) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw Error('Clipboard is not available');
+      await navigator.clipboard.writeText('magnet:?xt=urn:btih:' + share.id);
+      share.error = undefined;
+    } catch (error) {
+      share.error = 'Could not copy magnet: ' + error;
+    }
+    if (this.sharing === share) this.drawDetail();
+  }
+  private async updateSharing(id?: string) {
+    const link = $<HTMLAnchorElement>('creation-download');
+    if (this.sharing?.id !== id) {
+      if (link.href.startsWith('blob:')) URL.revokeObjectURL(link.href);
+      link.removeAttribute('href');
+      $('creation-share').hidden = !id;
+      this.sharing = id ? { id, loading: false } : undefined;
+    }
+    const share = this.sharing;
+    if (!share || share.loading || link.hasAttribute('href')) return;
+    share.loading = true;
+    try {
+      const url = await assetURL({ kind: 'torrent', id: share.id });
+      if (this.sharing === share) {
+        link.href = url;
+        link.removeAttribute('aria-disabled');
+      } else if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    } catch {
+      // A magnet can appear in Library before its metadata. Retry on the next snapshot.
+      if (this.sharing === share) link.setAttribute('aria-disabled', 'true');
+    } finally {
+      share.loading = false;
+    }
   }
   private save(chosen?: string) {
     if (this.route !== '#/library' || location.hash !== '#/library' || this.restoring) return;
@@ -237,6 +281,8 @@ export class LibraryUI {
     }
     $('library-catalog').hidden = !catalog;
     $('library-detail').hidden = !active || catalog;
+    const id = this.currentId();
+    void this.updateSharing(id && state?.transfers.some((t) => t.id === id) ? id : undefined);
     if (!active) {
       this.version.update(null, connected);
       this.content.leave();
@@ -396,6 +442,16 @@ export class LibraryUI {
     const nested = torrentRoute(),
       id = this.currentId(),
       crumbs = [];
+    let source = post && !nested ? historyVersionSource(query) : undefined;
+    // A saved followed version can outlive the referring catalog. In that case
+    // show its local transfer directly, without inferring any download URI.
+    const transfers = this.state?.transfers;
+    if (
+      source &&
+      transfers?.some((t) => t.id === id) &&
+      !transfers.some((t) => t.id === source?.parent && t.files.length)
+    )
+      source = undefined;
     $('library-back').hidden = !!nested;
     if (nested) {
       crumbs.push({ name: 'Library', href: '#/library' });
@@ -408,18 +464,18 @@ export class LibraryUI {
     }
     this.content.render({
       id,
-      parent: nested?.parent,
+      parent: nested?.parent ?? source?.parent,
+      pointer: source?.pointer,
       state: this.state,
       publisher: () => catalogPublisher(this.state, post, id),
       connected: this.connected,
       crumbs,
       position: this.position,
       source: 'Library',
+      error: this.sharing?.error,
       info: this.version.text,
       link: (href) => this.version.href(href),
-      historyLink: post
-        ? (id) => withQuery('#/library/' + id, new URLSearchParams({ post }))
-        : undefined,
+      historyPost: post || undefined,
     });
   }
   private showTooltip(trigger: HTMLButtonElement) {

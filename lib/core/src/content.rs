@@ -18,7 +18,14 @@ pub struct Description {
     pub error: String,
     pub is_private: bool,
     pub creation_date: Option<u64>,
-    pub files: Vec<FileDescription>,
+    pub files: Vec<(usize, FileDescription)>,
+}
+// Web transfers keep physical slots for BEP 47 padding. Native transfer
+// snapshots already omit those slots. Indices must refer to the original view.
+#[derive(Default)]
+pub struct FileLayout<'a> {
+    pub creation_date: Option<u64>,
+    pub files: Vec<(usize, &'a TorrentFile)>,
 }
 #[derive(Clone)]
 pub struct Snapshot<'a> {
@@ -34,14 +41,27 @@ pub trait Backend {
     fn pending(&self) -> bool {
         false
     }
+    fn may_have_local_file(&self, _id: &str, _index: usize) -> Result<bool> {
+        Ok(true)
+    }
     fn info_bytes(&self, id: &str) -> Result<Option<Vec<u8>>>;
     fn file_at(&self, id: &str, index: usize) -> Result<TorrentFile>;
-    fn file_by_name(&self, id: &str, name: &str) -> Result<TorrentFile>;
-    fn description(&self, id: &str) -> Result<Description>;
+    fn file_layout<'a>(
+        &self,
+        transfer: &'a Transfer,
+        catalog: Option<&Feed>,
+    ) -> Result<FileLayout<'a>>;
     fn inspect(&self, data: &[u8]) -> Result<Description>;
     fn read_file(&self, id: &str, index: usize, limit: usize) -> Result<Vec<u8>>;
-    fn resource(&self, id: &str, name: &str) -> Result<String>;
+    fn body_resource(&self, id: &str, index: usize, file: &TorrentFile) -> Result<Option<String>>;
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryPointer {
+    Previous,
+    Archive,
+}
+
 pub enum CatalogReference {
     Link(String),
     Torrent { index: usize, metainfo: Vec<u8> },
@@ -56,12 +76,31 @@ impl Reader<'_> {
         self.native.ensure(id)
     }
 }
+const ENTRY_LIMIT: usize = 8 * 1024 * 1024;
+
 fn dates_file(name: &str, title: &str) -> bool {
     name == "metadata/dates.json"
         || name
             .strip_prefix(title)
             .is_some_and(|s| s == "/metadata/dates.json")
 }
+/// Only the catalog can establish that there is no body. A transfer's
+/// file list can be empty or incomplete while it is being verified.
+pub fn catalog_body_entry(feed: &Feed) -> Result<Option<&FeedEntry>> {
+    let mut entries = feed
+        .entries()
+        .iter()
+        .filter(|f| f.kind() == bep49::EntryKind::Metadata && f.path() == ["metadata", "body.md"]);
+    let entry = entries.next();
+    if entries.next().is_some() {
+        bail!("Catalog contains multiple Markdown bodies");
+    }
+    if entry.is_some_and(|e| e.length() > feedtorrent_posts::publishing::MAX_BODY as u64) {
+        bail!("Markdown exceeds 1 MiB");
+    }
+    Ok(entry)
+}
+
 fn body_file(name: &str, title: &str) -> bool {
     name == "metadata/body.md"
         || name
@@ -80,9 +119,20 @@ pub fn preview(data: &[u8], d: Description) -> Result<Value> {
             .map(feedtorrent_bep::bep46::format_magnet)
     });
     let error = d.error;
-    let has_body = d.files.iter().any(|f| body_file(&f.name, &d.name));
-    let files: Vec<_> = d.files.iter().enumerate().filter(|(_, f)| !(body_file(&f.name, &d.name) || item.is_feed() && dates_file(&f.name,&d.name)))
-        .map(|(index,f)| json!({"index":index,"name":f.name,"length":f.length,"verified":0,"ready":false})).collect();
+    let has_body = d.files.iter().any(|(_, f)| body_file(&f.name, &d.name));
+    let files: Vec<_> = d
+        .files
+        .iter()
+        .filter(|(_, file)| {
+            !(body_file(&file.name, &d.name) || item.is_feed() && dates_file(&file.name, &d.name))
+        })
+        .map(|(index, file)| {
+            json!({
+                "index":index, "name":file.name, "length":file.length,
+                "verified":0, "ready":false
+            })
+        })
+        .collect();
     Ok(
         json!({"is_private":d.is_private,"id":d.id,"name":d.name,"total":d.total,"kind":if item.is_feed(){"catalog"}else{"torrent"},
         "created_at":if item.is_feed(){None}else{d.creation_date},"updated_at":null,"files":files,"entries":[],"count":0,"offset":0,"body":null,
@@ -92,7 +142,7 @@ pub fn preview(data: &[u8], d: Description) -> Result<Value> {
 
 impl Reader<'_> {
     fn content_entry_data(&self, catalog: &str, entry: &FeedEntry) -> Result<Vec<u8>> {
-        self.content_entry_data_limited(catalog, entry, 8 * 1024 * 1024)
+        self.content_entry_data_limited(catalog, entry, ENTRY_LIMIT)
     }
     fn content_entry_data_limited(
         &self,
@@ -112,29 +162,46 @@ impl Reader<'_> {
         if t.state == "Checking" || !t.error.is_empty() {
             bail!("Catalog has not been verified")
         }
-        let file = self.native.file_at(catalog, entry.index())?;
-        if file.length != entry.length() || file.verified != file.length {
+        if !self.entry_verified(catalog, entry)? {
             bail!("Content metadata is not downloaded and verified")
         }
-        let data = self.native.read_file(catalog, entry.index(), limit)?;
-        if data.len() as u64 != entry.length()
-            || entry.check_sha1(std::io::Cursor::new(&data))? == Some(false)
-        {
+        self.read_entry(catalog, entry, limit)?
+            .context("Catalog item SHA-1 mismatch")
+    }
+
+    fn entry_verified(&self, id: &str, entry: &FeedEntry) -> Result<bool> {
+        let file = self.native.file_at(id, entry.index())?;
+        Ok(file.length == entry.length() && file.verified == file.length)
+    }
+
+    // Distinguish an invalid item from a verified file we could not read.
+    fn read_entry(&self, id: &str, entry: &FeedEntry, limit: usize) -> Result<Option<Vec<u8>>> {
+        let data = self.native.read_file(id, entry.index(), limit)?;
+        if data.len() as u64 != entry.length() {
             bail!("Catalog item SHA-1 mismatch")
         }
-        Ok(data)
+        if entry.check_sha1(std::io::Cursor::new(&data))? == Some(false) {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    }
+
+    pub(crate) fn read_catalog(&self, id: &str) -> Result<Option<Feed>> {
+        let info = self.native.info_bytes(id)?;
+        Ok(info.and_then(|data| Feed::from_info(&data).ok()))
+    }
+
+    pub(crate) fn local_catalog(&self, id: &str) -> Option<Feed> {
+        self.read_catalog(id).ok().flatten()
     }
 
     pub fn catalog_dates(&self, id: &str) -> Option<feedtorrent_posts::dates::Dates> {
-        let info = self.native.info_bytes(id).ok()??;
-        let catalog = Feed::from_info(&info).ok()?;
-        self.dates(id, &catalog)
+        self.dates(id, &self.local_catalog(id)?)
     }
     fn dates(&self, id: &str, catalog: &Feed) -> Option<feedtorrent_posts::dates::Dates> {
-        let mut entries = catalog
-            .entries()
-            .iter()
-            .filter(|e| e.path() == ["metadata", "dates.json"]);
+        let mut entries = catalog.entries().iter().filter(|e| {
+            e.kind() == bep49::EntryKind::Metadata && e.path() == ["metadata", "dates.json"]
+        });
         let entry = entries.next()?;
         if entries.next().is_some() {
             return None;
@@ -144,8 +211,14 @@ impl Reader<'_> {
             .ok()?;
         feedtorrent_posts::dates::Dates::parse(&data)
     }
-    fn content_reference(&self, parent: &str, id: &str, index: Option<usize>) -> Result<Value> {
-        match self.reference_source(parent, id, index)? {
+    fn content_reference(
+        &self,
+        parent: &str,
+        id: &str,
+        index: Option<usize>,
+        pointer: Option<HistoryPointer>,
+    ) -> Result<Value> {
+        match self.selected_reference(parent, id, index, pointer)? {
             CatalogReference::Link(uri) => Ok(
                 json!({"id":id,"name":"Catalog","total":null,"kind":"catalog","files":[],"entries":[],"count":0,"offset":0,"body":null,"body_state":"metadata","body_error":"","error":"","source_uri":uri}),
             ),
@@ -164,21 +237,43 @@ impl Reader<'_> {
         id: &str,
         index: Option<usize>,
     ) -> Result<CatalogReference> {
+        self.selected_reference(parent, id, index, None)
+    }
+
+    fn selected_reference(
+        &self,
+        parent: &str,
+        id: &str,
+        index: Option<usize>,
+        pointer: Option<HistoryPointer>,
+    ) -> Result<CatalogReference> {
         self.record(parent)?;
         let info = self
             .native
             .info_bytes(parent)?
             .context("Waiting for catalog metadata")?;
         let catalog = Feed::from_info(&info)?;
-        for link in [
-            catalog.fields().previous.as_ref(),
-            catalog.fields().archive_next.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if index.is_none() && feedtorrent_posts::hex(&link.infohash()) == id {
-                return Ok(CatalogReference::Link(link.uri().to_owned()));
+        if index.is_none() {
+            // Unqualified links keep their original priority. An explicit
+            // pointer must match that field, even when the hashes coincide.
+            for (kind, link) in [
+                (HistoryPointer::Previous, catalog.fields().previous.as_ref()),
+                (
+                    HistoryPointer::Archive,
+                    catalog.fields().archive_next.as_ref(),
+                ),
+            ] {
+                if pointer.is_some_and(|selected| selected != kind) {
+                    continue;
+                }
+                if let Some(link) =
+                    link.filter(|link| feedtorrent_posts::hex(&link.infohash()) == id)
+                {
+                    return Ok(CatalogReference::Link(link.uri().to_owned()));
+                }
+            }
+            if pointer.is_some() {
+                bail!("Torrent is not available from this catalog")
             }
         }
         let start = index.unwrap_or_else(|| self.native.reference_start(parent));
@@ -225,7 +320,7 @@ impl Reader<'_> {
         if file.verified != file.length {
             return row;
         }
-        if entry.length() > 8 * 1024 * 1024 {
+        if entry.length() > ENTRY_LIMIT as u64 {
             row.kind = "file".into();
             row.state = "Available".into();
             return row;
@@ -247,14 +342,7 @@ impl Reader<'_> {
                 Ok(d) => {
                     row.name = d.name;
                     row.total = Some(d.total);
-                    row.files = d
-                        .files
-                        .into_iter()
-                        .map(|f| feedtorrent_posts::FileDescription {
-                            name: f.name,
-                            length: f.length,
-                        })
-                        .collect();
+                    row.files = d.files.into_iter().map(|(_, file)| file).collect();
                     row.error = d.error;
                 }
                 Err(e) => row.error = e.to_string(),
@@ -274,27 +362,60 @@ impl Reader<'_> {
         row
     }
 
-    pub(crate) fn catalog_edges(&self, id: &str) -> Result<BTreeSet<String>> {
-        self.record(id)?;
-        let info = self
-            .native
-            .info_bytes(id)?
-            .context("Waiting for catalog metadata")?;
-        let catalog = Feed::from_info(&info)?;
+    pub(crate) fn catalog_edges(
+        &self,
+        transfer: &Transfer,
+        catalog: &Feed,
+        children: &mut BTreeSet<String>,
+    ) -> Result<()> {
         let fields = catalog.fields();
-        let mut children: BTreeSet<_> = [fields.previous.as_ref(), fields.archive_next.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|link| feedtorrent_posts::hex(&link.infohash()))
-            .collect();
+        children.extend(
+            [fields.previous.as_ref(), fields.archive_next.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|link| feedtorrent_posts::hex(&link.infohash())),
+        );
+
+        // A paused torrent can retain an earlier connection error even though
+        // its files have since been verified locally.
+        if catalog.items().next().is_none() {
+            return Ok(());
+        }
+        // An active, held transfer can report Checking while waiting for
+        // permission, even with verified entries. Inspect those files too.
+        if transfer.files.is_empty() || (!transfer.active && transfer.state == "Checking") {
+            if !transfer.error.is_empty() {
+                bail!("{}", transfer.error);
+            }
+            bail!("Catalog verification pending");
+        }
         for entry in catalog.items() {
-            if let Ok(bytes) = self.content_entry_data(id, entry) {
-                if let ItemContent::Torrent(item) = bep49::inspect_item(&bytes) {
-                    children.insert(feedtorrent_posts::hex(&item.infohash()));
+            if entry.length() > ENTRY_LIMIT as u64 {
+                continue;
+            }
+            if !self.entry_verified(&transfer.id, entry)? {
+                // A local file may still protect a child while verification is pending.
+                if transfer.verification_pending
+                    && self
+                        .native
+                        .may_have_local_file(&transfer.id, entry.index())?
+                {
+                    bail!("Catalog verification pending");
                 }
+                continue;
+            }
+            let bytes = match self.read_entry(&transfer.id, entry, ENTRY_LIMIT) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                // Let the browser request all needed files in one round.
+                Err(_) if self.native.pending() => continue,
+                Err(error) => return Err(error),
+            };
+            if let ItemContent::Torrent(item) = bep49::inspect_item(&bytes) {
+                children.insert(feedtorrent_posts::hex(&item.infohash()));
             }
         }
-        Ok(children)
+        Ok(())
     }
 
     pub fn entry_by_path(&self, id: &str, path: &str) -> Result<Option<EntryView>> {
@@ -365,11 +486,25 @@ impl Reader<'_> {
         index: Option<usize>,
         offset: usize,
     ) -> Result<Value> {
+        self.read_selected_content(id, parent, index, None, offset)
+    }
+
+    pub fn read_selected_content(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        index: Option<usize>,
+        pointer: Option<HistoryPointer>,
+        offset: usize,
+    ) -> Result<Value> {
+        if pointer.is_some() && (parent.is_none() || index.is_some()) {
+            bail!("Invalid catalog pointer")
+        }
         if !valid_id(id) || parent.is_some_and(|p| !valid_id(p)) {
             bail!("Invalid torrent identifier")
         }
         let reference = parent
-            .map(|parent| self.content_reference(parent, id, index))
+            .map(|parent| self.content_reference(parent, id, index, pointer))
             .transpose()?;
         let mut value = if let Some(value) = reference {
             value
@@ -393,22 +528,40 @@ impl Reader<'_> {
         let info = self.native.info_bytes(id)?;
         let catalog = info.as_deref().and_then(|info| Feed::from_info(info).ok());
         let dates = catalog.as_ref().and_then(|feed| self.dates(id, feed));
+        let layout = self
+            .native
+            .file_layout(t, catalog.as_ref())
+            .unwrap_or_default();
         value["created_at"] = if catalog.is_some() {
             json!(dates.and_then(|d| d.created_at))
         } else {
-            json!(self
-                .native
-                .description(id)
-                .ok()
-                .and_then(|d| d.creation_date))
+            json!(layout.creation_date)
         };
         value["updated_at"] = json!(dates.map(|d| d.updated_at));
-        value["kind"] = json!(if catalog.is_some() {
-            "catalog"
-        } else {
-            "torrent"
-        });
-        value["files"]=json!(t.files.iter().enumerate().filter(|(_,f)|!(body_file(&f.name,&t.name) || catalog.is_some() && dates_file(&f.name,&t.name))).map(|(index,f)|json!({"index":index,"name":f.name,"length":f.length,"verified":f.verified,"ready":f.ready})).collect::<Vec<_>>());
+        // A registered magnet can still be waiting for metadata. In that case
+        // keep the kind already established by the parent's reference.
+        if info.is_some() || parent.is_none() {
+            value["kind"] = json!(if catalog.is_some() {
+                "catalog"
+            } else {
+                "torrent"
+            });
+        }
+        let files = layout
+            .files
+            .iter()
+            .filter(|(_, file)| {
+                !(body_file(&file.name, &t.name)
+                    || catalog.is_some() && dates_file(&file.name, &t.name))
+            })
+            .map(|(index, file)| {
+                json!({
+                    "index": index, "name": file.name, "length": file.length,
+                    "verified": file.verified, "ready": file.ready
+                })
+            })
+            .collect::<Vec<_>>();
+        value["files"] = json!(files);
         if let Some(catalog) = catalog.as_ref() {
             value["catalog_magnet"] = json!(catalog
                 .fields()
@@ -435,61 +588,79 @@ impl Reader<'_> {
                 .as_ref()
                 .map(|p| feedtorrent_posts::hex(&p.infohash())));
         }
-        self.add_body_source(id, t, info.is_some(), &mut value)?;
+        if let Err(error) = self.add_body_source(id, t, &layout, info.is_some(), &mut value) {
+            value["body_state"] = json!("error");
+            value["body_error"] = json!(format!("{error:#}"));
+        }
         Ok(value)
     }
 
-    pub(crate) fn read_body_source(&self, id: &str) -> Result<Value> {
-        if !valid_id(id) {
-            bail!("Invalid torrent identifier")
-        }
+    pub(crate) fn read_catalog_body(&self, id: &str) -> Result<Value> {
+        let info = self
+            .native
+            .info_bytes(id)?
+            .context("Waiting for catalog metadata")?;
+        let feed = Feed::from_info(&info)?;
+        let Some(entry) = catalog_body_entry(&feed)? else {
+            return Ok(json!({"body":null}));
+        };
         let transfer = self
             .view
             .transfers
             .iter()
             .find(|t| t.id == id)
-            .context("Torrent unavailable")?;
-        self.record(id)?;
-        let mut value = json!({"body":null,"body_error":""});
-        self.add_body_source(
-            id,
-            transfer,
-            self.native.info_bytes(id)?.is_some(),
-            &mut value,
-        )?;
-        Ok(value)
+            .context("Catalog unavailable")?;
+        if transfer.state == "Checking" || !transfer.error.is_empty() {
+            bail!("Catalog has not been verified");
+        }
+        let limit = feedtorrent_posts::publishing::MAX_BODY;
+        let file = transfer
+            .files
+            .get(entry.index())
+            .context("Markdown is not downloaded and verified")?;
+        if file.length > limit as u64 {
+            bail!("Markdown exceeds 1 MiB");
+        }
+        if !file.ready || file.verified != file.length || file.length != entry.length() {
+            bail!("Markdown is not downloaded and verified");
+        }
+        let bytes = self.native.read_file(id, entry.index(), limit)?;
+        if bytes.len() as u64 != entry.length() {
+            bail!("Markdown is not downloaded and verified");
+        }
+        publishing::preview(std::str::from_utf8(&bytes).context("Markdown must be UTF-8")?)
     }
 
     fn add_body_source(
         &self,
         id: &str,
         transfer: &Transfer,
+        layout: &FileLayout<'_>,
         has_info: bool,
         value: &mut Value,
     ) -> Result<()> {
-        let bodies: Vec<_> = transfer
+        let mut bodies = layout
             .files
             .iter()
-            .filter(|f| body_file(&f.name, &transfer.name))
-            .collect();
+            .filter(|(_, f)| body_file(&f.name, &transfer.name));
+        let body = bodies.next();
         value["body_state"] = json!(if !has_info {
             "metadata"
-        } else if bodies.is_empty() {
+        } else if body.is_none() {
             "absent"
         } else {
             "pending"
         });
-        if bodies.len() > 1 {
+        if bodies.next().is_some() {
             value["body_state"] = json!("error");
             value["body_error"] = json!("Torrent contains multiple Markdown bodies");
-        } else if let Some(file) = bodies.first() {
+        } else if let Some(&(index, file)) = body {
             if file.length > feedtorrent_posts::publishing::MAX_BODY as u64 {
                 value["body_state"] = json!("error");
                 value["body_error"] = json!("Markdown exceeds 1 MiB");
             } else if file.ready && transfer.state != "Checking" && transfer.error.is_empty() {
-                let native = self.native.file_by_name(id, &file.name)?;
-                if native.verified == native.length {
-                    value["body_path"] = json!(self.native.resource(id, &native.name)?);
+                if let Some(source) = self.native.body_resource(id, index, file)? {
+                    value["body_path"] = json!(source);
                     value["body_state"] = json!("ready");
                 }
             }

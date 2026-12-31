@@ -3,6 +3,8 @@ export class Following {
   constructor(app) {
     this.app = app;
     this.initialPost = app.data.initial_post;
+    this.renewing = new Set();
+    this.lookups = new Set();
     this.pumping = false;
     this.again = false;
     this.stopped = false;
@@ -16,17 +18,37 @@ export class Following {
       ids: Object.keys(this.app.data.transfers),
     });
   }
-  async flush() {
-    if ((await this.call({ op: 'dirty' })) || !this.app.data.checkpoint) {
-      this.app.data.checkpoint = await this.call({ op: 'checkpoint' });
-      await this.app.save();
-    }
-    return this.app.data.checkpoint;
+  decide(decision) {
+    return this.app.serializeCore(() =>
+      this.app.queueSave(async () => {
+        const { checkpoint, reply } = await this.app.storage.call({
+          op: 'save',
+          state: this.app.data,
+          decision: { ...decision, now: Math.floor(performance.now()) },
+        });
+        this.app.data.checkpoint = checkpoint;
+        return reply;
+      }),
+    );
   }
-  async pump() {
+  flush() {
+    return this.app.queueSave(async () => {
+      // Startup or a previous flush can save these bytes before actions acknowledge them.
+      if ((await this.call({ op: 'dirty' })) || !this.app.data.checkpoint)
+        await this.app.writeFollowing({ onlyIfChanged: true });
+      return this.app.data.checkpoint;
+    });
+  }
+  async pump(ensureSaved = false) {
     if (this.pumping) {
       this.again = true;
-      return;
+      if (!ensureSaved) return;
+      // The active pump may already have saved an older checkpoint.
+      // queueSave reports any write error. Keep the author's evidence then.
+      return this.flush().then(
+        () => true,
+        () => false,
+      );
     }
     if (this.stopped) return;
     this.pumping = true;
@@ -36,6 +58,7 @@ export class Following {
       await this.refreshAuthorizations();
       for (const action of actions)
         void this.perform(action).catch((error) => this.app.warning(error));
+      return true; // This caller crossed the durable checkpoint barrier.
     } catch (error) {
       this.app.warning(error);
     } finally {
@@ -46,8 +69,24 @@ export class Following {
       }
     }
   }
-  async perform(a) {
+  currentStage({ work, post, id, catalog }) {
+    return this.call({ op: 'current_stage', work, post, id, catalog });
+  }
+  // Wait for both the durable save and the in-memory commit of any pending unsubscribe.
+  currentWork(op, work) {
+    return this.app.queueSave(() => this.call({ op, work }));
+  }
+  perform(a) {
+    const promise = this.run(a);
+    if (a.type === 'lookup') {
+      this.lookups.add(promise);
+      promise.finally(() => this.lookups.delete(promise)).catch(() => {});
+    }
+    return promise;
+  }
+  async run(a) {
     const { storage, transfers, network } = this.app;
+    let staged;
     try {
       switch (a.type) {
         case 'lookup': {
@@ -55,28 +94,67 @@ export class Following {
           if (prepareCatalog) this.initialPost = null;
           const magnet = 'magnet:?xs=urn:btpk:' + a.key + (a.salt ? '&s=' + a.salt : '');
           let record = null,
-            error;
+            error,
+            fork,
+            external,
+            conflict = false;
+          const access = network.signal();
+          const subscription = {
+            renewal: !!a.renewal,
+            current: () => this.currentWork('work_is_current', a.work),
+          };
+          const check = { id: a.post };
+          if (this.app.domain.publishing.posts.some(({ id }) => id === a.post)) {
+            this.app.verification.comparisons.add(check);
+            subscription.compare = (candidate, fork) => {
+              check.candidate = candidate;
+              check.fork = fork;
+            };
+          }
           try {
-            record = await network.lookup(
-              { ...a, magnet },
-              undefined,
-              a.renewal
-                ? undefined
-                : {
-                    prepareCatalog,
-                    onRecord: async (record) => {
-                      if (this.stopped) return;
-                      await this.call({ op: 'lookup_observation', work: a.work, record });
-                      await this.pump();
-                      this.app.changed();
-                    },
-                  },
-            );
+            const onRecord = async (record) => {
+              // The reader can retire this work while the providers are
+              // replying. The author still needs the verified observation.
+              if (subscription.compare) external = record;
+              if (this.stopped) return;
+              const accepted = await this.call({ op: 'lookup_observation', work: a.work, record });
+              if ((await this.pump(accepted && !!subscription.compare)) && accepted)
+                external = undefined;
+              this.app.changed();
+            };
+            record = await network.lookup({ ...a, magnet }, undefined, {
+              subscription,
+              prepareCatalog: !a.renewal && prepareCatalog,
+              onRecord,
+              onConflict: (fork) => {
+                // A provider report has no sequence. Do not lose it when
+                // another provider also disputes an older signed edition.
+                if (!fork) check.conflict = true;
+              },
+            });
           } catch (e) {
             error = String(e.message || e);
+            conflict = !!e.conflict;
+            fork = e.fork;
+            external = e.external ?? external;
+          }
+          try {
+            if (subscription.compare) {
+              if (fork) await this.app.verification.observeFork(a.post, fork, external);
+              else if (external)
+                await this.app.verification.preserve(a.post, null, { external, transient: true });
+            }
+          } finally {
+            if (subscription.compare) this.app.verification.comparisons.delete(check);
+          }
+          // An interrupted lookup cannot authorize publication on the new network.
+          if (a.renewal && access.aborted) {
+            await this.call({ op: 'cancel', work: a.work });
+            break;
           }
           await this.call({
             op: 'lookup',
+            conflict,
             work: a.work,
             renewal: a.renewal || false,
             record,
@@ -85,12 +163,27 @@ export class Following {
           break;
         }
         case 'renew': {
+          const superseded = Error('Post renewal superseded');
+          this.renewing.add(a);
           try {
             const magnet =
               'magnet:?xs=urn:btpk:' +
               hex(a.record.key) +
               (a.record.salt.length ? '&s=' + hex(a.record.salt) : '');
-            const result = await network.put(a.record, magnet);
+            const result = await network.put(a.record, magnet, {
+              // A subscription can end during discovery or between providers.
+              beforeSend: async () => {
+                if (!(await this.app.currentRenewal(a))) throw superseded;
+              },
+              assertCanSend: () => {
+                if (
+                  !this.renewing.has(a) ||
+                  this.app.verification.blocksSend(a.post, a.record) ||
+                  this.app.renewalBlocked(a.post)
+                )
+                  throw superseded;
+              },
+            });
             await this.call({
               op: 'renewed',
               work: a.work,
@@ -98,7 +191,16 @@ export class Following {
               acks: result.acknowledged_nodes,
             });
           } catch (error) {
-            await this.call({ op: 'renewed', work: a.work, error: String(error.message || error) });
+            if (error === superseded) await this.call({ op: 'cancel', work: a.work });
+            else
+              await this.call({
+                op: 'renewed',
+                work: a.work,
+                error: String(error.message || error),
+                conflict: !!error.conflict,
+              });
+          } finally {
+            this.renewing.delete(a);
           }
           break;
         }
@@ -112,8 +214,14 @@ export class Following {
             permission: 'policy',
             pinned: false,
             owner: 'followed:' + a.post,
+            stage: a,
             readingPieces: cached?.store.pieces,
           });
+          if (!record) {
+            await this.call({ op: 'cancel', work: a.work });
+            break;
+          }
+          staged = record;
           if (!record.active) throw Error('Torrent is paused');
           const torrent = await transfers.open(record);
           await this.call({
@@ -127,12 +235,13 @@ export class Following {
         case 'approve': {
           const record = transfers.record(a.id),
             torrent = await transfers.open(record);
-          if (!(await this.call({ op: 'can_release', post: a.post, id: a.id }))) {
-            await this.call({ op: 'cancel', work: a.work });
-            break;
-          }
-          await transfers.enablePayload(record, torrent);
-          await this.call({ op: 'approved', work: a.work });
+          // Recheck the policy after earlier decisions commit. Keep a later
+          // change from overtaking selection while its write is in flight.
+          await this.app.serializeCore(async () => {
+            const allowed = await this.call({ op: 'can_release', post: a.post, id: a.id });
+            if (allowed) await transfers.enablePayload(record, torrent);
+            await this.call({ op: allowed ? 'approved' : 'cancel', work: a.work });
+          });
           break;
         }
         case 'read': {
@@ -171,21 +280,26 @@ export class Following {
           } else {
             const name = 'sources/' + crypto.randomUUID().replaceAll('-', ''),
               blob = await transfers.file(a.catalog, a.index);
-            await storage.call({ op: 'source', name, file: blob });
-            await this.call({
-              op: 'item_file',
-              work: a.work,
-              file: { source: name, length: blob.size, path: [file.name], modified: 'browser' },
-            });
+            try {
+              await storage.call({ op: 'source', name, file: blob });
+              await this.call({
+                op: 'item_file',
+                work: a.work,
+                file: { source: name, length: blob.size, path: [file.name], modified: 'browser' },
+              });
+            } finally {
+              await this.app.discardSources([name]);
+            }
           }
           break;
         }
       }
     } catch (error) {
-      if (a.type === 'stage') {
-        const record = this.app.data.transfers[a.id];
-        if (record?.active) transfers.failed(record, error);
-      }
+      if (this.stopped) return;
+      // A metadata error consumes the work ID. Report it only on the same
+      // active transfer, never on a new download of the same hash.
+      if (staged?.active && this.app.data.transfers[a.id] === staged)
+        transfers.failed(staged, error);
       await this.call({ op: 'fail', work: a.work, error: String(error.message || error) });
     }
     if (!this.stopped) {

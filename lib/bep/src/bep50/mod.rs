@@ -26,6 +26,7 @@ use sha1::Sha1;
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 use wire::{array, as_dict, bytes, dict, get, int, raw, Dict, V};
 use zeroize::Zeroizing;
@@ -133,10 +134,22 @@ struct Peer {
     find_due: u64,
     token: Option<Vec<u8>>,
     next: u64,
-    sent: i64,
+    acknowledged_sequence: i64,
     failures: u8,
 }
+/// Identity of one continuous subscription. Transports holding datagrams
+/// across polls can distinguish a new subscription to the same topic.
+#[derive(Clone)]
+pub struct SubscriptionId(Arc<()>);
+impl PartialEq for SubscriptionId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for SubscriptionId {}
+
 struct Topic {
+    subscription: SubscriptionId,
     key: MutableKey,
     latest: Option<MutableRecord>,
     v4: routing::Routing,
@@ -167,7 +180,7 @@ impl Topic {
                 find_due: now,
                 token: None,
                 next: now,
-                sent: -1,
+                acknowledged_sequence: -1,
                 failures: 0,
             });
         }
@@ -257,6 +270,7 @@ impl PubSub {
         self.topics.insert(
             target,
             Topic {
+                subscription: SubscriptionId(Arc::new(())),
                 key,
                 latest: known,
                 v4: routing::Routing::new(self.id),
@@ -320,14 +334,33 @@ impl PubSub {
         }
     }
     pub fn drain_discovery(&mut self) -> Vec<DiscoveryAction> {
+        self.drain_discovery_at(self.now)
+    }
+    /// Drain before receiving replies without expiring pending RPCs. The
+    /// retry interval starts at this poll, even if the host was suspended.
+    pub fn drain_discovery_at(&mut self, now: u64) -> Vec<DiscoveryAction> {
+        self.clock(now);
         self.topics
             .iter_mut()
             .filter_map(|(topic, t)| {
-                if std::mem::take(&mut t.discovery_pending) {
-                    Some(DiscoveryAction { topic: *topic })
-                } else {
-                    None
+                if !std::mem::take(&mut t.discovery_pending) {
+                    return None;
                 }
+                // Start backoff when the host takes an action, even if it
+                // drains immediately after subscribe, before the first tick.
+                // Hints may already have scheduled a later discovery.
+                if t.discovery_due <= self.now {
+                    let wait = if t.peers.is_empty() {
+                        let wait = t.retry;
+                        t.retry = t.retry.saturating_mul(2).min(self.config.discovery_ms);
+                        wait
+                    } else {
+                        self.config.discovery_ms
+                    };
+                    let jitter = (u128::from(self.id[0]) * u128::from(wait) / 2560) as u64;
+                    t.discovery_due = self.now.saturating_add(wait).saturating_add(jitter);
+                }
+                Some(DiscoveryAction { topic: *topic })
             })
             .collect()
     }
@@ -367,6 +400,9 @@ impl PubSub {
         self.events.clear();
         self.updates.clear();
     }
+    pub fn subscription_id(&self, topic: Target) -> Option<&SubscriptionId> {
+        self.topics.get(&topic).map(|t| &t.subscription)
+    }
     pub fn is_subscribed(&self, topic: Target) -> bool {
         self.topics.contains_key(&topic)
     }
@@ -390,6 +426,15 @@ impl PubSub {
             })
             .unwrap_or_default()
     }
+    fn transaction_slots(&self) -> usize {
+        self.config
+            .max_transactions
+            .saturating_sub(self.pending.len())
+    }
+    fn topic_slots(&self, topic: Target) -> usize {
+        let active = self.pending.values().filter(|p| p.topic == topic).count();
+        self.config.max_topic_transactions.saturating_sub(active)
+    }
     /// Call after draining outputs. Pending peers contribute their RPC deadline,
     /// never an already-consumed probe deadline that would spin the host.
     pub fn next_deadline(&self) -> Option<u64> {
@@ -401,6 +446,11 @@ impl PubSub {
                 t.discovery_due
             };
             next = Some(next.map_or(due, |n| n.min(due)));
+            // A pending RPC will wake the host when a transaction slot opens.
+            if t.peers.is_empty() || self.transaction_slots() == 0 || self.topic_slots(*topic) == 0
+            {
+                continue;
+            }
             for (addr, p) in &t.peers {
                 if self
                     .pending
@@ -409,7 +459,10 @@ impl PubSub {
                 {
                     continue;
                 }
-                let newer = t.latest.as_ref().is_some_and(|r| r.sequence() > p.sent);
+                let newer = t
+                    .latest
+                    .as_ref()
+                    .is_some_and(|r| r.sequence() > p.acknowledged_sequence);
                 let due = if newer && p.token.is_some() && t.route(*addr).contains(*addr) {
                     self.now
                 } else {
@@ -472,10 +525,7 @@ impl PubSub {
         Ok(())
     }
     fn query(&mut self, topic: Target, peer: SocketAddr, kind: Kind) -> Result<(), Error> {
-        if self.pending.len() >= self.config.max_transactions
-            || self.pending.values().filter(|p| p.topic == topic).count()
-                >= self.config.max_topic_transactions
-        {
+        if self.transaction_slots() == 0 || self.topic_slots(topic) == 0 {
             return Err(Error::Capacity);
         }
         self.counter = self.counter.checked_add(1).ok_or(Error::Capacity)?;
@@ -484,7 +534,7 @@ impl PubSub {
         let mut tx = self.mac(b"transaction", &self.counter.to_be_bytes());
         tx.extend_from_slice(&self.counter.to_be_bytes());
         let t = self.topics.get(&topic).ok_or(Error::NotSubscribed)?;
-        let mut a = as_dict(&dict(&[(b"id", bytes(&self.id))]))?.clone();
+        let mut a = Dict::from([(b"id".to_vec().into(), bytes(&self.id))]);
         let method = match kind {
             Kind::Get => {
                 a.insert(b"target".to_vec().into(), bytes(&topic));
@@ -575,25 +625,26 @@ impl PubSub {
                 error: Error::Timeout,
             });
         }
-        let mut work = vec![];
-        for (topic, t) in &mut self.topics {
+        for t in self.topics.values_mut() {
             if t.discovery_due <= self.now {
                 t.discovery_pending = true;
-                let wait = if t.peers.is_empty() {
-                    let wait = t.retry;
-                    t.retry = t.retry.saturating_mul(2).min(self.config.discovery_ms);
-                    wait
-                } else {
-                    self.config.discovery_ms
-                };
-                // Stable per-node jitter, not wall clock or global RNG.
-                t.discovery_due = self
-                    .now
-                    .saturating_add(wait)
-                    .saturating_add((self.id[0] as u64 * wait) / 2560);
             }
+        }
+
+        // Reserve slots while forming the batch. A full topic must not keep
+        // a different topic from using the remaining global capacity.
+        let batch = self.config.batch.min(self.transaction_slots());
+        let mut work = vec![];
+        for (topic, t) in &self.topics {
+            if work.len() == batch {
+                break;
+            }
+            if t.peers.is_empty() {
+                continue;
+            }
+            let mut slots = self.topic_slots(*topic).min(batch - work.len());
             for (&addr, p) in &t.peers {
-                if work.len() >= self.config.batch {
+                if slots == 0 {
                     break;
                 }
                 if self
@@ -610,7 +661,7 @@ impl PubSub {
                     .find(|c| c.addr == addr)
                     .is_some_and(|c| self.now.saturating_sub(c.seen) >= self.config.maintenance_ms);
                 let latest = t.latest.as_ref().map_or(-1, |r| r.sequence());
-                let kind = if confirmed && latest > p.sent && p.token.is_some() {
+                let kind = if confirmed && latest > p.acknowledged_sequence && p.token.is_some() {
                     Some(Kind::Put(latest))
                 } else if p.next <= self.now {
                     Some(if confirmed {
@@ -629,6 +680,7 @@ impl PubSub {
                 };
                 if let Some(kind) = kind {
                     work.push((*topic, addr, kind));
+                    slots -= 1;
                 }
             }
         }
@@ -751,7 +803,7 @@ impl PubSub {
         let a = as_dict(get(d, b"a")?)?;
         let id = array::<20>(get(a, b"id")?)?;
         let method = raw(get(d, b"q")?)?;
-        let mut r = as_dict(&dict(&[(b"id", bytes(&self.id))]))?.clone();
+        let mut r = Dict::from([(b"id".to_vec().into(), bytes(&self.id))]);
         match method {
             b"ping" => {}
             b"find_node" => {
@@ -884,7 +936,7 @@ impl PubSub {
             state.next = self.now.saturating_add(self.config.maintenance_ms);
             match p.kind {
                 Kind::Put(seq) => {
-                    state.sent = state.sent.max(seq);
+                    state.acknowledged_sequence = state.acknowledged_sequence.max(seq);
                     self.event(Event::Acknowledged {
                         topic,
                         peer,

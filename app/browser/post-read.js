@@ -1,4 +1,5 @@
 import WebTorrent, { Buffer } from './webtorrent.js';
+import { webTorrentOptions } from './webtorrent-options.js';
 
 const cacheBytes = 64 * 1024 * 1024;
 const maxSources = 4;
@@ -103,6 +104,7 @@ class Catalog {
         query,
         data,
       });
+      signal?.throwIfAborted();
       if (!result.needs.length) {
         const { value, source_index: index } = result;
         if (query.type === 'reference' && index != null) this.references.set(query.id, index);
@@ -126,6 +128,15 @@ class Catalog {
       }
     }
   }
+}
+
+// Even a refresh of the same catalog can have different signed extensions.
+function checkRevision(old, id, root) {
+  if (
+    old.root.sequence === root.sequence &&
+    (old.id !== id || !Buffer.from(old.root.record.value).equals(Buffer.from(root.record.value)))
+  )
+    throw Error('Conflicting post revision');
 }
 
 export class PostReading {
@@ -181,8 +192,7 @@ export class PostReading {
       if (old.id === id) return old.root;
       throw Error('Post has an older revision');
     }
-    if (old.root.sequence === root.sequence && old.id !== id)
-      throw Error('Conflicting post revision');
+    checkRevision(old, id, root);
     return root;
   }
 
@@ -260,8 +270,8 @@ export class PostReading {
     old = this.source(uri) || old;
     if (old?.root) {
       if (BigInt(old.root.sequence) > BigInt(target.root.sequence)) return old;
+      checkRevision(old, target.id, target.root);
       if (old.id === target.id) return { ...old, root: target.root };
-      if (old.root.sequence === target.root.sequence) throw Error('Conflicting post revision');
     }
     return { ...target, metainfo: this.metainfo(target.id) };
   }
@@ -291,19 +301,35 @@ export class PostReading {
         if (inspected.kind !== 'post') throw Error('Invalid post magnet');
         uri = inspected.magnet;
       }
-      const key = uri || JSON.stringify([source.parent, source.id]);
+      const key = uri || JSON.stringify([source.parent, source.id, source.index]);
       const pending = this.pending.get(key);
       if (approved != null) {
+        // An overlapping read may have consumed the approval. Only serve a
+        // cached result if the requested source still refers to this catalog.
+        if (!refresh && !pending && this.catalogs.has(approved)) {
+          if (uri && this.roots.get(uri)?.id === approved) return this.get(approved).summary();
+          if (!uri && source.id === approved) {
+            const parent = this.catalogs.get(source.parent);
+            const bytes = await parent
+              ?.query({ type: 'reference', id: approved, index: source.index }, stop)
+              .catch(() => null);
+            stop.throwIfAborted();
+            if (bytes && this.catalogs.has(approved)) return this.get(approved).summary();
+          }
+        }
         if (refresh || !pending || pending.id !== approved)
           throw Error('Approval expired. Refresh the post.');
         ({ uri, id, metainfo, root } = pending);
       } else if (!refresh && pending) {
+        if (this.catalogs.has(pending.id))
+          return this.remember(this.get(pending.id), pending.root, key).summary();
         return pending.approval;
       } else if (source.kind === 'post') {
         const target = await this.postSource(uri, refresh, stop, progress);
         stop.throwIfAborted();
         ({ id, root, metainfo, transportUri } = target);
         if (target.approval) {
+          if (this.catalogs.has(id)) return this.remember(this.get(id), root, key).summary();
           this.keep(key, target);
           return target.approval;
         }
@@ -315,8 +341,12 @@ export class PostReading {
         const parent = this.get(source.parent);
         id = source.id;
         uri = 'magnet:?xt=urn:btih:' + id;
-        if (parent.references.has(id) && this.catalogs.has(id)) return this.get(id).summary();
-        metainfo = Uint8Array.from(await parent.query({ type: 'reference', id }, stop));
+        if (source.index == null && parent.references.has(id) && this.catalogs.has(id))
+          return this.get(id).summary();
+        metainfo = Uint8Array.from(
+          await parent.query({ type: 'reference', id, index: source.index }, stop),
+        );
+        stop.throwIfAborted();
         if (this.catalogs.has(id)) return this.get(id).summary();
       }
 
@@ -331,6 +361,9 @@ export class PostReading {
         stop.throwIfAborted();
         const entry = { uri, id, root, title: result.name, metainfo: bytes };
         if (!result.allowed) {
+          // A cached child may now be the root of a post. Inspect its source
+          // before reuse, and ask for approval only for a new download.
+          if (this.catalogs.has(id)) return this.remember(this.get(id), root, key).summary();
           entry.approval = {
             phase: 'approval',
             id,
@@ -346,23 +379,12 @@ export class PostReading {
       };
       stop.throwIfAborted();
       if (metainfo) {
-        const approval = await inspect(metainfo);
-        if (approval) return approval;
+        const response = await inspect(metainfo);
+        if (response) return response;
         if (this.catalogs.has(id)) return this.remember(this.get(id), root, key).summary();
       } else progress?.({ phase: 'metadata' });
       const settings = this.settings();
-      client = new WebTorrent({
-        dht: false,
-        lsd: false,
-        webSeeds: false,
-        tracker: {
-          rtcConfig: {
-            iceServers: settings.webtorrent_stun_server
-              ? [{ urls: 'stun:' + settings.webtorrent_stun_server }]
-              : [],
-          },
-        },
-      });
+      client = new WebTorrent(webTorrentOptions(settings.webtorrent_stun_server));
       let store;
       const Store = class extends ReadingStore {
         constructor(length) {
@@ -387,9 +409,9 @@ export class PostReading {
               throw Error('Torrent metadata exceeds 8 MiB');
             if (!meta) {
               metainfo = new Uint8Array(torrent.torrentFile);
-              const approval = await inspect(metainfo);
-              if (approval) {
-                resolve(approval);
+              const response = await inspect(metainfo);
+              if (response) {
+                resolve(response);
                 return;
               }
             }

@@ -133,6 +133,9 @@ pub(crate) struct Subscription {
     pub magnet: String,
     pub config: Config,
     pub followed: bool,
+    // Session-local. Checkpoints identify posts, not open editors.
+    #[serde(skip)]
+    pub generation: u64,
     pub records: Vec<SignedRecord>,
     pub manual_catalogs: BTreeSet<String>,
     pub manual_items: BTreeSet<(String, usize)>,
@@ -355,6 +358,15 @@ pub struct CatalogView {
     pub count: usize,
     pub indexed: usize,
 }
+/// Borrowed subscription data, independent of catalog availability and progress.
+#[derive(Clone, Copy, Debug)]
+pub struct SubscriptionRef<'a> {
+    pub id: &'a str,
+    pub magnet: &'a str,
+    pub head: Option<&'a str>,
+    pub config: &'a Config,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PostView {
     pub local_name: String,
@@ -364,6 +376,9 @@ pub struct PostView {
     pub mode: Mode,
     pub automatic_limit: Option<u64>,
     pub sequence: Option<String>,
+    // Present only when the readable BEP 46 head trails the BEP 44 sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sequence: Option<String>,
     pub head: Option<String>,
     pub available: Option<String>,
     pub state: String,

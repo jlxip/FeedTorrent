@@ -316,17 +316,42 @@ impl PostManager {
         catalog: &str,
         sequence: Option<&str>,
     ) -> Option<String> {
-        // A new signature for unchanged content belongs to its existing entry.
-        self.state
-            .news
-            .entries
-            .iter()
-            .rev()
-            .find(|n| {
-                n.post == post
-                    && n.catalog == catalog
-                    && sequence.is_none_or(|s| n.sequence.to_string() == s)
-            })
-            .map(|n| n.sequence.to_string())
+        self.news_for_catalog_at(post, catalog, sequence, None)
+    }
+
+    /// The caller can be reading an older snapshot, even on the first attempt.
+    /// Resolve a missing selection against that snapshot, not against a later
+    /// return to the same catalog already present in the manager.
+    pub fn news_for_catalog_at(
+        &self,
+        post: &str,
+        catalog: &str,
+        sequence: Option<&str>,
+        through: Option<&str>,
+    ) -> Option<String> {
+        let limit = match through {
+            Some(value) => value.parse::<i64>().ok()?,
+            None => i64::MAX,
+        };
+        let news = &self.state.news;
+        let mut entries = news.entries.iter().rev().filter(|n| n.post == post);
+        let Some(selected) = sequence else {
+            return entries
+                .find(|n| n.catalog == catalog && n.sequence <= limit)
+                .map(|n| n.sequence.to_string());
+        };
+        // A re-signature belongs to the most recent catalog change at or
+        // before the selected version, never to a later return to that root.
+        let seq = selected.parse::<i64>().ok()?;
+        let entry = entries.find(|n| n.sequence <= seq)?;
+        if seq > limit || entry.catalog != catalog || seq > *news.observed.get(post)? {
+            return None;
+        }
+        let start = entry.sequence.to_string();
+        if selected != start {
+            self.read_post_version(post, catalog, Some(selected))
+                .ok()??;
+        }
+        Some(start)
     }
 }

@@ -15,6 +15,9 @@ pub struct Transfer {
     pub error: String,
     pub warning: String,
     pub active: bool,
+    // Internal scan input. Checking can also be displayed while waiting for permission.
+    #[serde(default, skip_serializing)]
+    pub verification_pending: bool,
     pub verified: u64,
     pub total: u64,
     pub progress: f64,
@@ -24,6 +27,8 @@ pub struct Transfer {
     pub files: Vec<TorrentFile>,
     pub save_path: String,
     pub held: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_resume: bool,
     pub approval_size: Option<u64>,
     pub kind: String,
     pub post: Option<String>,

@@ -81,11 +81,14 @@ pub fn append(draft: &mut Draft, page: u64, files: Vec<SourceFile>) -> Result<()
     }
     Ok(())
 }
-pub fn post_entries(
-    draft: &mut Draft,
-    mut read: impl FnMut(&SourceFile) -> Result<Vec<u8>>,
-) -> Result<()> {
-    let mut bytes = draft.pages.iter().try_fold(0u64, |total, page| {
+fn is_torrent(file: &SourceFile) -> bool {
+    file.path
+        .last()
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".torrent"))
+}
+
+fn current_bytes(draft: &Draft) -> Result<u64> {
+    draft.pages.iter().try_fold(0u64, |total, page| {
         let meta = page
             .entries
             .iter()
@@ -99,7 +102,52 @@ pub fn post_entries(
             .checked_add(page.body.len() as u64)
             .and_then(|n| n.checked_add(meta))
             .context("Draft content exceeds 32 MiB")
-    })?;
+    })
+}
+
+fn add_torrent(bytes: &mut u64, file: &SourceFile) -> Result<()> {
+    if file.length > 8 * 1024 * 1024 {
+        bail!("Torrent metadata exceeds 8 MiB: {}", file.path.join("/"));
+    }
+    *bytes = bytes
+        .checked_add(file.length)
+        .context("Draft content exceeds 32 MiB")?;
+    if *bytes > feedtorrent_posts::publishing::MAX_DRAFT_BYTES as u64 {
+        bail!("Draft content exceeds 32 MiB");
+    }
+    Ok(())
+}
+
+/// Return the prefix a host may need to buffer before calling post_entries.
+/// Validate the resulting page size only after decoding the files in order.
+pub fn post_sources(draft: &Draft) -> Result<Vec<&SourceFile>> {
+    let mut bytes = current_bytes(draft)?;
+    let mut sources = Vec::new();
+    for entry in draft.pages.iter().flat_map(|page| &page.entries) {
+        let Entry::Files { files, .. } = entry else {
+            continue;
+        };
+        for file in files.iter().filter(|file| is_torrent(file)) {
+            if let Err(error) = add_torrent(&mut bytes, file) {
+                // Check the earlier files first. The decoder applies this
+                // limit again before reading the oversized file.
+                return if sources.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(sources)
+                };
+            }
+            sources.push(file);
+        }
+    }
+    Ok(sources)
+}
+
+pub fn post_entries(
+    draft: &mut Draft,
+    mut read: impl FnMut(&SourceFile) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut bytes = current_bytes(draft)?;
     for page in &mut draft.pages {
         let mut entries = Vec::new();
         for entry in &page.entries {
@@ -112,20 +160,8 @@ pub fn post_entries(
             {
                 let mut ordinary = Vec::new();
                 for file in files {
-                    if file
-                        .path
-                        .last()
-                        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".torrent"))
-                    {
-                        if file.length > 8 * 1024 * 1024 {
-                            bail!("Torrent metadata exceeds 8 MiB: {}", file.path.join("/"));
-                        }
-                        bytes = bytes
-                            .checked_add(file.length)
-                            .context("Draft content exceeds 32 MiB")?;
-                        if bytes > feedtorrent_posts::publishing::MAX_DRAFT_BYTES as u64 {
-                            bail!("Draft content exceeds 32 MiB");
-                        }
+                    if is_torrent(file) {
+                        add_torrent(&mut bytes, file)?;
                         let data = read(file)?;
                         if data.len() as u64 != file.length {
                             bail!("Metainfo source changed");

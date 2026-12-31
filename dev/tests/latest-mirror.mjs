@@ -1,7 +1,7 @@
 // Real latest-only mirror, recursive payloads, restart and physical collection.
 // Explicit Refresh drives DHT updates; the posts suite independently covers BEP50.
 import assert from 'node:assert/strict';
-import { access, chmod, stat, readFile, writeFile, rm } from 'node:fs/promises';
+import { access, chmod, stat, readFile, writeFile, rm, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { postFixture, magnet } from './post-fixtures.mjs';
 import { cleanup, startApp, temporary, wait, seed } from './helpers.mjs';
@@ -206,7 +206,60 @@ try {
   console.log(
     'PASS unknown publishing references fence cleanup across restart; recovery, mode exit and post deletion preserve Pin and collect canceled work',
   );
+  await app.stop();
+  await checkManualMirror(fx, args);
 } finally {
   if (blockedPath) await chmod(blockedPath, blockedMode).catch(() => {});
   await cleanup(root, app, disk, fx);
+}
+
+async function checkManualMirror(fx, args) {
+  const { head, content } = fx;
+  const next = await fx.catalog(
+    'A later head',
+    [{ path: ['note.txt'], data: Buffer.from('New revision') }],
+    { prev: magnet(head.id) },
+  );
+  await fx.publish(next, 105);
+  app = await startApp(join(root, 'manual'), args);
+  await app.command({
+    type: 'follow_post',
+    uri: fx.postMagnet,
+    config: { name: 'New disk', mode, automatic_limit: 32768 },
+  });
+  const ready = async (id) =>
+    wait(
+      async () =>
+        (await app.api()).transfers.find(
+          (t) => t.id === id && t.progress === 1 && t.files.every((f) => f.ready),
+        ),
+      'catalog ' + id,
+    );
+  await ready(next.id);
+  await app.command({ type: 'add_torrent', data: Array.from(content.bytes) });
+  await app.command({ type: 'pause', id: content.id });
+  await app.command({ type: 'open_catalog', post: fx.postId, id: head.id });
+  const catalog = await ready(head.id);
+  await app.command({ type: 'pause', id: head.id });
+  const file = join(
+    catalog.save_path,
+    catalog.files.find((f) => f.name.endsWith('film.torrent')).name,
+  );
+  const target = { kind: 'unpin', id: content.id };
+  const preview = () => app.command({ type: 'preview_removal', target });
+  await rename(file, file + '.offline');
+  try {
+    await assert.rejects(preview(), /Unable to check catalog/);
+  } finally {
+    await rename(file + '.offline', file);
+  }
+  const plan = await preview();
+  assert.deepEqual(plan.shared, [content.id]);
+  await app.command({ type: 'set_pin', id: content.id, pinned: false, revision: plan.revision });
+  await wait(
+    async () => !(await app.api()).cleanup.length,
+    'manual catalog protects unpinned transfer',
+  );
+  assert((await app.api()).transfers.some((t) => t.id === content.id && !t.pinned));
+  console.log('PASS the first preview and Unpin respect manual history in a latest-only mirror');
 }

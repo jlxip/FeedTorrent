@@ -8,11 +8,17 @@ pub struct ExportQuery {
     prepare: bool,
     token: Option<String>,
 }
+#[derive(Deserialize)]
+pub struct Request {
+    instance: Option<String>,
+    #[serde(flatten)]
+    command: Command,
+}
 pub async fn command(
     State(app): State<Arc<App>>,
-    payload: std::result::Result<Json<Command>, axum::extract::rejection::JsonRejection>,
+    payload: std::result::Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Json(command) = match payload {
+    let Json(Request { command, instance }) = match payload {
         Ok(c) => c,
         Err(_) => {
             return api_error(
@@ -58,7 +64,7 @@ pub async fn command(
             return api_error(StatusCode::CONFLICT, error);
         }
     }
-    match app.publishing.call(command).await {
+    match app.publishing.call_for(command, instance).await {
         Ok(value) => Json(value).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e),
     }
@@ -115,7 +121,7 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
             "An application update is waiting; cancel it before importing a backup",
         );
     }
-    let _serial = app.creation.gate.lock().await;
+    let guard = app.creation.gate.clone().lock_owned().await;
     let password = (|| -> Result<Password> {
         let encoded = headers
             .get("x-feedtorrent-password")
@@ -175,13 +181,19 @@ pub async fn import(State(app): State<Arc<App>>, headers: HeaderMap, mut body: B
         output.sync_all().await.map_err(|e| e.to_string())?;
         drop(output);
         crate::engine_call(&app, crate::Command::LockStorage).await?;
-        let value = app.publishing.import_file(path, password).await?;
-        app.creation.reload().map_err(|e| format!("{e:#}"))?;
-        crate::engine_call(&app, crate::Command::RestoreAuthor).await?;
-        Ok::<_, String>(value)
+        let worker = app.clone();
+        crate::finish_locked(&app.updates.gate, guard, async move {
+            let _incoming = incoming;
+            let app = worker;
+            let value = app.publishing.import_file(path, password).await?;
+            app.creation.reload().map_err(|e| format!("{e:#}"))?;
+            crate::engine_call(&app, crate::Command::RestoreAuthor).await?;
+            Ok::<_, String>(value)
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))?
     }
     .await;
-    drop(incoming);
     match result {
         Ok(value) => Json(value).into_response(),
         Err(e) => api_error(StatusCode::BAD_REQUEST, e),

@@ -4,8 +4,7 @@ import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { hostname, release } from 'node:os';
 import { performance } from 'node:perf_hooks';
-import { assertPortsAvailable } from './test-ports.mjs';
-import { resources } from './native.mjs';
+import { assertPortsAvailable, nativePorts } from './test-ports.mjs';
 import {
   digest,
   fingerprint,
@@ -484,8 +483,8 @@ async function execute(snapshot, group, items, platform, allNative) {
             '--',
             ...pending.map(({ id }) => id.slice(7)),
           );
-    if (group === 'native' && pending.some(({ id }) => resources(id.slice(7)).length))
-      await assertPortsAvailable();
+    if (group === 'native')
+      await assertPortsAvailable(nativePorts(pending.map(({ id }) => id.slice(7))));
     await run(argv, {
       FEEDTORRENT_VALIDATION_JOURNAL: journal,
       FEEDTORRENT_ISOLATED_UI_JOBS: uiJobs,

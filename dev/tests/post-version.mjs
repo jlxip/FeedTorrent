@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { postFixture } from './post-fixtures.mjs';
 import { cleanup, startApp, temporary, wait } from './helpers.mjs';
+import { assertReadOnly } from './snapshot-events.mjs';
 const root = await temporary();
 let app, fx;
 try {
@@ -29,37 +30,34 @@ try {
     await app.command({ type: 'read_post_version', post: fx.postId, catalog: 'a'.repeat(40) }),
     { sequence: null },
   );
-  await assert.rejects(() =>
-    app.command({ type: 'read_post_version', post: fx.postId, catalog: 'invalid' }),
+  await assertReadOnly(
+    app,
+    () =>
+      assert.rejects(
+        () => app.command({ type: 'read_post_version', post: fx.postId, catalog: 'invalid' }),
+        /Invalid hexadecimal value/,
+      ),
+    'rejected version queries forced snapshots',
   );
-  const abort = new AbortController(),
-    events = await fetch(app.url + '/api/events', {
-      headers: { Cookie: app.cookie },
-      signal: abort.signal,
-    });
-  let snapshots = 0;
-  const reader = events.body.getReader(),
-    listening = (async () => {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          snapshots += (new TextDecoder().decode(value).match(/event: snapshot/g) || []).length;
-        }
-      } catch (e) {
-        if (!abort.signal.aborted) throw e;
-      }
-    })();
-  await wait(() => snapshots > 0, 'initial snapshot');
-  const before = snapshots,
-    started = Date.now();
-  for (let i = 0; i < 20; i++) assert.deepEqual(await read('1'), { sequence: '1' });
-  assert(
-    snapshots - before <= Math.ceil((Date.now() - started) / 1000) + 1,
+  await assertReadOnly(
+    app,
+    async () => assert.deepEqual(await read('1'), { sequence: '1' }),
     'read-only queries forced snapshots',
   );
-  abort.abort();
-  await listening;
+  // A reader can send its receipt before the next snapshot arrives.
+  const mark = (through) =>
+    app.command({
+      type: 'mark_catalog_read',
+      post: fx.postId,
+      catalog: fx.head.id,
+      sequence: null,
+      through,
+    });
+  assert.equal((await app.api()).news_unread, 1);
+  await mark('0');
+  assert.equal((await app.api()).news_unread, 1);
+  await mark();
+  assert.equal((await app.api()).news_unread, 0);
   console.log(
     'PASS signed version API, validation, exact selection and read-only snapshot dispatch',
   );

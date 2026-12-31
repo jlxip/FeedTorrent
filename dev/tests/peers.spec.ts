@@ -386,6 +386,7 @@ test('compact peers preserve rows and scroll, wrap IPv6, retain errors and show 
           expect(await alert.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
         const flag = rows.first().getByRole('button');
         await flag.click();
+        await page.mouse.move(0, 0);
         await expect(tip).toBeVisible();
         await page.waitForTimeout(1100);
         await expect(tip).toBeVisible();

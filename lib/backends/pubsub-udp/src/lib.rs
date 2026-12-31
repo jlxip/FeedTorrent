@@ -1,7 +1,9 @@
 //! Explicitly polled native UDP adapter for the portable BEP50 state machine.
 //! Bind addresses come from the host; no interface discovery, NAT traversal,
 //! implicit Mainline value publication, background threads or disk persistence.
-use feedtorrent_bep::bep50::{Config, Datagram, DhtPeerDiscoveryBackend, PubSub, MAX_DATAGRAM};
+use feedtorrent_bep::bep50::{
+    Config, Datagram, DhtPeerDiscoveryBackend, PubSub, SubscriptionId, MAX_DATAGRAM,
+};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::VecDeque,
@@ -26,7 +28,7 @@ pub struct UdpPubSub {
     port: u16,
     advertised_port: u16,
     start: Instant,
-    pending: VecDeque<Datagram>,
+    pending: VecDeque<(SubscriptionId, Datagram)>,
     batch: usize,
     limit: usize,
 }
@@ -105,7 +107,7 @@ impl UdpPubSub {
     }
     pub fn poll(&mut self, discovery: &mut impl DhtPeerDiscoveryBackend) {
         let now = self.now();
-        for action in self.protocol.drain_discovery() {
+        for action in self.protocol.drain_discovery_at(now) {
             for result in [
                 discovery.discover_peers(action.topic),
                 discovery.announce_peer(action.topic, self.advertised_port),
@@ -161,10 +163,10 @@ impl UdpPubSub {
         // Keep transport and protocol queues bounded separately. Drain the
         // transport before advancing; a WouldBlock never loses a publication.
         for _ in 0..self.batch {
-            let Some(d) = self.pending.pop_front() else {
+            let Some((subscription, d)) = self.pending.pop_front() else {
                 break;
             };
-            if !self.protocol.is_subscribed(d.topic)
+            if self.protocol.subscription_id(d.topic) != Some(&subscription)
                 || d.deadline_ms.is_some_and(|until| until <= now)
             {
                 continue;
@@ -182,7 +184,7 @@ impl UdpPubSub {
                 .and_then(|s| s.send_to(&d.bytes, d.destination));
             match result {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.pending.push_front(d);
+                    self.pending.push_front((subscription, d));
                     break;
                 }
                 Err(e) => {
@@ -194,8 +196,11 @@ impl UdpPubSub {
         }
         self.protocol.advance(now);
         if self.pending.is_empty() {
-            self.pending
-                .extend(self.protocol.drain_datagrams().into_iter().take(self.limit));
+            for datagram in self.protocol.drain_datagrams().into_iter().take(self.limit) {
+                if let Some(subscription) = self.protocol.subscription_id(datagram.topic) {
+                    self.pending.push_back((subscription.clone(), datagram));
+                }
+            }
         }
     }
     pub fn close(&mut self) {
@@ -229,6 +234,96 @@ mod tests {
         node.close();
         assert!(node.v4.is_none() && node.v6.is_none());
     }
+    use feedtorrent_bep::{
+        bep44::{Bep44Signer, MutableKey, Target},
+        bep50::{DiscoveryError, PeerHints},
+    };
+    #[derive(Default)]
+    struct Empty {
+        searches: usize,
+        announces: usize,
+    }
+    impl DhtPeerDiscoveryBackend for Empty {
+        fn discover_peers(&mut self, _: Target) -> Result<(), DiscoveryError> {
+            self.searches += 1;
+            Ok(())
+        }
+        fn announce_peer(&mut self, _: Target, _: u16) -> Result<(), DiscoveryError> {
+            self.announces += 1;
+            Ok(())
+        }
+        fn poll_peer_hints(&mut self) -> Result<Vec<PeerHints>, DiscoveryError> {
+            Ok(vec![])
+        }
+    }
+
+    fn local_node() -> (UdpPubSub, MutableKey) {
+        let node = UdpPubSub::bind(
+            Bind {
+                ipv4: Some(Ipv4Addr::LOCALHOST),
+                ipv6: None,
+                port: 0,
+                advertised_port: None,
+            },
+            Config::default(),
+        )
+        .unwrap();
+        let key = MutableKey::new(Bep44Signer::from_seed(&[7; 32]).public_key(), vec![]).unwrap();
+
+        (node, key)
+    }
+    #[test]
+    fn datagrams_cannot_outlive_the_subscription_that_queued_them() {
+        for replace in [false, true] {
+            let (mut node, key) = local_node();
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let topic = key.target();
+            node.protocol_mut().subscribe(key.clone(), None, 0).unwrap();
+            node.protocol_mut().discovered(
+                PeerHints {
+                    topic,
+                    peers: vec![peer.local_addr().unwrap()],
+                },
+                0,
+            );
+            let mut backend = Empty::default();
+            node.poll(&mut backend);
+            assert_eq!(node.pending.len(), 1);
+            let bytes = node.pending[0].1.bytes.clone();
+            if replace {
+                node.protocol_mut().unsubscribe(topic);
+            }
+            let now = node.now();
+            node.protocol_mut().subscribe(key, None, now).unwrap();
+            assert!(node.pending[0].1.deadline_ms.unwrap() > node.now());
+            node.poll(&mut backend);
+            let mut datagram = [0; MAX_DATAGRAM + 1];
+            if replace {
+                peer.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    peer.recv(&mut datagram).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            } else {
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let n = peer.recv(&mut datagram).unwrap();
+                assert_eq!(&datagram[..n], bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_first_poll_does_not_repeat_discovery() {
+        let (mut node, key) = local_node();
+        node.protocol_mut().subscribe(key, None, 0).unwrap();
+        node.start -= std::time::Duration::from_secs(6);
+        let mut backend = Empty::default();
+        node.poll(&mut backend);
+        node.poll(&mut backend);
+        assert_eq!((backend.searches, backend.announces), (1, 1));
+    }
+
     #[test]
     fn missing_address_and_invalid_advertised_port_fail() {
         for bind in [

@@ -59,6 +59,9 @@ test('own draft uses the common reader layout and preserves author controls acro
     const shortened = key.slice(0, 12) + '…' + key.slice(-8);
     const publisher = page.locator('#own-preview .reader-publisher');
     const calls: any[] = [];
+    const save = Promise.withResolvers<void>(),
+      refreshing = Promise.withResolvers<void>(),
+      metadata = Promise.withResolvers<void>();
     await context.addInitScript(() => {
       (window as any).sources = [];
       (window as any).EventSource = class extends EventTarget {
@@ -80,11 +83,16 @@ test('own draft uses the common reader layout and preserves author controls acro
     await context.route('**/api/publishing', async (r) => {
       const body = r.request().postDataJSON();
       calls.push(body);
+      if (body.action === 'save_draft') await save.promise;
       if (body.action === 'retry_publication' || body.action === 'cancel_publication')
         await r.fulfill({ json: {} });
       else if (body.action === 'get_post') {
         const response = await r.fetch(),
           value = await response.json();
+        if (value.revision !== own.published_revision) {
+          refreshing.resolve();
+          await metadata.promise;
+        }
         await r.fulfill({
           json: {
             ...value,
@@ -92,7 +100,7 @@ test('own draft uses the common reader layout and preserves author controls acro
               7: { created_at: 1794009600, updated_at: 1794009601 },
               8: { created_at: 1794009600, updated_at: 1794009601 },
             },
-            draft_differs: false,
+            draft_differs: value.revision !== own.published_revision,
           },
         });
       } else await r.continue();
@@ -240,7 +248,23 @@ test('own draft uses the common reader layout and preserves author controls acro
     await page.locator('#own-body').fill('Current draft body');
     await toggle.click();
     await expect(page.locator('#own-preview .reader-body')).toHaveText('Current draft body');
-    await page.locator('#own-preview').getByRole('link', { name: 'Payload', exact: true }).click();
+    // A save during the press must not move the attachment by hiding the date badge.
+    const dates = page.locator('#own-preview .reader-dates');
+    try {
+      await expect(dates).toContainText('Last published version');
+      await page
+        .locator('#own-preview')
+        .getByRole('link', { name: 'Payload', exact: true })
+        .hover();
+      await page.mouse.down();
+      save.resolve();
+      await refreshing.promise;
+      expect(await dates.textContent()).toContain('Last published version');
+      await page.mouse.up();
+    } finally {
+      save.resolve();
+      metadata.resolve();
+    }
     await expect(page).toHaveURL(new RegExp('/read/8/torrent/' + hash + '$'));
     await expect(heading).toHaveText('payload.txt');
     await expect(publisher).toHaveCount(0);

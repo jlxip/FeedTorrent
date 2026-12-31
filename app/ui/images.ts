@@ -14,8 +14,14 @@ const preferences = (): ImagePreferences =>
 let snapshot: Snapshot | null = null;
 const panels = new Set<ImagePanel>();
 const permissions = new Map<string, { all: boolean; urls: Set<string> }>();
-export function imageState(state: Snapshot | null) {
+type PendingPolicy = (id: string) => 'inherit' | 'always' | 'ask' | undefined;
+let pendingPolicy: PendingPolicy;
+export function imageState(state: Snapshot | null, pending: PendingPolicy) {
   snapshot = state;
+  pendingPolicy = pending;
+}
+// Only panels that survived the snapshot may act on its new permissions.
+export function refreshImages() {
   for (const panel of panels) panel.refresh();
 }
 export const activeImages = () => [...panels].reverse().find((panel) => panel.current());
@@ -42,14 +48,17 @@ export function ownImages(
   revision: number,
   edits: number,
   saved: number,
+  instance?: string,
 ): ImageContext {
   return {
-    page: `own/${id}/${page}/${revision}/${edits}`,
+    page: `own/${instance ?? id}/${page}/${revision}/${edits}`,
     post: id,
     route: location.hash,
     availability: JSON.stringify([revision, edits === saved]),
     attachment: (path) =>
-      edits === saved ? { kind: 'image', context: 'own', id, page, revision, path } : null,
+      edits === saved
+        ? { kind: 'image', context: 'own', id, instance, page, revision, path }
+        : null,
   };
 }
 type Phase = 'blocked' | 'pending' | 'loading' | 'loaded' | 'error';
@@ -115,15 +124,14 @@ export class ImagePanel {
     return p;
   }
   private allowed(row: Row) {
-    const p = preferences(),
-      policy = this.context.post ? p.posts[this.context.post] : undefined;
     const grant = permissions.get(this.context.page);
-    return (
-      grant?.all ||
-      grant?.urls.has(row.target) ||
-      policy === 'always' ||
-      (policy !== 'ask' && p.automatic)
-    );
+    if (grant?.all || grant?.urls.has(row.target)) return true;
+    const p = preferences(),
+      post = this.context.post;
+    if (!post) return p.automatic;
+    const allows = (policy?: string) => policy === 'always' || (policy !== 'ask' && p.automatic);
+    const pending = pendingPolicy(post);
+    return allows(p.posts[post]) && (!pending || allows(pending));
   }
   update(context: ImageContext) {
     this.context = context;

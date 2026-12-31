@@ -412,10 +412,21 @@ export async function publicationFlow({ synchronizationOnly = false } = {}) {
       .catch((e) => String(e));
     throw error;
   } finally {
-    if (reader) await reader.stop();
-    await cleanup(root, app);
-    await Promise.all(nodes.map((n) => new Promise((r) => n.destroy(r))));
-    await writeFile(evidencePath('publication-flow.json'), JSON.stringify(report, null, 2) + '\n');
+    try {
+      await cleanup(root, app, reader);
+    } catch (error) {
+      report.cleanup_error = String(error.stack || error);
+      if (report.status !== 'fail') {
+        report.status = 'fail';
+        throw error;
+      }
+    } finally {
+      await Promise.all(nodes.map((n) => new Promise((r) => n.destroy(r))));
+      await writeFile(
+        evidencePath('publication-flow.json'),
+        JSON.stringify(report, null, 2) + '\n',
+      );
+    }
   }
 }
 if (process.argv[1] === fileURLToPath(import.meta.url))

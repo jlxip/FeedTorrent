@@ -13,6 +13,7 @@ use feedtorrent_bep::{
 use feedtorrent_core::source_preview;
 use feedtorrent_libtorrent::LibtorrentBackend;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -25,107 +26,197 @@ use std::{
 
 #[derive(Clone)]
 pub struct Service {
-    pub(super) isolated: bool,
-    pub(super) bootstrap: String,
-    active: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
-    canceled: Arc<Mutex<BTreeMap<String, Instant>>>,
+    isolated: bool,
+    bootstrap: String,
+    closing: Arc<AtomicBool>,
+    requests: Arc<Mutex<Requests>>,
 }
+
+#[derive(Default)]
+struct Requests {
+    active: BTreeMap<String, Arc<AtomicBool>>,
+    // The client's DELETE may arrive before the corresponding POST.
+    canceled: BTreeMap<String, Instant>,
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Requests {
+    fn expire_cancellations(&mut self) {
+        self.canceled
+            .retain(|_, when| when.elapsed() < Duration::from_secs(30));
+    }
+
+    fn cancel(&mut self, token: String) {
+        if let Some(flag) = self.active.get(&token) {
+            flag.store(true, Ordering::Relaxed);
+        } else if valid_token(&token) {
+            self.expire_cancellations();
+            if self.canceled.len() < 64 {
+                self.canceled.insert(token, Instant::now());
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     token: String,
     uri: String,
 }
+
+// The blocking job owns its slot until it has actually stopped.
+// The HTTP handler can be dropped earlier if the client disconnects.
 pub(super) struct Registration {
     token: String,
-    active: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
+    requests: Arc<Mutex<Requests>>,
     canceled: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
 }
+
+struct CancelOnDisconnect(Arc<AtomicBool>);
+
+impl Drop for CancelOnDisconnect {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Registration {
+    pub(super) fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn cancel_on_disconnect(&self) -> CancelOnDisconnect {
+        CancelOnDisconnect(self.canceled.clone())
+    }
+
+    fn check_canceled(&self) -> Result<()> {
+        if self.closing.load(Ordering::Acquire) || self.canceled.load(Ordering::Relaxed) {
+            bail!("Request canceled");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(&self, deadline: Instant) -> Result<()> {
+        self.check_canceled()?;
+        if Instant::now() >= deadline {
+            bail!("Torrent unavailable or timed out");
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         self.canceled.store(true, Ordering::Relaxed);
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.token);
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.active.remove(&self.token);
         }
     }
 }
-pub(super) struct Probe {
-    pub(super) backend: Option<LibtorrentBackend>,
-    pub(super) dir: ProbeDirectory,
-}
-pub(super) struct ProbeDirectory(pub PathBuf);
-impl Drop for ProbeDirectory {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("Preview cleanup: {error}");
-        }
-    }
-}
+
 impl Service {
-    pub fn new(isolated: bool, bootstrap: String) -> Self {
+    pub fn new(isolated: bool, bootstrap: String, closing: Arc<AtomicBool>) -> Self {
         Self {
             isolated,
             bootstrap,
-            active: Default::default(),
-            canceled: Default::default(),
+            closing,
+            requests: Default::default(),
         }
     }
-    pub(super) fn register(&self, token: &str) -> Result<(Registration, Arc<AtomicBool>)> {
-        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+
+    fn register(&self, token: String) -> Result<Registration> {
+        if self.closing.load(Ordering::Acquire) {
+            bail!("Request canceled");
+        }
+        if !valid_token(&token) {
             bail!("Invalid preview token");
         }
-        let mut active = self
-            .active
+        let mut requests = self
+            .requests
             .lock()
             .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
-        let mut canceled = self
-            .canceled
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
-        canceled.retain(|_, when| when.elapsed() < Duration::from_secs(30));
-        if canceled.remove(token).is_some() {
+        requests.expire_cancellations();
+        if requests.canceled.remove(&token).is_some() {
             bail!("Preview canceled");
         }
-        if active.len() >= 4 || active.contains_key(token) {
+        if requests.active.len() >= 4 || requests.active.contains_key(&token) {
             bail!("Preview is busy");
         }
         let canceled = Arc::new(AtomicBool::new(false));
-        active.insert(token.into(), canceled.clone());
-        Ok((
-            Registration {
-                token: token.into(),
-                active: self.active.clone(),
-                canceled: canceled.clone(),
-            },
+        requests.active.insert(token.clone(), canceled.clone());
+        Ok(Registration {
+            token,
+            requests: self.requests.clone(),
             canceled,
-        ))
+            closing: self.closing.clone(),
+        })
+    }
+
+    pub(super) fn open_probe(&self, root: &std::path::Path, settings: &Settings) -> Result<Probe> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let path = root.join(format!(
+            "feedtorrent-preview-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        std::fs::create_dir(&path)?;
+        let dir = ProbeDirectory(path);
+        let mut backend = LibtorrentBackend::new(
+            dir.0.to_str().context("Invalid preview directory")?,
+            0,
+            &self.bootstrap,
+            self.isolated,
+        )?;
+        backend.configure_webtorrent(
+            &settings.webtorrent_trackers,
+            &settings.webtorrent_stun_server,
+        )?;
+        Ok(Probe { backend, dir })
     }
 }
+
 pub async fn cancel(State(app): State<Arc<App>>, Path(token): Path<String>) -> StatusCode {
-    if let Ok(active) = app.source_preview.active.lock() {
-        if let Some(canceled) = active.get(&token) {
-            canceled.store(true, Ordering::Relaxed);
-        } else if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            if let Ok(mut canceled) = app.source_preview.canceled.lock() {
-                canceled.retain(|_, when| when.elapsed() < Duration::from_secs(30));
-                if canceled.len() < 64 {
-                    canceled.insert(token, Instant::now());
-                }
-            }
-        }
+    if let Ok(mut requests) = app.source_preview.requests.lock() {
+        requests.cancel(token);
     }
     StatusCode::NO_CONTENT
 }
+
+pub(super) async fn blocking(work: impl FnOnce() -> Result<Value> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => api_error(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+pub(super) async fn run(
+    app: Arc<App>,
+    token: String,
+    work: impl FnOnce(&App, &Registration) -> Result<Value> + Send + 'static,
+) -> Response {
+    let registration = match app.source_preview.register(token) {
+        Ok(job) => job,
+        Err(error) => return api_error(StatusCode::TOO_MANY_REQUESTS, error.to_string()),
+    };
+    let _cancel_on_disconnect = registration.cancel_on_disconnect();
+    blocking(move || {
+        registration.check_canceled()?;
+        work(&app, &registration)
+    })
+    .await
+}
+
 pub async fn resolve(State(app): State<Arc<App>>, Json(request): Json<Request>) -> Response {
     if request.uri.len() > 16384 {
         return api_error(StatusCode::BAD_REQUEST, "Magnet exceeds limit");
     }
-    let (registration, canceled) = match app.source_preview.register(&request.token) {
-        Ok(v) => v,
-        Err(e) => return api_error(StatusCode::TOO_MANY_REQUESTS, e.to_string()),
-    };
-    let result = tokio::task::spawn_blocking(move || {
-        let _registration = registration;
+    run(app, request.token, move |app, job| {
         let uri = if let Ok(key) = bep46::parse_magnet(&request.uri) {
             bep46::format_magnet(&key)
         } else {
@@ -134,34 +225,44 @@ pub async fn resolve(State(app): State<Arc<App>>, Json(request): Json<Request>) 
         let value = if let Some(cached) = app.post_read.cached_source(&uri) {
             cached
         } else {
-            let value = probe(&app, uri, canceled)?;
+            let value = probe(app, uri, job)?;
             app.post_read.remember_title(value.clone())?;
             value
         };
-        Ok::<_, anyhow::Error>((!value.name.trim().is_empty()).then_some(value.name))
+        let title = (!value.name.trim().is_empty()).then_some(value.name);
+        Ok(json!({"title":title}))
     })
-    .await;
-    match result {
-        Ok(Ok(title)) => Json(serde_json::json!({"title":title})).into_response(),
-        Ok(Err(error)) => api_error(StatusCode::BAD_REQUEST, error.to_string()),
-        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    .await
+}
+
+pub(super) struct Probe {
+    // Drop the backend before its files, including on early return.
+    pub(super) backend: LibtorrentBackend,
+    pub(super) dir: ProbeDirectory,
+}
+
+pub(super) struct ProbeDirectory(pub PathBuf);
+
+impl Drop for ProbeDirectory {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("Preview cleanup: {error}");
+        }
     }
 }
-fn probe(app: &App, uri: String, canceled: Arc<AtomicBool>) -> Result<Verified> {
+
+fn probe(app: &App, uri: String, job: &Registration) -> Result<Verified> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let check = || check_probe(&canceled, deadline);
+    let check = || job.check(deadline);
     let settings = app.view.borrow().settings.clone();
     let create = || {
-        Probe::new(
-            &std::env::temp_dir(),
-            app.source_preview.isolated,
-            &app.source_preview.bootstrap,
-            &settings,
-        )
+        check()?;
+        app.source_preview
+            .open_probe(&std::env::temp_dir(), &settings)
     };
     let mut probe = None;
     let record = if bep46::parse_magnet(&uri).is_ok() {
-        let backend = probe.insert(create()?).backend.as_mut().unwrap();
+        let backend = &mut probe.insert(create()?).backend;
         resolve_record(backend, &uri, &check, deadline)?
     } else {
         None
@@ -189,16 +290,6 @@ fn probe(app: &App, uri: String, canceled: Arc<AtomicBool>) -> Result<Verified> 
     })
 }
 
-pub(super) fn check_probe(canceled: &AtomicBool, deadline: Instant) -> Result<()> {
-    if canceled.load(Ordering::Relaxed) {
-        bail!("Request canceled");
-    }
-    if Instant::now() >= deadline {
-        bail!("Torrent unavailable or timed out");
-    }
-    Ok(())
-}
-
 impl Probe {
     pub(super) fn fetch_metadata(
         &mut self,
@@ -206,7 +297,8 @@ impl Probe {
         uri: &str,
         check: &impl Fn() -> Result<()>,
     ) -> Result<Vec<u8>> {
-        let backend = self.backend.as_mut().unwrap();
+        check()?;
+        let backend = &mut self.backend;
         backend.stage(AddTransfer {
             id,
             source: TorrentSource::Magnet(uri),
@@ -230,36 +322,6 @@ impl Probe {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-    }
-
-    pub(super) fn new(
-        root: &std::path::Path,
-        isolated: bool,
-        bootstrap: &str,
-        settings: &Settings,
-    ) -> Result<Self> {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let dir = root.join(format!(
-            "feedtorrent-preview-{}",
-            feedtorrent_posts::hex(&random)
-        ));
-        std::fs::create_dir(&dir)?;
-        let mut probe = Probe {
-            backend: None,
-            dir: ProbeDirectory(dir),
-        };
-        probe.backend = Some(LibtorrentBackend::new(
-            probe.dir.0.to_str().context("Invalid preview directory")?,
-            0,
-            bootstrap,
-            isolated,
-        )?);
-        probe.backend.as_mut().unwrap().configure_webtorrent(
-            &settings.webtorrent_trackers,
-            &settings.webtorrent_stun_server,
-        )?;
-        Ok(probe)
     }
 }
 
@@ -304,4 +366,30 @@ pub(super) fn resolve_record(
     } else {
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_disconnect_cancels_only_its_original_worker() {
+        let service = Service::new(true, String::new(), Default::default());
+        let token = "01".repeat(16);
+        let first = service.register(token.clone()).unwrap();
+        let connection = first.cancel_on_disconnect();
+        drop(first);
+
+        let next = service.register(token.clone()).unwrap();
+        drop(connection);
+        next.check_canceled().unwrap();
+
+        // Dropping the new connection signals the worker, but cannot free
+        // the slot until the worker has finished using its files.
+        drop(next.cancel_on_disconnect());
+        assert!(next.check_canceled().is_err());
+        assert!(service.register(token.clone()).is_err());
+        drop(next);
+        assert!(service.register(token).is_ok());
+    }
 }

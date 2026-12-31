@@ -71,8 +71,11 @@ export class Network {
     if (
       !previous ||
       fields.some((key) => JSON.stringify(previous[key]) !== JSON.stringify(current[key]))
-    )
+    ) {
       this.reset();
+      return true;
+    }
+    return false;
   }
 
   reset() {
@@ -82,11 +85,18 @@ export class Network {
     for (const controller of this.controllers) controller.abort();
   }
 
-  httpProviders() {
+  httpProviders({ publishing = false } = {}) {
+    const request = async (url, init, signal) => {
+      const response = await this.request(url, init, signal);
+      // A gateway report defers a PUT but is not signed evidence of a fork.
+      if (publishing && response.status === 409)
+        throw Object.assign(Error('Conflicting DHT records'), { conflict: true });
+      return response;
+    };
     return (this.settings().browser_gateways || []).map((base) => ({
       id: base,
       read: async ({ key, salt }, { signal }) => {
-        const response = await this.request(
+        const response = await request(
           `${base}/dht/mutable/${hex(key)}?salt=${hex(salt)}`,
           {},
           signal,
@@ -96,7 +106,7 @@ export class Network {
         return publicRecord(response.body);
       },
       put: async (record, { signal }) => {
-        const response = await this.request(
+        const response = await request(
           `${base}/dht/mutable/${hex(record.key)}?salt=${hex(record.salt)}`,
           {
             method: 'PUT',
@@ -133,43 +143,72 @@ export class Network {
   }
 
   async resolve(
-    { key, salt, magnet },
+    { key, salt, magnet, publication = false, recovery = false },
     signal,
     {
       onRecord,
+      onConflict,
       exclude = new Set(),
       only,
       one = false,
       waitForProvider = true,
       prepareCatalog = false,
+      subscription,
     } = {},
   ) {
     const identity = { key: unhex(key), salt: unhex(salt) };
     let found = null,
       available = false,
       failure,
-      conflict;
+      conflict,
+      fork;
+    // An empty reply from another source cannot complete a provisional
+    // bridge record. Equal sequences with different values conflict below.
+    const author = publication || recovery;
+    const completed = author ? new Set() : null;
     let selection = Promise.resolve();
     const allowed = (provider) => !exclude.has(provider.id) && (!only || only.has(provider.id));
     const accept = async (record) => {
       if (hex(record.key) !== key || hex(record.salt) !== salt)
         throw Error('DHT source returned a different identity');
-      await this.storage.wasm({ op: 'verify', record, magnet });
+      const known = await this.storage.wasm({
+        op: subscription || author ? 'verify_mutable' : 'verify',
+        record,
+        magnet,
+      });
       selection = selection
         .then(async () => {
-          if (conflict || signal.aborted) return;
+          // A conflict still rejects the lookup. Keep later, higher signed
+          // observations for the subscriber and the author.
+          if (!author && !subscription?.compare && (signal.aborted || (conflict && !subscription)))
+            return;
           const previous = found;
-          try {
-            found = await this.storage.wasm({
-              op: 'select_record',
-              current: found,
-              incoming: record,
-            });
-          } catch (error) {
-            conflict = Object.assign(error, { conflict: true });
+          // Both inputs have already passed signature verification in WASM.
+          // Compare their exact sequence and bytes without another storage RPC.
+          const disputed = (current) =>
+            current &&
+            BigInt(current.sequence) === BigInt(record.sequence) &&
+            (current.value.length !== record.value.length ||
+              current.value.some((byte, index) => byte !== record.value[index]));
+          const retainFork = (current) => {
+            if (!fork || BigInt(record.sequence) > BigInt(fork[0].sequence))
+              fork = [current, record];
+            conflict = Object.assign(Error('Conflicting DHT records'), { conflict: true });
+            subscription?.compare?.(previous ?? record, fork);
+            onConflict?.(fork);
+          };
+          if ((author || subscription?.compare) && disputed(known)) retainFork(known);
+          if (disputed(previous)) {
+            retainFork(previous);
             return;
           }
-          if (!previous || found.sequence !== previous.sequence) await onRecord?.(found);
+          if (!found || BigInt(record.sequence) > BigInt(found.sequence)) found = record;
+          // An interactive read can start immediately. For an author,
+          // a provisional reply may block a PUT but cannot choose an edition.
+          if (!previous || found.sequence !== previous.sequence) {
+            if (subscription?.compare) subscription.compare(found, fork);
+            else if (!subscription?.renewal) await onRecord?.(found);
+          }
         })
         .catch((error) => {
           failure = error;
@@ -179,29 +218,40 @@ export class Network {
     const get = async (provider) => {
       let provisional = Promise.resolve();
       try {
+        if (subscription && !(await subscription.current())) return;
+        signal.throwIfAborted();
         const record = await provider.read(identity, {
           signal,
-          onRecord: onRecord
-            ? (record) => {
-                provisional = provisional
-                  .then(() => accept(record))
-                  .catch((error) => {
-                    failure = error;
-                  });
-              }
-            : undefined,
+          onRecord:
+            onRecord || author
+              ? (record) => {
+                  provisional = provisional
+                    .then(() => accept(record))
+                    .catch((error) => {
+                      failure = error;
+                    });
+                }
+              : undefined,
         });
         await provisional;
-        if (record) await accept(record);
+        if (record) {
+          await accept(record);
+          completed?.add(String(record.sequence));
+        }
         available = true;
       } catch (error) {
         await provisional;
-        if (error.conflict) conflict = error;
+        if (error.conflict) {
+          conflict = error;
+          onConflict?.();
+        }
         failure = error;
       }
     };
     if (this.manual()) {
-      const providers = this.httpProviders().filter(allowed);
+      const providers = this.httpProviders({
+        publishing: publication || subscription?.renewal,
+      }).filter(allowed);
       if (!providers.length) throw networkError('No matching DHT gateway configured');
       await Promise.all((one ? providers.slice(0, 1) : providers).map(get));
     } else {
@@ -235,16 +285,37 @@ export class Network {
         }
       });
     }
+    // A reply disputing the local download is no more usable than a
+    // fork between two providers. Only a higher observation survives.
+    const observation =
+      fork && found && BigInt(found.sequence) <= BigInt(fork[0].sequence) ? null : found;
+    if ((subscription?.renewal || subscription?.compare) && observation)
+      await onRecord?.(observation);
+    // A later maximum cannot erase two authenticated, conflicting values.
+    if ((author || subscription?.compare) && conflict && fork) conflict.fork = fork;
+    // A settings change ends this lookup, not the lifetime of a verified
+    // signature. The generation's abort reason is shared by other posts.
+    if (signal.aborted && (author || subscription?.compare) && (observation || fork)) {
+      const error = conflict || networkError(signal.reason?.message || 'DHT access changed');
+      if (observation) error.external = observation;
+      throw error;
+    }
     signal.throwIfAborted();
-    if (conflict) throw conflict;
-    if (!available) throw failure || networkError('DHT sources unavailable');
+    const provisional = completed && observation && !completed.has(String(observation.sequence));
+    if (conflict || provisional || (!available && !(subscription?.renewal && found))) {
+      // A signed observation survives a disconnected bridge. It cannot
+      // turn a failed lookup into permission to publish or confirm a PUT.
+      const error = conflict || failure || networkError('DHT sources unavailable');
+      if (author && observation) error.external = observation;
+      throw error;
+    }
     return found;
   }
 
   async put(record, magnet, options = {}) {
     const signal = this.signal(options.signal);
     const manual = this.manual();
-    const gateways = manual ? this.httpProviders() : [];
+    const gateways = manual ? this.httpProviders({ publishing: true }) : [];
     const verified = await this.storage.wasm({ op: 'verify', record, magnet });
     const expected = await this.storage.wasm({
       op: 'identity',
@@ -261,8 +332,16 @@ export class Network {
         );
       for (const provider of eligible) {
         signal.throwIfAborted();
-        await options.beforeSend?.(provider.id);
-        signal.throwIfAborted();
+        const discard = await options.beforeSend?.(provider.id);
+        try {
+          signal.throwIfAborted();
+          // Keep the last local check and the provider call in one turn.
+          options.assertCanSend?.();
+        } catch (error) {
+          // Only a local veto proves the write never reached this provider.
+          await discard?.();
+          throw error;
+        }
         try {
           const result = await provider.put(
             {
@@ -277,6 +356,7 @@ export class Network {
           if (result.target !== expected.id) throw Error('DHT acknowledgement identity mismatch');
           if (!Number.isSafeInteger(result.acknowledged_nodes) || result.acknowledged_nodes < 1)
             throw networkError('No DHT nodes acknowledged publication');
+          if (result.acknowledged_nodes > 0xffffffff) throw Error('Invalid DHT acknowledgement');
           return {
             ...result,
             sequence: verified.sequence,

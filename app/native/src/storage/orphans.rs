@@ -2,9 +2,26 @@ use crate::*;
 use feedtorrent_libtorrent::TorrentDescription;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_METAINFO: u64 = 8 * 1024 * 1024;
-const SIDECARS: [&str; 5] = ["source", "info", "resume", "external", "transfer.json"];
+pub(crate) const SIDECARS: [&str; 5] = ["source", "info", "resume", "external", "transfer.json"];
+
+// Even when the payload is gone, its original references or resume
+// data may still belong to an earlier transfer. Rollback must not
+// remove anything that predates this installation.
+pub(crate) fn require_vacant(target: &Path) -> Result<()> {
+    for path in
+        std::iter::once(target.to_owned()).chain(SIDECARS.map(|ext| target.with_extension(ext)))
+    {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+            Ok(_) => bail!("Torrent destination exists; files preserved"),
+        }
+    }
+    Ok(())
+}
 
 struct Folder<'a> {
     path: &'a Path,
@@ -20,6 +37,9 @@ struct LocalSource {
 
 #[derive(Default)]
 struct Inventory {
+    original_names: bool,
+    files: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
     bytes: u64,
     name: String,
 }
@@ -164,23 +184,33 @@ impl<'a> Folder<'a> {
     }
 
     fn inventory(&self, desc: Option<&TorrentDescription>) -> Result<Inventory> {
+        let mut inventory = Inventory::default();
         let mut expected = BTreeMap::new();
         let mut directories = BTreeSet::new();
         if let Some(d) = desc {
+            let external = if self.exists("external")? {
+                publishing::files::external(self.path)?
+            } else {
+                BTreeMap::new()
+            };
+            let names = publishing::files::PayloadNames::stored(self.path, d, &external)?;
+            inventory.original_names = names == publishing::files::PayloadNames::Original;
             for file in &d.files {
-                platform_fs::validate_member(Path::new(&file.name))?;
-                let path = self.path.join(&file.name);
+                let name = names.member(file);
+                platform_fs::validate_member(Path::new(name))?;
+                let path = self.path.join(name);
                 if !path.starts_with(self.path) {
                     bail!("Invalid torrent member path")
                 }
                 for parent in path.ancestors().skip(1).take_while(|p| *p != self.path) {
                     directories.insert(parent.to_owned());
                 }
-                expected.insert(path, file.length);
+                if !external.contains_key(&file.name) {
+                    expected.insert(path, file.length);
+                }
             }
             expected.insert(self.path.join(format!(".{}.parts", self.id)), u64::MAX);
         }
-        let mut inventory = Inventory::default();
         let mut pending = vec![self.path.to_owned()];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(&dir)? {
@@ -197,6 +227,7 @@ impl<'a> Folder<'a> {
                     if desc.is_some() && !directories.contains(&path) {
                         bail!("Unexpected folder in torrent: {}", path.display())
                     }
+                    inventory.directories.push(path.clone());
                     pending.push(path);
                 } else {
                     if !meta.is_file() || !platform_fs::single_link(&path, &meta)? {
@@ -206,7 +237,37 @@ impl<'a> Folder<'a> {
                         bail!("Unexpected file in torrent: {}", path.display())
                     }
                     inventory.bytes = inventory.bytes.saturating_add(meta.len());
+                    inventory.files.push(path);
                 }
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn originals(&self, desc: TorrentDescription) -> Result<Option<Originals>> {
+        if !desc.files.iter().any(|f| f.name != f.disk_name())
+            || !self.inventory(Some(&desc))?.original_names
+        {
+            return Ok(None);
+        }
+        self.external(&desc)?;
+        let snapshot = VerifiedPayload::snapshot(self.path, &desc, None)?;
+        Ok(Some(Originals { snapshot, desc }))
+    }
+
+    fn recheck(
+        &self,
+        desc: &TorrentDescription,
+        verified: Option<&VerifiedPayload>,
+    ) -> Result<Inventory> {
+        let inventory = self.inventory(Some(desc))?;
+        if inventory.original_names != verified.is_some() {
+            bail!("Torrent destination changed; retry")
+        }
+        if let Some(saved) = verified {
+            self.external(desc)?;
+            if *saved != VerifiedPayload::snapshot(self.path, desc, None)? {
+                bail!("Torrent destination changed; retry")
             }
         }
         Ok(inventory)
@@ -219,11 +280,11 @@ impl<'a> Folder<'a> {
                 bail!("Empty external source mapping")
             }
             for (name, original) in mapping {
-                let file = desc
-                    .files
-                    .iter()
-                    .find(|f| f.name == name)
-                    .context("Unknown external source")?;
+                let mut matching = desc.files.iter().filter(|f| f.name == name);
+                let file = matching.next().context("Unknown external source")?;
+                if matching.next().is_some() {
+                    bail!("Ambiguous external source")
+                }
                 let path = creation::source_path(&original)?;
                 let meta = fs::metadata(&path)?;
                 if path.starts_with(self.path) || !meta.is_file() || meta.len() != file.length {
@@ -270,10 +331,18 @@ impl<'a> Folder<'a> {
         Ok(())
     }
 
-    fn delete(&self) -> Result<()> {
+    fn delete(&self, inventory: Inventory) -> Result<()> {
+        // Remove only members we inventoried. A concurrent addition must
+        // survive even if it arrives after the last directory scan.
         if self.path.try_exists()? {
             check_directory(self.path)?;
-            fs::remove_dir_all(self.path).context("Cannot delete downloaded files")?;
+            for file in inventory.files {
+                fs::remove_file(file).context("Cannot delete downloaded file")?;
+            }
+            for dir in inventory.directories.into_iter().rev() {
+                fs::remove_dir(dir).context("Cannot delete downloaded folder")?;
+            }
+            fs::remove_dir(self.path).context("Cannot delete downloaded files")?;
         }
         for suffix in SIDECARS {
             if self.exists(suffix)? {
@@ -285,12 +354,240 @@ impl<'a> Folder<'a> {
     }
 }
 
+// Verify bytes on a worker. Before adoption or deletion the engine checks the
+// destination, mapping, file identities, sizes and timestamps again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedPayload {
+    path: PathBuf,
+    files: Vec<(PathBuf, (u64, u64), std::time::SystemTime)>,
+}
+
+impl VerifiedPayload {
+    fn snapshot(path: &Path, desc: &TorrentDescription, external: Option<&str>) -> Result<Self> {
+        let folder = Folder::new(path, &desc.id)?;
+        folder.managed()?;
+        let mapping = publishing::files::external(path)?;
+        // Equal contents do not grant permission to keep a different
+        // original in use, or turn a requested copy into a reference.
+        if let Some(external) = external {
+            if mapping != publishing::files::parse_external(external)? {
+                bail!("The existing torrent uses different source paths or copy settings")
+            }
+        }
+        let names = publishing::files::PayloadNames::stored(path, desc, &mapping)?;
+        let mut files = Vec::with_capacity(desc.files.len());
+        for file in &desc.files {
+            let name = names.member(file);
+            platform_fs::validate_member(Path::new(name))?;
+            let source = mapping
+                .get(&file.name)
+                .cloned()
+                .unwrap_or_else(|| path.join(name));
+            let original = creation::source_path(&source)?;
+            let meta = fs::metadata(&original)?;
+            if !meta.is_file() || meta.len() != file.length {
+                bail!("Existing torrent file is incomplete: {}", source.display())
+            }
+            files.push((
+                source,
+                platform_fs::path_identity(&original, &meta)?,
+                meta.modified()?,
+            ));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            files,
+        })
+    }
+
+    pub(crate) fn check(
+        dir: &Path,
+        prepared: &creation::Prepared,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        let id = &prepared.id;
+        let path = storage::root_for(dir, id)?.join(id);
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        if storage::location::read_registry(dir)?
+            .records
+            .iter()
+            .any(|r| r.id == *id)
+        {
+            bail!("This torrent is already in Library; existing files preserved")
+        }
+        Self::verify(&path, prepared, cancel)
+            .map(Some)
+            .context("Cannot reuse the existing torrent. Files and draft preserved")
+    }
+
+    fn verify(path: &Path, prepared: &creation::Prepared, cancel: &AtomicBool) -> Result<Self> {
+        let desc = describe(&prepared.id, &prepared.metainfo)?;
+        let saved = Self::snapshot(path, &desc, Some(&prepared.external))?;
+        saved.verify_contents(&desc, &prepared.metainfo, cancel)?;
+        Ok(saved)
+    }
+
+    fn verify_contents(
+        &self,
+        desc: &TorrentDescription,
+        data: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let inputs = desc
+            .files
+            .iter()
+            .zip(&self.files)
+            .map(|(f, (p, ..))| {
+                Ok(feedtorrent_libtorrent::creation::Input {
+                    name: f.name.clone(),
+                    source: p.to_str().context("Non-UTF-8 payload path")?.into(),
+                    length: f.length,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        publishing::files::verify_payload(data, inputs, desc.total, Some(cancel))
+    }
+
+    pub(crate) fn recheck(self, path: &Path, data: &[u8], external: &str) -> Result<()> {
+        let desc = LibtorrentBackend::describe_torrent(data)?;
+        if self != Self::snapshot(path, &desc, Some(external))? {
+            bail!("Torrent destination changed; retry")
+        }
+        Ok(())
+    }
+}
+
+// An old publisher could leave a complete set of files under names that
+// now look like unrelated extras. Verify the entire set before adopting it
+// from Storage or giving cleanup permission to delete those names.
+#[derive(Debug)]
+struct Originals {
+    snapshot: VerifiedPayload,
+    desc: TorrentDescription,
+}
+
+impl Originals {
+    fn verify(self, cancel: &AtomicBool) -> Result<VerifiedPayload> {
+        let data = [b"d4:info".as_slice(), &self.desc.info, b"e"].concat();
+        self.snapshot
+            .verify_contents(&self.desc, &data, cancel)
+            .context("Unexpected file in torrent: original contents differ")?;
+        Ok(self.snapshot)
+    }
+}
+
+// The actor keeps ownership of the request and its reply. No reservation,
+// manifest write or handle removal may precede successful verification.
+pub(crate) struct PendingCheck {
+    path: PathBuf,
+    job: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<Result<VerifiedPayload>>>,
+}
+
+impl PendingCheck {
+    fn start(job: Option<u64>, work: Originals) -> Result<Self> {
+        let path = work.snapshot.path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let worker = std::thread::Builder::new().spawn(move || work.verify(&flag))?;
+        Ok(Self {
+            job,
+            path,
+            cancel,
+            worker: Some(worker),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn finished(&self) -> bool {
+        self.worker.as_ref().unwrap().is_finished()
+    }
+
+    fn finish(mut self) -> Result<VerifiedPayload> {
+        self.worker
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| anyhow!("Payload check stopped"))?
+    }
+}
+
+impl Drop for PendingCheck {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancel();
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Requests(Vec<(Job, PendingCheck)>);
+
+impl Requests {
+    pub(crate) fn ready(&mut self, closing: bool) -> Option<Job> {
+        // Keep canceled workers in their slots until it is safe to join.
+        for (job, check) in &self.0 {
+            if closing || job.reply.is_closed() {
+                check.cancel();
+            }
+        }
+        if closing {
+            self.0.clear();
+            return None;
+        }
+        let pos = self.0.iter().position(|(_, check)| check.finished())?;
+        let (mut job, check) = self.0.swap_remove(pos);
+        if job.reply.is_closed() {
+            return None;
+        }
+        match check.finish() {
+            Ok(verified) => {
+                job.verified = Some(verified);
+                Some(job)
+            }
+            Err(error) => {
+                let _ = job.reply.send(Err(error));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, engine: &mut Engine, job: Job, closing: bool) -> Option<Job> {
+        if job.verified.is_some() {
+            return Some(job);
+        }
+        let work = match engine.inspect_payload(&job.command) {
+            Ok(None) => return Some(job),
+            Ok(Some(work)) => work,
+            Err(error) => {
+                let _ = job.reply.send(Err(error));
+                return None;
+            }
+        };
+        // A closed reply reports service unavailability, not a bad request.
+        if !closing && self.0.len() < JOB_CAPACITY && !job.reply.is_closed() {
+            if let Ok(check) = PendingCheck::start(None, work) {
+                self.0.push((job, check));
+            }
+        }
+        None
+    }
+}
+
 pub(crate) fn prepare(
     native: &LibtorrentBackend,
     id: &str,
     path: &Path,
     bytes: &mut Vec<u8>,
     magnet: &mut bool,
+    mode: lifecycle::SourceMode<'_>,
 ) -> Result<Option<Arc<[u8]>>> {
     let folder = Folder::new(path, id)?;
     folder.managed()?;
@@ -305,7 +602,13 @@ pub(crate) fn prepare(
         _ if !*magnet => (Some(describe(id, bytes)?), None),
         _ => (None, None),
     };
-    let inventory = folder.inventory(description.as_ref())?;
+    let inventory = match (description.as_ref(), mode) {
+        (Some(desc), lifecycle::SourceMode::Download(proof)) => folder.recheck(desc, proof)?,
+        (None, lifecycle::SourceMode::Download(Some(_))) => {
+            bail!("Torrent destination changed; retry")
+        }
+        _ => folder.inventory(description.as_ref())?,
+    };
     if let Some(desc) = description {
         folder.external(&desc)?;
     } else if folder.exists("external")? || !inventory.name.is_empty() {
@@ -314,27 +617,84 @@ pub(crate) fn prepare(
     Ok(metainfo)
 }
 
-pub(crate) fn purge(native: &LibtorrentBackend, store: &Store, record: &Record) -> Result<()> {
+pub(crate) fn cancel_purge(pending: &mut Option<PendingCheck>) {
+    if let Some(check) = pending {
+        check.cancel();
+        if check.finished() {
+            *pending = None;
+        }
+    }
+}
+
+// A registered transfer already has a durable cleanup job. Keep its handle
+// attached until the check finishes and retention still permits deletion.
+pub(crate) fn check_purge(
+    native: &LibtorrentBackend,
+    job: u64,
+    record: &Record,
+    pending: &mut Option<PendingCheck>,
+) -> Result<std::task::Poll<Option<VerifiedPayload>>> {
+    use std::task::Poll;
+    if let Some(check) = pending.as_ref() {
+        let current = check.job == Some(job)
+            && check.path == record.path
+            && !check.cancel.load(Ordering::Acquire);
+        if !current {
+            check.cancel();
+        }
+        if !check.finished() {
+            return Ok(Poll::Pending);
+        }
+        let check = pending.take().unwrap();
+        if current {
+            return Ok(Poll::Ready(Some(check.finish()?)));
+        }
+    }
+    if record.magnet || !record.path.try_exists()? {
+        return Ok(Poll::Ready(None));
+    }
+    let folder = Folder::new(&record.path, &record.id)?;
+    if let Some(source) = folder.source(native)? {
+        if let Some(work) = folder.originals(source.description)? {
+            *pending = Some(PendingCheck::start(Some(job), work)?);
+            return Ok(Poll::Pending);
+        }
+    }
+    Ok(Poll::Ready(None))
+}
+
+pub(crate) fn purge(
+    native: &LibtorrentBackend,
+    store: &Store,
+    record: &Record,
+    verified: Option<VerifiedPayload>,
+) -> Result<()> {
     let folder = Folder {
         path: &record.path,
         id: &record.id,
     };
     check_directory(record.path.parent().context("Missing torrent root")?)?;
-    match fs::symlink_metadata(&record.path) {
+    let inventory = match fs::symlink_metadata(&record.path) {
         Ok(_) => {
             check_directory(&record.path)?;
             folder.managed()?;
-            let source = folder.source(native)?;
-            let inventory = folder.inventory(source.as_ref().map(|s| &s.description))?;
-            if source.is_none() && !inventory.name.is_empty() {
-                bail!("Cannot identify torrent files; files preserved")
+            if let Some(source) = folder.source(native)? {
+                folder.recheck(&source.description, verified.as_ref())?
+            } else {
+                let inventory = folder.inventory(None)?;
+                if verified.is_some() || !inventory.name.is_empty() {
+                    bail!("Cannot identify torrent files; files preserved")
+                }
+                inventory
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && verified.is_none() => {
+            Inventory::default()
+        }
         Err(e) => return Err(e.into()),
-    }
+    };
     folder.check_delete(store)?;
-    folder.delete()
+    folder.delete(inventory)
 }
 
 impl Engine {
@@ -463,7 +823,60 @@ impl Engine {
         Ok(Value::Array(rows))
     }
 
-    pub(crate) fn recover_orphan(&mut self, id: &str, data: Option<Vec<u8>>) -> Result<Value> {
+    fn inspect_payload(&mut self, command: &Command) -> Result<Option<Originals>> {
+        let (path, id, data) = match command {
+            Command::StorageRecover { id, data } => {
+                (self.orphan_path(id)?, id.clone(), data.as_deref())
+            }
+            Command::StorageDelete { id } => (self.orphan_path(id)?, id.clone(), None),
+            Command::AddTorrent { data, .. } => {
+                let id = self.native.inspect(TorrentSource::Torrent(data))?;
+                let Some(path) = self.existing_payload(&id)? else {
+                    return Ok(None);
+                };
+                (path, id, Some(data.as_slice()))
+            }
+            Command::AddMagnet { uri, .. } => {
+                let id = self
+                    .native
+                    .inspect(TorrentSource::Magnet(&normalize_magnet_input(uri)?))?;
+                let Some(path) = self.existing_payload(&id)? else {
+                    return Ok(None);
+                };
+                (path, id, None)
+            }
+            _ => return Ok(None),
+        };
+        let folder = Folder::new(&path, &id)?;
+        let desc = if let Some(bytes) = data {
+            describe(&id, bytes)?
+        } else if let Some(local) = folder.source(&self.native)? {
+            local.description
+        } else {
+            return Ok(None);
+        };
+        folder.originals(desc)
+    }
+
+    fn existing_payload(&mut self, id: &str) -> Result<Option<PathBuf>> {
+        if self.store.records.iter().any(|r| r.id == id) && !self.failures.contains_key(id) {
+            return Ok(None);
+        }
+        let root = super::root_for(&self.dir, id)?;
+        let path = root.join(id);
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        self.locks.acquire(&root)?;
+        Ok(Some(path))
+    }
+
+    pub(crate) fn recover_orphan(
+        &mut self,
+        id: &str,
+        data: Option<Vec<u8>>,
+        verified: Option<&VerifiedPayload>,
+    ) -> Result<Value> {
         let path = self.orphan_path(id)?;
         let (bytes, magnet) = if let Some(bytes) = data {
             describe(id, &bytes)?;
@@ -474,7 +887,13 @@ impl Engine {
                 .context("Missing metadata. Select the original .torrent")?;
             (local.bytes, local.magnet)
         };
-        self.reserve_source(bytes, magnet, None, "content", false, false)?;
+        self.reserve_source(
+            bytes,
+            magnet,
+            None,
+            "content",
+            lifecycle::SourceMode::Download(verified),
+        )?;
         Ok(json!({"ok": true, "id": id}))
     }
 
@@ -483,10 +902,13 @@ impl Engine {
         Ok(json!({"ok": true}))
     }
 
-    pub(crate) fn delete_orphan(&mut self, id: &str) -> Result<Value> {
+    pub(crate) fn delete_orphan(
+        &mut self,
+        id: &str,
+        verified: Option<&VerifiedPayload>,
+    ) -> Result<Value> {
         self.orphan_path(id)?;
-        self.sync_retention()?;
-        self.scan_retention_catalogs()?;
+        self.prepare_removal(&feedtorrent_core::retention::Target::Nothing)?;
         let path = self.orphan_path(id)?;
         let folder = Folder::new(&path, id)?;
         if !folder.managed()? || !self.orphan_removable(id) {
@@ -496,9 +918,9 @@ impl Engine {
             .source(&self.native)?
             .context("Missing metadata; files preserved")?;
         folder.external(&local.description)?;
+        let inventory = folder.recheck(&local.description, verified)?;
         folder.check_delete(&self.store)?;
-        folder.inventory(Some(&local.description))?;
-        folder.delete()?;
+        folder.delete(inventory)?;
         if self.store.layout.detached.remove(id).is_some() {
             self.persist_registry()?;
         }
@@ -603,6 +1025,17 @@ mod tests {
     }
 
     #[test]
+    fn deletion_does_not_remove_files_created_after_inventory() {
+        let f = Fixture::new();
+        let folder = f.folder();
+        let inventory = folder.inventory(Some(&f.desc)).unwrap();
+        let extra = f.path.join("notes");
+        fs::write(&extra, b"preserve").unwrap();
+        assert!(folder.delete(inventory).is_err());
+        assert_eq!(fs::read(&extra).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn external_original_is_not_part_of_the_deletion() {
         let f = Fixture::new();
         let folder = f.folder();
@@ -614,7 +1047,11 @@ mod tests {
         )
         .unwrap();
         folder.external(&f.desc).unwrap();
-        folder.delete().unwrap();
+        fs::write(f.path.join("x"), b"y").unwrap();
+        assert!(folder.inventory(Some(&f.desc)).is_err());
+        fs::remove_file(f.path.join("x")).unwrap();
+        let inventory = folder.inventory(Some(&f.desc)).unwrap();
+        folder.delete(inventory).unwrap();
         assert_eq!(fs::read(original).unwrap(), b"x");
         assert!(!f.path.exists());
         assert!(!folder.sidecar("external").exists());

@@ -1,4 +1,4 @@
-use crate::{application::State, creation, organization, publishing, settings::Settings};
+use crate::{application::State, creation, publishing, settings::Settings};
 use anyhow::{bail, Context, Result};
 use feedtorrent_posts::PostManager;
 use serde_json::{json, Value};
@@ -266,7 +266,7 @@ pub fn web_legacy(value: &Value, now: u64) -> Result<State> {
         PostManager::new()
     };
     let inputs = organization_inputs(
-        &manager.views(),
+        manager.subscriptions(),
         &publishing::view(&result.library, String::new()),
         now.saturating_mul(1000),
     );
@@ -302,33 +302,4 @@ pub fn publishing_record_root(magnet: &str, record: &Value) -> Result<String> {
     let pointer = feedtorrent_bep::bep46::TorrentPointer::from_record(&key, record.verify(&key)?)?;
     Ok(feedtorrent_posts::hex(&pointer.infohash()))
 }
-pub fn organization_inputs(
-    posts: &[feedtorrent_posts::PostView],
-    publication: &publishing::View,
-    now_us: u64,
-) -> Vec<organization::Input> {
-    let mut input = posts
-        .iter()
-        .filter(|f| {
-            publication.profile_magnet.as_deref() != Some(&f.magnet)
-                && !publication.posts.iter().any(|p| p.id == f.id)
-        })
-        .map(|f| organization::Input {
-            key: format!("followed:{}", f.id),
-            stamp: f.head.clone().unwrap_or_default(),
-            changed_at: now_us,
-        })
-        .collect::<Vec<_>>();
-    input.extend(
-        publication
-            .posts
-            .iter()
-            .filter(|f| publication.profile_magnet.as_deref() != Some(&f.magnet))
-            .map(|f| organization::Input {
-                key: format!("own:{}", f.id),
-                stamp: format!("{}:{}", f.revision, f.changed_at_us),
-                changed_at: f.changed_at_us,
-            }),
-    );
-    input
-}
+pub use crate::organization::inputs as organization_inputs;

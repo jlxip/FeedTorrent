@@ -9,6 +9,7 @@ import {
   rm,
   stat,
   readdir,
+  rename,
   utimes,
 } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
@@ -103,7 +104,7 @@ try {
   await copyFile('dev/scripts/test-ports.mjs', join(project, 'dev/scripts/test-ports-real.mjs'));
   await writeFile(
     join(project, 'dev/scripts/test-ports.mjs'),
-    `import{appendFileSync}from"node:fs";import{needsPorts}from"./test-ports-real.mjs";const a=process.argv.slice(2),words=f=>(a[a.indexOf(f)+1]||'').trim().split(/\\s+/);if(needsPorts(words('--goals'),words('--native-suites'))){appendFileSync(process.env.BUILD_LOG,"port-check\\n");if(process.env.PORT_CHECK_RESULT){console.error("Close any open FeedTorrent instances");process.exit(1)}}\n`,
+    `import{appendFileSync}from"node:fs";import{needsPorts}from"./test-ports-real.mjs";export{nativePorts}from"./test-ports-real.mjs";const a=process.argv.slice(2),words=f=>(a[a.indexOf(f)+1]||'').trim().split(/\\s+/);if(needsPorts(words('--goals'),words('--native-suites'))){appendFileSync(process.env.BUILD_LOG,"port-check\\n");if(process.env.PORT_CHECK_RESULT){console.error("Close any open FeedTorrent instances");process.exit(1)}}\n`,
   );
   await copyFile('dev/tests/runtime.mjs', join(project, 'dev/tests/runtime.mjs'));
   await writeFile(
@@ -305,15 +306,56 @@ fi
   assert.equal(await count('cargo:test'), 0);
   delete env.FORMAT_RESULT;
   await age('app/ui/dist/.ready');
+  const oldModule = join(project, 'app/ui/retired.ts'),
+    oldOutput = join(project, 'app/ui/dist/retired.js');
+  await writeFile(oldModule, 'export const marker = 1;');
+  make(['web-assets']);
+  // A rename or edit can share the timestamp of the last successful build.
+  const currentModule = join(project, 'app/ui/current.ts'),
+    currentOutput = join(project, 'app/ui/dist/current.js');
+  const sameTime = async () => {
+    const time = new Date();
+    for (const file of [
+      currentModule,
+      join(project, 'app/ui'),
+      join(project, 'app/ui/dist/.ready'),
+    ])
+      await utimes(file, time, time);
+  };
+  const renamed = join(project, 'app/ui/Retired.ts');
+  await rename(oldModule, oldModule + '.tmp');
+  await rename(oldModule + '.tmp', renamed);
+  await age('app/ui/dist/.ready');
+  make(['web-assets']);
+  const emittedNames = await readdir(join(project, 'app/ui/dist'));
+  assert(emittedNames.includes('Retired.js') && !emittedNames.includes('retired.js'));
+  await rename(renamed, currentModule);
+  await sameTime();
+  make(['web-assets']);
+  await assert.rejects(stat(oldOutput), { code: 'ENOENT' });
+  await assert.rejects(stat(join(project, 'app/ui/dist/Retired.js')), { code: 'ENOENT' });
+  assert.match(await readFile(currentOutput, 'utf8'), /marker = 1/);
+  await writeFile(currentModule, 'export const marker = 2;');
+  await sameTime();
+  make(['web-assets']);
+  const oldBytes = await readFile(currentOutput);
+  assert.match(oldBytes.toString(), /marker = 2/);
+  await rm(currentOutput);
+  make(['web-assets']);
+  assert.deepEqual(await readFile(currentOutput), oldBytes);
+  await rm(currentModule);
+  await age('app/ui/dist/.ready');
   const ready = await stamp('app/ui/dist/.ready');
   await writeFile(join(project, 'app/ui/main.ts'), 'not valid TypeScript ???');
   assert.throws(() => make(['web-assets']));
   assert.deepEqual(await readFile(join(project, 'app/ui/dist/main.js')), original);
   assert.equal(await stamp('app/ui/dist/.ready'), ready);
+  assert.deepEqual(await readFile(currentOutput), oldBytes);
   assert(!(await readdir(join(project, '.tools'))).some((x) => x.startsWith('web.')));
   await writeFile(join(project, 'app/ui/main.ts'), 'export const value = 2;\n');
   make(['web-assets']);
   assert.notDeepEqual(await readFile(join(project, 'app/ui/dist/main.js')), original);
+  await assert.rejects(stat(currentOutput), { code: 'ENOENT' });
   await writeFile(join(project, '.runtime/fail-cargo'), '');
   const licenses = await count('licenses');
   assert.throws(() => make(['run']));

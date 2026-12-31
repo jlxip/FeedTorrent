@@ -15,7 +15,7 @@ export async function checkPrivateFile(path) {
       '-Command',
       [
         "$ErrorActionPreference = 'Stop'",
-        '$acl = Get-Acl -LiteralPath $env:FT_TEST_FILE',
+        '$acl = [IO.File]::GetAccessControl($env:FT_TEST_FILE, [Security.AccessControl.AccessControlSections]::Access)',
         '$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
         '$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])',
         "$allowed = @($me, 'S-1-3-4', 'S-1-5-18')",

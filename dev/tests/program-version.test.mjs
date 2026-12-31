@@ -137,3 +137,89 @@ test('package verification rejects stale executables, mismatched tags and versio
     await script('require("node:fs").mkdirSync("user");console.log("feedtorrent v0.0.5-alpha")');
     await assert.rejects(verifyVersion(binary, '0.0.5-alpha'), /created application data/);
   }));
+
+test('workspace version reads and updates preserve other metadata, spacing and comments', async () =>
+  fixture(async ({ root, git }) => {
+    const file = join(root, 'Cargo.toml');
+    const manifest =
+      '[workspace]\n[workspace.metadata.demo]\nversion = "1.2.3"\n[workspace.package] # shared\nversion="0.0.5-alpha" # release\n';
+    await writeFile(file, manifest);
+    assert.equal(await workspaceVersion(root), '0.0.5-alpha');
+    git([
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '-qm',
+      'Fixture metadata',
+      '--',
+      'Cargo.toml',
+    ]);
+    git(['tag', 'v0.0.5-alpha']);
+    assert.equal((await bumpVersion(root)).version, '0.0.6-alpha');
+    assert.equal(await readFile(file, 'utf8'), manifest.replace('0.0.5-alpha', '0.0.6-alpha'));
+  }));
+
+test('the task bump skips example tables and assignments in multiline metadata', async () =>
+  fixture(async ({ root, git }) => {
+    const file = join(root, 'Cargo.toml');
+    const manifest = [
+      '[workspace]',
+      '[workspace.metadata.demo]',
+      'example = """',
+      '[workspace.package]',
+      'version = "9.0.0"',
+      '"""',
+      '[ "workspace" . "package" ] # shared',
+      "description = '''",
+      'version = "1.2.4"',
+      "'''",
+      '"version"=\'0.0.5-alpha\' # release',
+      '',
+    ].join('\r\n');
+    await writeFile(file, manifest);
+    assert.equal(await workspaceVersion(root), '0.0.5-alpha');
+    git([
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '-qm',
+      'Metadata with examples',
+      '--',
+      'Cargo.toml',
+    ]);
+    git(['tag', 'v0.0.5-alpha']);
+    assert.equal((await bumpVersion(root)).version, '0.0.6-alpha');
+    assert.equal(await readFile(file, 'utf8'), manifest.replace('0.0.5-alpha', '0.0.6-alpha'));
+  }));
+
+test('the task bump preserves triple quotes and optional initial newlines', async () => {
+  for (const [quote, newline] of [
+    ['"', ''],
+    ["'", ''],
+    ['"', '\r\n'],
+    ["'", '\n'],
+  ]) {
+    const q = quote.repeat(3);
+    await fixture(async ({ root, git }) => {
+      const file = join(root, 'Cargo.toml');
+      const manifest = (await readFile(file, 'utf8')).replace(
+        '"0.0.5-alpha"',
+        q + newline + '0.0.5-alpha' + q,
+      );
+      await writeFile(file, manifest);
+      git([
+        '-c',
+        'core.hooksPath=/dev/null',
+        'commit',
+        '-qm',
+        'Triple quoted version',
+        '--',
+        'Cargo.toml',
+      ]);
+      git(['tag', 'v0.0.5-alpha']);
+      assert.equal(await workspaceVersion(root), '0.0.5-alpha');
+      assert.equal((await bumpVersion(root)).version, '0.0.6-alpha');
+      assert.equal(await readFile(file, 'utf8'), manifest.replace('0.0.5-alpha', '0.0.6-alpha'));
+    });
+  }
+});

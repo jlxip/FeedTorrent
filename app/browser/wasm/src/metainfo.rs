@@ -1,8 +1,9 @@
 //! Web-only boundary between draft entries and immutable OPFS sources.
 use super::*;
-use feedtorrent_core::{application::State, capabilities::Capabilities};
+use feedtorrent_core::{application::State, capabilities::Capabilities, imports};
 use feedtorrent_posts::publishing::{Entry, StoredMetainfo};
 use sha2::{Digest, Sha256};
+pub(super) mod legacy;
 
 fn identify(bytes: &[u8], source: String) -> Result<StoredMetainfo> {
     let bep49::ItemContent::Torrent(item) = bep49::inspect_item(bytes) else {
@@ -65,6 +66,30 @@ fn store(entry: &mut Entry, from_opfs: bool) -> Result<()> {
     Ok(())
 }
 
+/// Before an OPFS read, ask the worker to supply just the files that will
+/// become torrent entries. No candidate has been created at this point.
+pub(super) fn import_sources(draft: &Draft) -> Result<Vec<Value>> {
+    Ok(imports::post_sources(draft)?
+        .into_iter()
+        .map(|file| json!({"source":file.source,"length":file.length}))
+        .collect())
+}
+
+pub(super) fn source_request(draft: &Draft) -> Result<Option<Value>> {
+    let files = import_sources(draft)?;
+    Ok((!files.is_empty()).then(|| json!({"read_sources":files})))
+}
+
+pub(super) fn read_post_entries(draft: &mut Draft) -> Result<()> {
+    imports::post_entries(draft, |file| {
+        let mut bytes = Vec::new();
+        open(file)?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 pub fn store_draft(draft: &mut Draft, from_opfs: bool) -> Result<()> {
     let mut converted = false;
     for entry in draft.pages.iter_mut().flat_map(|page| &mut page.entries) {
@@ -83,7 +108,21 @@ pub fn store_draft(draft: &mut Draft, from_opfs: bool) -> Result<()> {
 
 pub fn store_state(state: &mut State, from_opfs: bool) -> Result<()> {
     for post in state.library.posts.values_mut() {
+        // Changing the storage representation is not an edit. Preserve any
+        // divergence that already existed before the conversion.
+        let converting = !post.synchronization.is_empty()
+            && post
+                .draft
+                .pages
+                .iter()
+                .flat_map(|page| &page.entries)
+                .any(|entry| matches!(entry, Entry::Torrent { .. }));
+        let before = converting.then(|| post.draft.fingerprint());
         store_draft(&mut post.draft, from_opfs)?;
+        if let Some(before) = before {
+            post.synchronization
+                .rebase(&before, post.draft.fingerprint());
+        }
         if let Some(pending) = &mut post.pending {
             store_draft(&mut pending.draft, from_opfs)?;
         }

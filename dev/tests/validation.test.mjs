@@ -6,11 +6,52 @@ import {
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { impact, usesSource } from '../scripts/validation-impact.mjs';
 import { previous, record, resultPath } from '../scripts/validation-results.mjs';
+
+test('UI collection delivers long test lists and failure details through pipes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'feedtorrent-ui-list-'));
+  try {
+    const cli = join(root, 'dev/node_modules/playwright');
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(
+      join(cli, 'cli.js'),
+      `
+      const title = 'x'.repeat(128);
+      if (process.argv.includes('--project=broken')) {
+        process.stderr.write('E'.repeat(512 * 1024));
+        process.exitCode = 7;
+      } else {
+        const file = 'fixture.spec.ts';
+        const specs = Array.from({length:4096}, (_, i) => ({
+          title: i + title, tests:[{projectName:'chrome'}],
+        }));
+        process.stdout.write(JSON.stringify({suites:[{file,title:file,specs}]}));
+      }
+    `,
+    );
+    const run = (...args) =>
+      spawnSync(process.execPath, [join(process.cwd(), 'dev/scripts/ui.mjs'), '--list', ...args], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, FEEDTORRENT_TEST_RUN_DIR: root, FEEDTORRENT_VALIDATION_JOURNAL: '' },
+      });
+    const list = run();
+    assert.equal(list.status, 0, list.stderr);
+    const lines = list.stdout.trimEnd().split('\n');
+    assert.equal(lines.length, 4096);
+    assert.equal(lines.at(-1), '[chrome] › fixture.spec.ts › 4095' + 'x'.repeat(128));
+    const failed = run('--project=broken');
+    assert.equal(failed.status, 7);
+    assert.equal(failed.stderr.length, 512 * 1024);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('known impacts are combined and unknown shared changes require full coverage', () => {
   const ui = 'dev/tests/content.spec.ts';
@@ -76,6 +117,7 @@ test('known impacts are combined and unknown shared changes require full coverag
   for (const changed of [
     'lib/backends/libtorrent/src/lib.rs',
     'lib/backends/libtorrent/vendor/libtorrent',
+    'app/native/src/platform_fs.rs',
     'app/ui/services.ts',
     'dev/tests/helpers.mjs',
     'Cargo.lock',

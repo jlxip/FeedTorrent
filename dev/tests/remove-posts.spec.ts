@@ -55,6 +55,91 @@ async function fixture(page) {
   };
   return { root, app, pub, own: own.id, child: child.id, ids, torrent, change, row, open };
 }
+for (const next of ['another torrent', 'a dismissed post'])
+  test('a late Unpin preview cannot replace ' + next, async ({ page }) => {
+    const x = await fixture(page),
+      held = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    try {
+      const { app, torrent } = x,
+        other = 'b'.repeat(40);
+      await app.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + other });
+      await app.command({ type: 'pause', id: other });
+      await page.goto(app.url + '/#/library/' + torrent);
+      const pin = page.locator('#torrent-pin'),
+        dialog = page.locator('#remove-dialog'),
+        submit = dialog.locator('button[type=submit]');
+      await page.route('**/api/commands', async (route) => {
+        const { target } = route.request().postDataJSON();
+        if (target?.kind !== 'unpin' || target.id !== torrent) return route.continue();
+        const response = await route.fetch();
+        expect((await response.json()).deleting).toHaveLength(1);
+        held.resolve();
+        await release.promise;
+        await route.fulfill({ response });
+      });
+      await pin.click();
+      await held.promise;
+      if (next === 'another torrent') {
+        await page.locator('#library-back').click();
+        await page.locator('[data-id="' + other + '"] .transfer-name').click();
+        await pin.click();
+        await expect(submit).toBeEnabled();
+        await expect(page.locator('#remove-name')).toHaveText(other);
+      } else {
+        await x.open('own:' + x.own);
+        await page.locator('#post-remove-dialog [data-close]').first().click();
+        await expect(page.locator('#post-remove-dialog')).toBeHidden();
+      }
+      const reply = page.waitForResponse(
+        (r) =>
+          r.url().endsWith('/api/commands') && r.request().postDataJSON().target?.id === torrent,
+      );
+      release.resolve();
+      await (await reply).finished();
+      if (next === 'another torrent') {
+        await submit.click();
+        await expect(dialog).toBeHidden();
+        expect((await app.api()).transfers.map((t) => t.id)).toEqual([torrent]);
+      } else {
+        await expect(pin).toBeEnabled();
+        await expect(dialog).toBeHidden();
+      }
+    } finally {
+      release.resolve();
+      await cleanup(x.root, x.app);
+    }
+  });
+for (const stage of ['a failed reply', 'a conflict refresh'])
+  test('post confirmation closes if the post disappeared before ' + stage, async ({ page }) => {
+    const x = await fixture(page),
+      key = 'followed:' + x.ids[0];
+    try {
+      let conflict = false;
+      await page.route('**/api/commands', async (route) => {
+        const { type } = route.request().postDataJSON();
+        if (conflict && type === 'preview_removal') {
+          const response = await route.fetch();
+          await x.app.deletePost('followed', x.ids[0]);
+          await expect(x.row(key)).toHaveCount(0);
+          return route.fulfill({ response });
+        }
+        if (type !== 'delete_post') return route.continue();
+        if (stage === 'a conflict refresh') {
+          conflict = true;
+          return route.fulfill({ status: 409, json: { error: 'References changed' } });
+        }
+        expect((await route.fetch()).ok()).toBe(true);
+        await route.fulfill({ status: 503, json: { error: 'No acknowledgement' } });
+      });
+      await x.open(key);
+      await page.locator('#post-remove-submit').click();
+      await expect(x.row(key)).toHaveCount(0);
+      await expect(page.locator('#post-remove-dialog')).toBeHidden();
+    } finally {
+      await cleanup(x.root, x.app);
+    }
+  });
 test('own removal confirms, preserves Library and key, survives reload/restart and shows unavailable routes', async ({
   page,
 }, info) => {

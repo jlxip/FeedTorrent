@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { join } from 'node:path';
 import { generateKeyPairSync } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { cleanup, startApp, temporary, wait } from './helpers.mjs';
 test.use({ actionTimeout: 15000 });
 
@@ -49,6 +49,52 @@ async function fixture(page) {
   await expect(page.locator('#post-tree .post-link')).toHaveCount(3);
   return { root, app, pub, keys, change, row };
 }
+
+test('draft cleanup warnings stay on the affected post and allow organization', async ({
+  page,
+}) => {
+  const { root, app, pub, keys, change } = await fixture(page);
+  try {
+    const id = keys.a.slice(4),
+      other = keys.b.slice(4);
+    const draftDir = join(root, 'app', 'state', 'posts', id, 'draft');
+    const folder = join(draftDir, 'files');
+    await mkdir(draftDir, { recursive: true });
+    await writeFile(folder, 'not a directory', { flag: 'wx' });
+    const edit = async (body: string) => {
+      const { draft, revision } = await pub({ action: 'get_post', id });
+      draft.pages[0].body = body;
+      await pub({ action: 'save_draft', id, revision, draft });
+      await expect
+        .poll(async () => (await app.api()).publishing.posts.find((p) => p.id === id)?.revision)
+        .toBe(revision + 1);
+    };
+    await edit('saved text');
+    await change(keys.b, 'archive');
+    await expect
+      .poll(
+        async () => (await app.api()).organization.nodes.find((n) => n.key === keys.b)?.archived,
+      )
+      .toBe(true);
+    const error = page.locator('#own-error');
+    await page.goto(app.url + '/#/own/' + other);
+    await expect(page.locator('#own-heading')).toHaveText('Beta');
+    await expect(error).toBeHidden();
+    await expect(page.locator('#own-indicator')).not.toHaveAttribute(
+      'aria-label',
+      'Publication error',
+    );
+    await page.goto(app.url + '/#/own/' + id);
+    await expect(error).toBeVisible();
+    await expect(error).toContainText('Draft cleanup:');
+    expect(await readFile(folder, 'utf8')).toBe('not a directory');
+    await rm(folder);
+    await edit('later edit');
+    await expect(error).toBeHidden();
+  } finally {
+    await cleanup(root, app);
+  }
+});
 
 test('mixed tree, content activity, no-op saves, archive and durable organization', async ({
   page,

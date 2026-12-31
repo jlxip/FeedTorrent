@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod author;
+mod commands;
+mod configuration;
 mod content;
 mod creation;
 mod desktop;
@@ -19,9 +21,11 @@ mod post_state;
 mod posts;
 mod publishing;
 mod publishing_keys;
+mod removals;
 mod resources;
 mod source_preview;
 mod storage;
+mod transfers;
 mod updates;
 mod webtorrent;
 use anyhow::{anyhow, bail, Context, Result};
@@ -38,9 +42,11 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use commands::{Command, SnapshotUpdate};
 use feedtorrent_bep::{
     normalize_magnet_input, valid_id, AddTransfer, TorrentBackend, TorrentSource,
 };
+use feedtorrent_core::post_settings;
 use feedtorrent_libtorrent::LibtorrentBackend;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -125,6 +131,7 @@ struct Snapshot {
     warning: String,
     ready: bool,
     posts: Vec<feedtorrent_posts::PostView>,
+    subscriptions: BTreeMap<String, String>,
     editable_posts: Vec<String>,
     post_error: String,
     post_time_ms: u64,
@@ -136,210 +143,11 @@ struct Snapshot {
     #[serde(skip_serializing_if = "String::is_empty")]
     storage_progress: String,
 }
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Command {
-    TakeInitialPost,
-    RecoverProfile,
-    PreparePostEdit {
-        id: String,
-    },
-    #[serde(skip)]
-    AdoptCreated {
-        data: Vec<u8>,
-        stage: PathBuf,
-        external: String,
-    },
-    PreviewRemoval {
-        target: lifecycle::Target,
-    },
-    DeletePost {
-        post_kind: String,
-        id: String,
-        revision: String,
-    },
-    SetPin {
-        id: String,
-        pinned: bool,
-        revision: Option<String>,
-    },
-    RetryCleanup {
-        id: u64,
-    },
-    #[serde(skip)]
-    BeginPostDelete {
-        target: lifecycle::Target,
-        revision: String,
-    },
-    #[serde(skip)]
-    FinishPostDelete {
-        job: u64,
-    },
-    #[serde(skip)]
-    AbortPostDelete {
-        job: u64,
-    },
-    #[serde(skip)]
-    FailCleanup {
-        job: u64,
-        error: String,
-    },
-    OrganizePost {
-        revision: String,
-        key: String,
-        action: String,
-        parent: Option<String>,
-        before: Option<String>,
-    },
-    NewsPage {
-        #[serde(default)]
-        offset: usize,
-        anchor: Option<String>,
-        #[serde(default)]
-        hide_read: bool,
-    },
-    MarkCatalogRead {
-        #[serde(alias = "feed")]
-        post: String,
-        catalog: String,
-        sequence: Option<String>,
-    },
-    ReadCatalogEntry {
-        id: String,
-        path: String,
-    },
-    ReadLinkTargets {
-        id: String,
-        post: Option<String>,
-        paths: Vec<String>,
-    },
-    ReadCatalogBody {
-        #[serde(alias = "feed")]
-        post: String,
-        catalog: String,
-    },
-    ReadPostVersion {
-        post: String,
-        catalog: String,
-        sequence: Option<String>,
-    },
-    ReadPostHistory {
-        post_kind: String,
-        id: String,
-    },
-    ReadPeers {
-        id: String,
-    },
-    ReadContent {
-        id: String,
-        parent: Option<String>,
-        index: Option<usize>,
-        #[serde(default)]
-        offset: usize,
-    },
-    #[serde(skip)]
-    ReadImage {
-        id: String,
-        path: String,
-    },
-    SetPublisherName {
-        key: String,
-        name: String,
-    },
-    SetImagePreferences {
-        update: images::Update,
-    },
-    InspectSource {
-        uri: String,
-    },
-    FollowPost {
-        uri: String,
-        config: feedtorrent_posts::Config,
-    },
-    ConfigurePost {
-        id: String,
-        config: feedtorrent_posts::Config,
-    },
-
-    RefreshPost {
-        id: String,
-    },
-    OpenCatalog {
-        #[serde(alias = "feed")]
-        post: String,
-        id: String,
-    },
-    DownloadEntry {
-        #[serde(alias = "feed")]
-        post: String,
-        catalog: String,
-        index: usize,
-    },
-    ApproveTransfer {
-        id: String,
-    },
-    RevealEntry {
-        catalog: String,
-        index: usize,
-    },
-    CatalogPage {
-        #[serde(alias = "feed")]
-        post: String,
-        catalog: String,
-        #[serde(default)]
-        offset: usize,
-    },
-    AddMagnet {
-        uri: String,
-        origin: Option<lifecycle::SourceOrigin>,
-    },
-    AddTorrent {
-        data: Vec<u8>,
-        origin: Option<lifecycle::SourceOrigin>,
-    },
-    Pause {
-        id: String,
-    },
-    Resume {
-        id: String,
-    },
-    Remove {
-        id: String,
-        #[serde(default)]
-        delete_files: bool,
-        revision: Option<String>,
-    },
-    Reveal {
-        id: String,
-        file: Option<usize>,
-    },
-    #[serde(skip)]
-    LockStorage,
-    #[serde(skip)]
-    RestoreAuthor,
-    StorageList,
-    StorageRecover {
-        id: String,
-        data: Option<Vec<u8>>,
-    },
-    StorageDelete {
-        id: String,
-    },
-    StorageOpen {
-        id: String,
-    },
-    StoragePlan {
-        path: PathBuf,
-    },
-    Configure {
-        #[serde(default)]
-        move_existing: Option<bool>,
-        settings: Settings,
-    },
-}
+const JOB_CAPACITY: usize = 32;
 struct Job {
     command: Command,
-    reply: oneshot::Sender<std::result::Result<serde_json::Value, String>>,
+    verified: Option<storage::orphans::VerifiedPayload>,
+    reply: oneshot::Sender<Result<serde_json::Value>>,
 }
 // Keep the full job capacity. Jobs and bridge notifications can share a
 // single pending signal because the actor checks both queues on waking.
@@ -354,9 +162,39 @@ impl EngineJobs {
         let _ = self.wake.try_send(());
         Ok(())
     }
+    async fn call(&self, command: Command) -> std::result::Result<serde_json::Value, String> {
+        let (tx, rx) = oneshot::channel();
+        let job = Job {
+            command,
+            reply: tx,
+            verified: None,
+        };
+        if matches!(
+            job.command,
+            Command::FinishPostDelete { .. }
+                | Command::AbortPostDelete { .. }
+                | Command::FailCleanup { .. }
+        ) {
+            // The intent is already durable. Wait for one slot off the async
+            // executor, without resubmitting a command after admission.
+            let jobs = self.clone();
+            tokio::task::spawn_blocking(move || {
+                jobs.queue.send(job).map_err(|_| "Engine stopped")?;
+                let _ = jobs.wake.try_send(());
+                Ok::<_, &str>(())
+            })
+            .await
+            .map_err(|_| "Engine stopped")??;
+        } else {
+            self.try_send(job).map_err(|_| "Engine busy or stopped")?;
+        }
+        rx.await
+            .map_err(|_| "Engine stopped".to_string())?
+            .map_err(|error| format!("{error:#}"))
+    }
 }
-#[derive(Clone)]
 struct App {
+    removals: Arc<removals::Service>,
     source_preview: source_preview::Service,
     post_read: Arc<post_read::Service>,
     updates: Arc<updates::Service>,
@@ -371,14 +209,17 @@ struct App {
     session_cookie: String,
 }
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    // These state files also reject unsafe entries at the legacy temporary path.
     let temp = path.with_extension("tmp");
     if fs::symlink_metadata(&temp).is_ok_and(|m| !m.is_file() || platform_fs::is_link(&m)) {
         bail!("Unsafe temporary file: {}", temp.display())
     }
-    publishing::save(path, bytes)
+    platform_fs::atomic_write(path, bytes)?;
+    Ok(())
 }
+const MAX_SAVED_STATE_BYTES: usize = 32 * 1024 * 1024;
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
-    if fs::metadata(path)?.len() > 32 * 1024 * 1024 {
+    if fs::metadata(path)?.len() > MAX_SAVED_STATE_BYTES as u64 {
         bail!("Saved state exceeds 32 MiB");
     }
     Ok(fs::read(path)?)
@@ -427,12 +268,22 @@ fn reject_symlinks(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+enum TransferFailure {
+    Cleanup,
+    Message(String),
+}
+
 struct Engine {
     gateway: dht_gateway::Gateway,
     refresh_serial: u64,
+    // None until a refresh completes. Track subsequent handle replacements
+    // so publication checks cannot use their old results.
+    stale_transfers: Option<std::collections::BTreeSet<String>>,
     organization: organization::Organization,
     organization_error: String,
     retention_recovery: std::collections::BTreeSet<u64>,
+    cleanup_pauses: std::collections::BTreeSet<String>,
+    cleanup_check: Option<storage::orphans::PendingCheck>,
     native: LibtorrentBackend,
     publication_native: Option<publishing::Bridge>,
     publication_view: Option<watch::Receiver<publishing::View>>,
@@ -441,7 +292,7 @@ struct Engine {
     post_read: Option<Arc<post_read::Service>>,
     store: Store,
     dir: PathBuf,
-    failures: BTreeMap<String, String>,
+    failures: BTreeMap<String, TransferFailure>,
     storage_warning: String,
     storage_interrupted: bool,
     locks: storage::Locks,
@@ -454,14 +305,22 @@ impl Engine {
     }
     fn persist(&self) -> Result<()> {
         self.persist_registry()?;
+        self.persist_manifests()
+    }
+    fn persist_owned_manifest(&self, record: &Record, pinned: bool) -> Result<()> {
+        // A disconnected volume may have been mounted by a different profile.
+        if record
+            .path
+            .parent()
+            .is_some_and(|root| self.locks.holds(root))
+        {
+            storage::write_manifest(record, pinned)?;
+        }
+        Ok(())
+    }
+    fn persist_manifests(&self) -> Result<()> {
         for record in &self.store.records {
-            if record
-                .path
-                .parent()
-                .is_some_and(|root| self.locks.holds(root))
-            {
-                storage::write_manifest(record, self.store.retention.pins.contains(&record.id))?;
-            }
+            self.persist_owned_manifest(record, self.store.retention.pins.contains(&record.id))?;
         }
         Ok(())
     }
@@ -471,6 +330,7 @@ impl Engine {
         mut store: Store,
         locks: storage::Locks,
         mut gateway: dht_gateway::Gateway,
+        claims: posts::RecoveryClaims,
     ) -> Result<Self> {
         if store.layout.current.as_os_str().is_empty() {
             store.layout.current = ensure_directory(Path::new(&store.settings.download_dir))?;
@@ -505,6 +365,7 @@ impl Engine {
             warning: String::new(),
             ready: false,
             posts: vec![],
+            subscriptions: BTreeMap::new(),
             editable_posts: vec![],
             post_error: String::new(),
             post_time_ms: 0,
@@ -517,14 +378,25 @@ impl Engine {
         let mut e = Self {
             gateway,
             refresh_serial: 0,
-            retention_recovery: store.retention.jobs.keys().copied().collect(),
+            stale_transfers: None,
+            // An unfinished Remove must still commit its post suppression.
+            // Leave it attached for FinishPostDelete after the first snapshot.
+            retention_recovery: store
+                .retention
+                .jobs
+                .values()
+                .filter(|j| j.detached || !matches!(j.target, lifecycle::Target::Torrent { .. }))
+                .map(|j| j.id)
+                .collect(),
+            cleanup_pauses: Default::default(),
+            cleanup_check: None,
             organization: organization::Organization::load(&dir)?,
             organization_error: String::new(),
             native,
             publication_native: None,
             publication_view: None,
             publication_client: None,
-            posts: Some(posts::PostHost::new(&dir, args.isolated)),
+            posts: Some(posts::PostHost::new(&dir, args.isolated, &store, &claims)),
             post_read: None,
             store,
             dir,
@@ -552,19 +424,8 @@ impl Engine {
             }
         }
         e.storage_warning = warnings.join("; ");
-        for record in e.store.records.clone() {
-            if let Err(err) = e.restore_record(&record) {
-                e.failures
-                    .insert(record.id.clone(), format!("Restore: {err:#}"));
-                // Preserve the intended state on an offline volume. A failed
-                // transfer on a mounted volume needs an explicit Resume, even
-                // when a post refresh subsequently repairs the native handle.
-                if record.path.parent().is_some_and(Path::is_dir) {
-                    if let Some(r) = e.store.records.iter_mut().find(|r| r.id == record.id) {
-                        r.active = false;
-                    }
-                }
-            }
+        for index in 0..e.store.records.len() {
+            e.restore_registered(index);
         }
         e.persist()?;
         // Commit migrations and their detection times before serving the first snapshot.
@@ -576,6 +437,39 @@ impl Engine {
         e.refresh()?;
         Ok(e)
     }
+    fn pending_deletion(graph: &lifecycle::Graph, id: &str) -> bool {
+        graph.jobs.values().any(|job| {
+            graph.may_delete(job.id, id)
+                || (!job.detached
+                    && matches!(&job.target,lifecycle::Target::Torrent{id:target,..} if target==id))
+        })
+    }
+    fn restore_registered(&mut self, index: usize) {
+        let record = self.store.records[index].clone();
+        if let Err(error) = self.restore_record(&record) {
+            self.failures.insert(
+                record.id,
+                TransferFailure::Message(format!("Restore: {error:#}")),
+            );
+            // Preserve the intended state on an offline volume. A failed
+            // transfer on a mounted volume needs an explicit Resume, even
+            // when a post refresh subsequently repairs the native handle.
+            if record.path.parent().is_some_and(Path::is_dir) {
+                self.store.records[index].active = false;
+            }
+        }
+    }
+
+    fn saved_source<'a>(&self, record: &Record, bytes: &'a [u8]) -> Result<TorrentSource<'a>> {
+        // A publication can replace a magnet with its torrent before the
+        // new handle and registry are committed. Only adopt that conversion
+        // after checking the stored file against this transfer.
+        let source = TorrentSource::from_bytes(bytes, record.magnet && !bytes.starts_with(b"d"))?;
+        if self.native.inspect(source)? != record.id {
+            bail!("Transfer identity mismatch")
+        }
+        Ok(source)
+    }
     fn restore_record(&mut self, record: &Record) -> Result<()> {
         let source = storage::sidecar(record, "source")?;
         let root = source.parent().context("Missing torrent directory")?;
@@ -584,13 +478,14 @@ impl Engine {
         }
         self.locks.acquire(root)?;
         let bytes = read_limited(&source)?;
-        let source = TorrentSource::from_bytes(&bytes, record.magnet)?;
-        if self
-            .native
-            .inspect(TorrentSource::from_bytes(&bytes, record.magnet)?)?
-            != record.id
-        {
-            bail!("Transfer identity mismatch")
+        let source = self.saved_source(record, &bytes)?;
+        if record.magnet && matches!(source, TorrentSource::Torrent(_)) {
+            self.store
+                .records
+                .iter_mut()
+                .find(|r| r.id == record.id)
+                .context("Transfer not found")?
+                .magnet = false;
         }
         if !record.path.try_exists()? {
             fs::create_dir(&record.path)?;
@@ -600,23 +495,17 @@ impl Engine {
             bail!("Invalid torrent directory: {}", record.path.display())
         }
         reject_symlinks(&record.path)?;
+        let deferred = record.active && Self::pending_deletion(&self.store.retention, &record.id);
         let transfer = AddTransfer {
             id: &record.id,
             source,
             save_path: record.path.to_str().context("Non-UTF-8 transfer path")?,
-            active: record.active
-                && !self
-                    .store
-                    .retention
-                    .jobs
-                    .values()
-                    .any(|j| self.store.retention.may_delete(j.id, &record.id)),
+            active: record.active && !deferred,
             restore: true,
         };
-        if record.held {
-            self.native.stage(transfer)?;
-        } else {
-            self.native.add(transfer)?;
+        self.attach_transfer(transfer, record.held, &[], None)?;
+        if deferred {
+            self.cleanup_pauses.insert(record.id.clone());
         }
         Ok(())
     }
@@ -627,339 +516,129 @@ impl Engine {
             .find(|r| r.id == id)
             .ok_or_else(|| anyhow!("Transfer not found"))
     }
-    fn add(&mut self, bytes: Vec<u8>, magnet: bool) -> Result<()> {
-        self.reserve_source(bytes, magnet, None, "", false, false)
-            .map(|_| ())
-    }
-    fn apply(&mut self, command: Command) -> Result<()> {
-        match command {
-            Command::AdoptCreated {
-                data,
-                stage,
-                external,
-            } => {
-                let id = self.native.inspect(TorrentSource::Torrent(&data))?;
-                if self.store.records.iter().any(|r| r.id == id) {
-                    bail!("This torrent is already in Library; existing files preserved");
-                }
-                let root = storage::current_root(&self.dir)?;
-                self.locks.acquire(&root)?;
-                let target = root.join(&id);
-                if fs::canonicalize(stage.parent().context("Missing creation directory")?)? != root
-                    || !stage
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.starts_with(".create-"))
-                {
-                    bail!("Creation location changed; retry");
-                }
-                reject_symlinks(&stage)?;
-                let existing = storage::root_for(&self.dir, &id)?;
-                if existing.join(&id).is_dir() {
-                    self.reserve_source(data, false, None, "content", false, false)?;
-                    fs::remove_dir_all(&stage)?;
-                    return Ok(());
-                }
-                if target.exists() || root.join(format!("{id}.source")).exists() {
-                    bail!("Torrent destination exists; files preserved");
-                }
-                let before = self.store.clone();
-                fs::rename(&stage, &target)?;
-                let _ = fs::remove_file(target.join(".creation-owner"));
-                let result = (|| -> Result<()> {
-                    if !external.is_empty() {
-                        publishing::save(
-                            &root.join(format!("{id}.external")),
-                            external.as_bytes(),
-                        )?;
-                    }
-                    self.reserve_source(data, false, None, "content", false, false)?;
-                    let r = self
-                        .store
-                        .records
-                        .iter_mut()
-                        .find(|r| r.id == id)
-                        .context("Created torrent unavailable")?;
-                    r.seed = true;
-                    r.active = true;
-                    self.persist()?;
-                    Ok(())
-                })();
-                if let Err(error) = result {
-                    let _ = self.native.remove(&id);
-                    let _ = fs::remove_dir_all(&target);
-                    for suffix in ["source", "resume", "info", "transfer.json", "external"] {
-                        let _ = fs::remove_file(root.join(format!("{id}.{suffix}")));
-                    }
-                    self.store = before;
-                    self.failures.remove(&id);
-                    self.persist()?;
-                    return Err(error);
-                }
-            }
-            Command::OrganizePost {
-                revision,
-                key,
-                action,
-                parent,
-                before,
-            } => {
-                self.sync_organization()?;
-                self.organization
-                    .change(&self.dir, &revision, &key, &action, parent, before)?;
-            }
-            Command::MarkCatalogRead {
-                post,
-                catalog,
-                sequence,
-            } => {
-                let host = self.posts.as_ref().context("Post service unavailable")?;
-                if let Some(seq) =
-                    host.manager
-                        .news_for_catalog(&post, &catalog, sequence.as_deref())
-                {
-                    return self.news_read(&post, &seq);
-                }
-                return Ok(());
-            }
-            c @ (Command::FollowPost { .. }
-            | Command::ConfigurePost { .. }
-            | Command::RefreshPost { .. }
-            | Command::OpenCatalog { .. }
-            | Command::DownloadEntry { .. }
-            | Command::ApproveTransfer { .. }
-            | Command::RevealEntry { .. }) => return self.post_command(c),
-            Command::LockStorage => self.locks.open(&self.store)?,
-            Command::RestoreAuthor => self.restore_author()?,
-            Command::StorageList
-            | Command::StorageOpen { .. }
-            | Command::StorageDelete { .. }
-            | Command::StorageRecover { .. }
-            | Command::StoragePlan { .. }
-            | Command::PreviewRemoval { .. }
-            | Command::DeletePost { .. }
-            | Command::SetPin { .. }
-            | Command::BeginPostDelete { .. }
-            | Command::FinishPostDelete { .. }
-            | Command::AbortPostDelete { .. }
-            | Command::FailCleanup { .. } => bail!("Lifecycle command dispatched incorrectly"),
-            Command::PreparePostEdit { .. }
-            | Command::RecoverProfile
-            | Command::TakeInitialPost
-            | Command::InspectSource { .. }
-            | Command::NewsPage { .. }
-            | Command::CatalogPage { .. }
-            | Command::ReadPostHistory { .. }
-            | Command::ReadPostVersion { .. }
-            | Command::ReadPeers { .. }
-            | Command::ReadContent { .. }
-            | Command::ReadCatalogEntry { .. }
-            | Command::ReadLinkTargets { .. }
-            | Command::ReadCatalogBody { .. } => {
-                bail!("Read-only command dispatched incorrectly")
-            }
-            Command::AddMagnet { uri, origin } => {
-                let bytes = normalize_magnet_input(&uri)?.into_bytes();
-                if origin.is_none() {
-                    self.add(bytes, true)?;
-                } else {
-                    self.reserve_source(bytes, true, origin, "content", false, false)?;
-                }
-            }
-            Command::AddTorrent { data, origin } => {
-                if origin.is_none() {
-                    self.add(data, false)?;
-                } else {
-                    self.reserve_source(data, false, origin, "content", false, false)?;
-                }
-            }
-            Command::Pause { id } => {
-                self.record(&id)?;
-                if let Some(h) = &mut self.posts {
-                    h.manager.suppress(&id)?;
-                }
-                self.persist_posts()?;
-                self.record(&id)?;
-                if !self.failures.contains_key(&id) {
-                    self.native.pause(&id)?;
-                }
-                self.store
-                    .records
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .unwrap()
-                    .active = false;
-                self.persist()?;
-            }
-            Command::Resume { id } => {
-                let r = self.record(&id)?.clone();
-                let root = storage::root_for(&self.dir, &id)?;
-                self.locks.acquire(&root)?;
-                if r.held {
-                    if self.failures.contains_key(&id) {
-                        fs::create_dir_all(&r.path)?;
-                        reject_symlinks(&r.path)?;
-                        let bytes = read_limited(&storage::sidecar(&r, "source")?)?;
-                        self.native.stage(AddTransfer {
-                            id: &id,
-                            source: TorrentSource::from_bytes(&bytes, r.magnet)?,
-                            save_path: r.path.to_str().context("Non-UTF-8 transfer path")?,
-                            active: true,
-                            restore: true,
-                        })?;
-                        self.failures.remove(&id);
-                    } else if !r.active
-                        && r.post.as_ref().is_some_and(|post| {
-                            self.posts.as_ref().is_some_and(|host| {
-                                host.manager.followed(post) && !host.manager.suppressed(&id)
-                            })
-                        })
-                    {
-                        // Background staging may have repaired the handle before Resume.
-                        // Resume metadata only, keeping the native approval guard.
-                        self.native.resume(&id)?;
-                    } else {
-                        bail!("Download requires approval; use Download once")
-                    }
-                    self.store
-                        .records
-                        .iter_mut()
-                        .find(|r| r.id == id)
-                        .unwrap()
-                        .active = true;
-                    self.persist()?;
-                    if let (Some(post), Some(host)) = (&r.post, &mut self.posts) {
-                        let now = host.now();
-                        host.manager.refresh(post, now)?;
-                    }
-                    self.persist_posts()?;
-                    return Ok(());
-                };
-                if let Some(h) = &mut self.posts {
-                    h.manager.approve_once(&id)?;
-                }
-                self.persist_posts()?;
-                if self.failures.contains_key(&id) {
-                    reject_symlinks(&r.path)?;
-                    let bytes = read_limited(&storage::sidecar(&r, "source")?)?;
-                    self.native.add(AddTransfer {
-                        id: &id,
-                        source: TorrentSource::from_bytes(&bytes, r.magnet)?,
-                        save_path: r.path.to_str().context("Non-UTF-8 transfer path")?,
-                        active: true,
-                        restore: true,
-                    })?;
-                    self.failures.remove(&id);
-                } else if r.seed
-                    || !self.view.transfers.iter().any(|t| {
-                        t.id == id
-                            && t.progress == 1.0
-                            && t.error.is_empty()
-                            && t.files.iter().all(|f| f.ready)
-                    })
-                {
-                    self.native.resume(&id)?;
-                }
-                self.store
-                    .records
-                    .iter_mut()
-                    .find(|r| r.id == id)
-                    .unwrap()
-                    .active = true;
-                self.persist()?;
-            }
-            Command::Remove {
-                id,
-                delete_files,
-                revision,
-            } => return self.remove_transfer(&id, delete_files, revision.as_deref()),
-            Command::RetryCleanup { id } => return self.retry_cleanup(id),
-            Command::Reveal { id, file } => {
-                let r = self.record(&id)?;
-                let path = if let Some(index) = file {
-                    let t = self
-                        .view
-                        .transfers
-                        .iter()
-                        .find(|t| t.id == id)
-                        .context("Transfer unavailable")?;
-                    let f = t.files.get(index).context("File not found")?;
-                    if !f.ready {
-                        bail!("File is not complete");
-                    }
-                    self.verified_path(&id, &f.name)?
-                } else {
-                    let external = publishing::files::external(&r.path)?;
-                    external
-                        .values()
-                        .next()
-                        .and_then(|p| p.parent())
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| r.path.clone())
-                };
-                let canonical = fs::canonicalize(path)?;
-                desktop::reveal(&canonical)?;
-            }
-            Command::ReadImage { .. } => bail!("Read-only command dispatched incorrectly"),
-            Command::SetPublisherName { key, name } => {
-                let previous = self.store.publisher_names.clone();
-                self.store.publisher_names.set(&key, &name)?;
-                if let Err(error) = self.persist_registry() {
-                    self.store.publisher_names = previous;
-                    return Err(error);
-                }
-                self.view.publisher_names = self.store.publisher_names.effective();
-            }
-            Command::SetImagePreferences { update } => {
-                let previous = self.store.image_preferences.clone();
-                self.store.image_preferences.update(update)?;
-                if let Err(error) = self.persist() {
-                    self.store.image_preferences = previous;
-                    return Err(error);
-                }
-            }
-            Command::Configure {
-                mut settings,
-                move_existing,
-            } => {
-                webtorrent::validate(&mut settings)?;
-                let prepared = self.gateway.prepare(&settings.dht_gateway)?;
-                let previous = self.store.settings.clone();
-                self.native.configure_webtorrent(
-                    &settings.webtorrent_trackers,
-                    &settings.webtorrent_stun_server,
-                )?;
-                if let Err(error) = self
-                    .native
-                    .configure_bridge(settings.dht_bridge.publication_permission())
-                {
-                    self.native.configure_webtorrent(
-                        &previous.webtorrent_trackers,
-                        &previous.webtorrent_stun_server,
-                    )?;
-                    self.native
-                        .configure_bridge(previous.dht_bridge.publication_permission())?;
-                    return Err(error.into());
-                }
-                if let Err(error) = self.change_location(settings, move_existing) {
-                    if !self.storage_interrupted {
-                        self.locks.retain(&self.store);
-                    }
-                    self.store.settings = previous;
-                    self.native.configure_webtorrent(
-                        &self.store.settings.webtorrent_trackers,
-                        &self.store.settings.webtorrent_stun_server,
-                    )?;
-                    self.native.configure_bridge(
-                        self.store.settings.dht_bridge.publication_permission(),
-                    )?;
-                    return Err(error);
-                }
-                self.gateway.apply(prepared);
-            }
+    fn set_publisher_name(&mut self, key: &str, name: &str) -> Result<()> {
+        let previous = self.store.publisher_names.clone();
+        self.store.publisher_names.set(key, name)?;
+        if let Err(error) = self.persist_registry() {
+            self.store.publisher_names = previous;
+            return Err(error);
         }
+        self.view.publisher_names = self.store.publisher_names.effective();
         Ok(())
     }
+
+    fn set_image_preferences(
+        &mut self,
+        update: images::Update,
+        subscription: Option<&str>,
+        instance: Option<&str>,
+        expected: Option<post_settings::ImageSetting>,
+    ) -> Result<()> {
+        if let images::Update::Post { id, policy } = &update {
+            let id = id.to_ascii_lowercase();
+            if let Some(token) = subscription {
+                self.posts
+                    .as_ref()
+                    .context("Post service unavailable")?
+                    .check_subscription(&id, token)?;
+            }
+            if instance.is_some() || expected.as_ref().is_some_and(|e| e.owned) {
+                let view = self
+                    .publication_view
+                    .as_ref()
+                    .context("Publishing unavailable")?
+                    .borrow();
+                if !view.error.is_empty() {
+                    bail!("{}", view.error);
+                }
+                if !view.posts.iter().any(|post| {
+                    post.id == id
+                        && instance
+                            .is_none_or(|expected| post.instance.as_deref() == Some(expected))
+                }) {
+                    return Err(post_settings::Conflict::Subscription.into());
+                }
+            }
+            if let Some(before) = expected {
+                before.check(
+                    self.store.image_preferences.posts.get(&id).copied(),
+                    *policy,
+                )?;
+            }
+        }
+        let mut next = self.store.clone();
+        next.image_preferences.update(update)?;
+        storage::location::commit_registry(&self.dir, &self.store, &next)?;
+        self.store = next;
+        self.view.image_preferences = self.store.image_preferences.clone();
+        Ok(())
+    }
+
+    fn configure(
+        &mut self,
+        mut settings: Settings,
+        move_existing: Option<bool>,
+        expected: Option<Box<Settings>>,
+        move_revision: Option<String>,
+    ) -> Result<()> {
+        let guarded = expected.is_some();
+        if let Some(before) = expected {
+            settings = configuration::merge(
+                &self.store.settings,
+                *before,
+                settings,
+                move_existing.is_some(),
+            )?;
+        }
+        webtorrent::validate(&mut settings)?;
+        // Recheck the plan on the actor before changing any live settings.
+        let reviewed = if move_existing == Some(true) && (guarded || move_revision.is_some()) {
+            let plan = self.storage_plan(Path::new(&settings.download_dir))?;
+            anyhow::ensure!(
+                move_revision.as_ref() == Some(&plan.revision),
+                "The files to move changed. Review the move again."
+            );
+            Some(plan)
+        } else {
+            None
+        };
+        let prepared = self.gateway.prepare(&settings.dht_gateway)?;
+        let previous = self.store.settings.clone();
+        self.native.configure_webtorrent(
+            &settings.webtorrent_trackers,
+            &settings.webtorrent_stun_server,
+        )?;
+        if let Err(error) = self
+            .native
+            .configure_bridge(settings.dht_bridge.publication_permission())
+        {
+            self.native.configure_webtorrent(
+                &previous.webtorrent_trackers,
+                &previous.webtorrent_stun_server,
+            )?;
+            self.native
+                .configure_bridge(previous.dht_bridge.publication_permission())?;
+            return Err(error.into());
+        }
+        if let Err(error) = self.change_location(settings, move_existing, reviewed) {
+            if !self.storage_interrupted {
+                self.locks.retain(&self.store);
+            }
+            self.store.settings = previous;
+            self.native.configure_webtorrent(
+                &self.store.settings.webtorrent_trackers,
+                &self.store.settings.webtorrent_stun_server,
+            )?;
+            self.native
+                .configure_bridge(self.store.settings.dht_bridge.publication_permission())?;
+            return Err(error);
+        }
+        self.gateway.apply(prepared);
+        // Keep the accepted form visible even if a different part of refresh fails.
+        self.view.settings.clone_from(&self.store.settings);
+        Ok(())
+    }
+
     fn sync_organization(&mut self) -> Result<()> {
         let Some(publication) = &self.publication_view else {
             return Ok(());
@@ -983,41 +662,56 @@ impl Engine {
             if let Some(client) = &self.publication_client {
                 let mut revisions = Vec::new();
                 for post in &publication.posts {
-                    if post.published_revision == 0
-                        || post.operation.is_some()
-                        || !host.manager.followed(&post.id)
-                    {
+                    if !host.manager.followed(&post.id) {
                         continue;
                     }
-                    if let Some(record) = host.manager.latest_record(&post.id)? {
-                        let baseline = post
-                            .synchronization
-                            .as_ref()
-                            .map(|sync| sync.sequence.as_str())
-                            .or(post.sequence.as_deref());
-                        if baseline
-                            .and_then(|seq| seq.parse::<i64>().ok())
-                            .is_some_and(|seq| record.sequence > seq)
-                        {
-                            revisions.push((post.id.clone(), record));
-                        }
+                    if let Some(record) = host
+                        .manager
+                        .latest_record(&post.id)?
+                        .filter(|record| publication.needs_observation(post, record))
+                    {
+                        revisions.push((post.id.clone(), record));
                     }
                 }
                 client.observe(revisions);
             }
         }
         let input = feedtorrent_core::migration::organization_inputs(
-            &self
-                .posts
-                .as_ref()
-                .map(|h| h.manager.views())
-                .unwrap_or_default(),
+            self.posts.iter().flat_map(|h| h.manager.subscriptions()),
             &publication,
             organization::now_us(),
         );
         self.organization.sync(&self.dir, input)
     }
+    fn publish_view(&mut self, views: &watch::Sender<Snapshot>) {
+        if let Err(e) = self.refresh() {
+            self.view.warning = format!("Engine: {e:#}");
+            // The retained snapshot cannot confirm a subscription change or
+            // removal, but the actor's retryable cleanup jobs are still current.
+            self.view.cleanup = self.store.retention.jobs.values().cloned().collect();
+            if self.view.post_error.is_empty() {
+                self.view.post_error.clone_from(&self.view.warning);
+            }
+        }
+        views.send_replace(self.view.clone());
+    }
+    fn invalidate_transfer_view(&mut self, id: &str) {
+        if let Some(stale) = &mut self.stale_transfers {
+            stale.insert(id.to_owned());
+        }
+    }
+    fn transfer_view_current(&self, ids: &[String]) -> bool {
+        self.stale_transfers
+            .as_ref()
+            .is_some_and(|stale| stale.is_empty() || ids.iter().all(|id| !stale.contains(id)))
+    }
+    fn has_new_transfer_view(&self, since: u64, ids: &[String]) -> bool {
+        self.refresh_serial != since && self.transfer_view_current(ids)
+    }
     fn refresh(&mut self) -> Result<()> {
+        // A command can fail to refresh after a successful periodic update
+        // that the publication bridge has not seen yet.
+        self.stale_transfers = None;
         self.sync_retention()?;
         self.organization_error = self
             .sync_organization()
@@ -1030,10 +724,24 @@ impl Engine {
             .map(|host| host.manager.replica_scopes())
             .unwrap_or_default();
         self.native.replica_scopes(&scopes)?;
-        let native = self.native.snapshot()?;
-        self.refresh_serial = self.refresh_serial.wrapping_add(1);
-        let mut transfers = Vec::new();
+        // A failed deletion can lose its claim when the user pins the
+        // transfer again or a post needs it. Reopen only our own detachments.
         let mut changed = false;
+        if !self.failures.is_empty() {
+            for index in 0..self.store.records.len() {
+                let id = &self.store.records[index].id;
+                if matches!(self.failures.get(id), Some(TransferFailure::Cleanup))
+                    && !Self::pending_deletion(&self.store.retention, id)
+                {
+                    self.failures.remove(id);
+                    self.restore_registered(index);
+                    changed = true;
+                }
+            }
+        }
+        let native = self.native.snapshot()?;
+        let mut warnings = vec![native.warning, self.storage_warning.clone()];
+        let mut transfers = Vec::new();
         let by_id: std::collections::BTreeMap<_, _> = native
             .transfers
             .iter()
@@ -1044,6 +752,21 @@ impl Engine {
                 if record.active && !t.error.is_empty() {
                     record.active = false;
                     changed = true;
+                }
+                // Only undo our own startup pause. Resume the handle without
+                // granting Download once or changing an explicit Pause.
+                if self.cleanup_pauses.contains(&record.id)
+                    && (!record.active
+                        || !Self::pending_deletion(&self.store.retention, &record.id))
+                {
+                    self.cleanup_pauses.remove(&record.id);
+                    if record.active {
+                        if let Err(error) = self.native.resume(&record.id) {
+                            warnings.push(format!("Cannot resume {}: {error:#}", record.id));
+                            record.active = false;
+                            changed = true;
+                        }
+                    }
                 }
                 // Completed is an enabled transfer with no network activity.
                 // Quiesce libtorrent without changing the application's pause state.
@@ -1123,6 +846,8 @@ impl Engine {
                     },
                     warning: n.warning.clone(),
                     active: r.active,
+                    verification_pending: !r.active
+                        || matches!(n.state.as_str(), "Checking" | "Paused" | "Error"),
                     verified: n.verified,
                     total: n.total,
                     progress: if n.total > 0 {
@@ -1138,6 +863,7 @@ impl Engine {
                     files,
                     save_path: platform_fs::display_path(&r.path).display().to_string(),
                     held: r.held,
+                    can_resume: self.can_resume_metadata(r, !n.files.is_empty()),
                     approval_size: if r.held {
                         self.posts
                             .as_ref()
@@ -1156,13 +882,14 @@ impl Engine {
                     id: r.id.clone(),
                     name: r.id.clone(),
                     state: "Error".into(),
-                    error: self
-                        .failures
-                        .get(&r.id)
-                        .cloned()
-                        .unwrap_or_else(|| "Transfer unavailable".into()),
+                    error: match self.failures.get(&r.id) {
+                        Some(TransferFailure::Cleanup) => "Cleanup pending".into(),
+                        Some(TransferFailure::Message(message)) => message.clone(),
+                        None => "Transfer unavailable".into(),
+                    },
                     save_path: platform_fs::display_path(&r.path).display().to_string(),
                     held: r.held,
+                    can_resume: r.held && self.failures.contains_key(&r.id),
                     kind: r.kind.clone(),
                     post: r.post.clone(),
                     pinned: false,
@@ -1175,6 +902,24 @@ impl Engine {
         for transfer in &mut transfers {
             self.store.retention.decorate(transfer);
         }
+        let posts = self
+            .posts
+            .as_ref()
+            .map(|h| h.manager.views())
+            .unwrap_or_default();
+        let subscriptions = self
+            .posts
+            .as_ref()
+            .map(|host| {
+                posts
+                    .iter()
+                    .filter_map(|post| {
+                        host.subscription(&post.id)
+                            .map(|key| (post.id.clone(), key))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.view = Snapshot {
             storage_progress: String::new(),
             initial_post: self.view.initial_post.clone(),
@@ -1189,7 +934,7 @@ impl Engine {
             publisher_names: self.store.publisher_names.effective(),
             dht_nodes: native.dht_nodes,
             listen_port: native.listen_port,
-            warning: [native.warning, self.storage_warning.clone()]
+            warning: warnings
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -1201,11 +946,8 @@ impl Engine {
                 .unwrap_or_default(),
             ready: true,
             editable_posts: vec![],
-            posts: self
-                .posts
-                .as_ref()
-                .map(|h| h.manager.views())
-                .unwrap_or_default(),
+            subscriptions,
+            posts,
             organization: self.organization.view(self.organization_error.clone()),
             cleanup: self.store.retention.jobs.values().cloned().collect(),
             post_time_ms: self.posts.as_ref().map_or(0, |h| h.now()),
@@ -1237,6 +979,8 @@ impl Engine {
             }
         }
         self.view.library_posts = library::project(&self.view);
+        self.refresh_serial = self.refresh_serial.wrapping_add(1);
+        self.stale_transfers = Some(Default::default());
         Ok(())
     }
     fn checkpoint(&mut self) -> Result<()> {
@@ -1341,14 +1085,41 @@ async fn index(State(app): State<Arc<App>>) -> Response {
     response.headers_mut().insert(header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob: data: http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'".parse().unwrap());
     response
 }
-async fn snapshot(State(app): State<Arc<App>>) -> Json<Snapshot> {
-    Json(app.view.borrow().clone())
+#[derive(Serialize)]
+struct Observed<T> {
+    snapshot_epoch: &'static str,
+    snapshot_serial: u64,
+    #[serde(flatten)]
+    value: T,
+}
+
+fn snapshot_epoch() -> &'static str {
+    static EPOCH: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{}-{}", std::process::id(), organization::now_us()));
+    &EPOCH
+}
+
+// A reconnect can still deliver a notification observed before a deletion.
+// Only a process restart resets the counter. Hold the watch borrow until
+// the read has been ordered alongside the other transport and deletion replies.
+fn observe<T: Clone>(value: &T) -> Observed<T> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Observed {
+        snapshot_epoch: snapshot_epoch(),
+        snapshot_serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        value: value.clone(),
+    }
+}
+
+async fn snapshot(State(app): State<Arc<App>>) -> Json<Observed<Snapshot>> {
+    Json(observe(&*app.view.borrow()))
 }
 async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
     let mut rx = app.view.clone();
     let mut update = app.updates.view.clone();
     let stream = async_stream::stream! {
-        let initial = { rx.borrow_and_update().clone() };
+        let initial = observe(&*rx.borrow_and_update());
         yield Ok::<_,Infallible>(Event::default().event("snapshot").json_data(initial).unwrap());
         let initial = { update.borrow_and_update().clone() };
         yield Ok(Event::default().event("application_update").json_data(initial).unwrap());
@@ -1356,7 +1127,7 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
             tokio::select! {
                 changed=rx.changed()=>{
                     if changed.is_err(){break;}
-                    let value={rx.borrow_and_update().clone()};
+                    let value=observe(&*rx.borrow_and_update());
                     yield Ok(Event::default().event("snapshot").json_data(value).unwrap());
                 },
                 changed=update.changed()=>{
@@ -1369,15 +1140,26 @@ async fn events(State(app): State<Arc<App>>) -> impl IntoResponse {
     };
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
 }
+// A client can disconnect after the first actor has committed. Keep
+// serialization and the update lease through the last actor's acknowledgement.
+async fn finish_locked<T: Send + 'static>(
+    updates: &Arc<updates::gate::Gate>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    let lease = updates.acquire().context("Application is restarting")?;
+    Ok(tokio::spawn(async move {
+        let _hold = (lease, guard);
+        work.await
+    })
+    .await?)
+}
+
 async fn engine_call(
     app: &App,
     command: Command,
 ) -> std::result::Result<serde_json::Value, String> {
-    let (tx, rx) = oneshot::channel();
-    app.jobs
-        .try_send(Job { command, reply: tx })
-        .map_err(|_| "Engine busy or stopped".to_string())?;
-    rx.await.map_err(|_| "Engine stopped".to_string())?
+    app.jobs.call(command).await
 }
 async fn command(
     State(app): State<Arc<App>>,
@@ -1417,12 +1199,13 @@ async fn command(
             Err(error) => api_error(StatusCode::BAD_REQUEST, error),
         };
     }
-    if let Command::PreparePostEdit { .. } = &command {
+    if let Command::PreparePostEdit { instance, .. } = &command {
+        let instance = instance.clone();
         return match engine_call(&app, command).await {
             Ok(source) => match serde_json::from_value::<publishing::Command>(
                 serde_json::json!({"action":"prepare_edit","magnet":source["magnet"],"title":source["title"],"record":source["record"]}),
             ) {
-                Ok(command) => match app.publishing.call(command).await {
+                Ok(command) => match app.publishing.call_for(command, instance).await {
                     Ok(value) => Json(value).into_response(),
                     Err(error) => api_error(StatusCode::BAD_REQUEST, error),
                 },
@@ -1431,86 +1214,39 @@ async fn command(
             Err(error) => api_error(StatusCode::BAD_REQUEST, error),
         };
     }
-    if let Command::DeletePost {
-        post_kind,
-        id,
-        revision,
-    } = &command
-    {
-        let target = lifecycle::Target::Post {
-            post_kind: post_kind.clone(),
-            id: id.clone(),
-        };
-        let begun = match engine_call(
-            &app,
-            Command::BeginPostDelete {
-                target,
-                revision: revision.clone(),
-            },
+    if matches!(command, Command::FollowPost { .. }) {
+        // The publishing worker shares the last navigation slot with the engine.
+        // Hold the turn through the engine's reply, even after a disconnect.
+        let guard = app.publishing.admission.clone().lock_owned().await;
+        return finish_locked(
+            &app.updates.gate,
+            guard,
+            execute_command(app.clone(), command),
         )
         .await
-        {
-            Ok(v) => v,
-            Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
-        };
-        let job = begun["job"].as_u64().unwrap();
-        if post_kind == "own" {
-            if let Err(error) = app
-                .publishing
-                .call(publishing::Command::RemovePost { id: id.clone() })
-                .await
-            {
-                let _ = engine_call(&app, Command::AbortPostDelete { job }).await;
-                return api_error(StatusCode::BAD_REQUEST, error);
-            }
-        }
-        return match engine_call(&app, Command::FinishPostDelete { job }).await {
-            Ok(value) => Json(value).into_response(),
-            Err(error) => {
-                let _ = engine_call(
-                    &app,
-                    Command::FailCleanup {
-                        job,
-                        error: error.clone(),
-                    },
-                )
-                .await;
-                api_error(StatusCode::BAD_REQUEST, error)
-            }
-        };
+        .unwrap_or_else(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
-    if let Command::RetryCleanup { id } = &command {
-        let job = app
-            .view
-            .borrow()
-            .cleanup
-            .iter()
-            .find(|j| j.id == *id)
-            .cloned();
-        if let Some(job) = job {
-            if !job.detached {
-                if let lifecycle::Target::Post { post_kind, id } = &job.target {
-                    if post_kind == "own"
-                        && app
-                            .publishing
-                            .view
-                            .borrow()
-                            .posts
-                            .iter()
-                            .any(|p| &p.id == id)
-                    {
-                        if let Err(error) = app
-                            .publishing
-                            .call(publishing::Command::RemovePost { id: id.clone() })
-                            .await
-                        {
-                            return api_error(StatusCode::BAD_REQUEST, error);
-                        }
+    match removals::Request::try_from(command) {
+        Ok(request) => {
+            let guard = app.removals.lock().await;
+            let work = app.clone();
+            finish_locked(&app.updates.gate, guard, async move {
+                match work.removals.execute(request).await {
+                    Ok(removals::Outcome::Complete(value)) => Json(observe(&value)).into_response(),
+                    Ok(removals::Outcome::RetryCleanup { id }) => {
+                        execute_command(work, Command::RetryCleanup { id }).await
                     }
+                    Err(error) => api_error(StatusCode::BAD_REQUEST, error),
                 }
-            }
+            })
+            .await
+            .unwrap_or_else(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))
         }
+        Err(command) => execute_command(app, command).await,
     }
+}
+
+async fn execute_command(app: Arc<App>, command: Command) -> Response {
     let _storage = if matches!(
         &command,
         Command::Configure {
@@ -1530,10 +1266,28 @@ async fn command(
     } else {
         None
     };
+    let include_settings = matches!(
+        &command,
+        Command::Configure {
+            include_settings: true,
+            ..
+        } | Command::SetImagePreferences {
+            include_settings: true,
+            ..
+        }
+    );
     let read_body = matches!(&command, Command::ReadCatalogBody { .. });
     let read_content = matches!(&command, Command::ReadContent { .. });
     let (tx, rx) = oneshot::channel();
-    if app.jobs.try_send(Job { command, reply: tx }).is_err() {
+    if app
+        .jobs
+        .try_send(Job {
+            command,
+            reply: tx,
+            verified: None,
+        })
+        .is_err()
+    {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Engine busy or stopped; retry shortly",
@@ -1541,6 +1295,14 @@ async fn command(
     }
     match rx.await {
         Ok(Ok(mut result)) => {
+            if include_settings {
+                // Other windows can write before this reply is delivered. Use the same
+                // observation order as GET and SSE without requiring another full read.
+                let view = app.view.borrow();
+                result["settings"] = serde_json::json!(&view.settings);
+                result["automatic"] = serde_json::json!(view.image_preferences.automatic);
+                return Json(observe(&result)).into_response();
+            }
             if read_content {
                 let path = result
                     .as_object_mut()
@@ -1568,13 +1330,31 @@ async fn command(
             }
             Json(result).into_response()
         }
-        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => {
+            if let Some(conflict) = e.downcast_ref::<post_settings::Conflict>() {
+                let status = if matches!(conflict, post_settings::Conflict::Subscription) {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::CONFLICT
+                };
+                (status,Json(serde_json::json!({"error":conflict.to_string(),"settings_conflict":conflict}))).into_response()
+            } else if let Some(conflict) = e.downcast_ref::<configuration::Conflict>() {
+                conflict.response()
+            } else {
+                api_error(StatusCode::BAD_REQUEST, format!("{e:#}"))
+            }
+        }
         Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "Engine stopped"),
     }
 }
 async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
     let (content_type, bytes): (&str, &[u8]) = match name.as_str() {
         "peers.js" => ("text/javascript", include_bytes!("../../ui/dist/peers.js")),
+        "draft.js" => ("text/javascript", include_bytes!("../../ui/dist/draft.js")),
+        "draft-tracker.js" => (
+            "text/javascript",
+            include_bytes!("../../ui/dist/draft-tracker.js"),
+        ),
         "creation.js" => (
             "text/javascript",
             include_bytes!("../../ui/dist/creation.js"),
@@ -1586,6 +1366,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
         "file-imports.js" => (
             "text/javascript",
             include_bytes!("../../ui/dist/file-imports.js"),
+        ),
+        "settings.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../ui/dist/settings.js"),
         ),
         "storage.js" => (
             "text/javascript",
@@ -1652,6 +1436,10 @@ async fn asset(axum::extract::Path(name): axum::extract::Path<String>) -> Respon
             include_bytes!("../../ui/dist/content.js"),
         ),
         "reader.js" => ("text/javascript", include_bytes!("../../ui/dist/reader.js")),
+        "reader-settings.js" => (
+            "text/javascript",
+            include_bytes!("../../ui/dist/reader-settings.js"),
+        ),
         "types.js" => ("text/javascript", include_bytes!("../../ui/dist/types.js")),
         "app.css" => ("text/css", include_bytes!("../../ui/dist/app.css")),
         "basecoat.css" => ("text/css", include_bytes!("../../ui/dist/basecoat.css")),
@@ -1778,6 +1566,7 @@ async fn run() -> Result<()> {
         warning: String::new(),
         ready: false,
         posts: vec![],
+        subscriptions: BTreeMap::new(),
         editable_posts: vec![],
         post_error: String::new(),
         post_time_ms: 0,
@@ -1794,11 +1583,12 @@ async fn run() -> Result<()> {
     }
     let creation = creation::Service::new(&dir)?;
     let (publication_tx, publication_rx) = mpsc::sync_channel(16);
-    let (publishing, publishing_thread) = publishing::start(&dir, publication_tx)?;
+    let (publishing, publishing_thread) =
+        publishing::start(&dir, publication_tx, &store.retention)?;
     let publication_view = publishing.view.clone();
     let publication_client = publishing.clone();
     let (views, view) = watch::channel(first);
-    let (queue, receiver) = mpsc::sync_channel::<Job>(32);
+    let (queue, receiver) = mpsc::sync_channel::<Job>(JOB_CAPACITY);
     let (wake, ready) = mpsc::sync_channel(1);
     let jobs = EngineJobs {
         queue,
@@ -1809,11 +1599,20 @@ async fn run() -> Result<()> {
     let gateway = dht_gateway::Gateway::new(tokio::runtime::Handle::current());
     let post_read = Arc::new(post_read::Service::new(&dir)?);
     let engine_post_read = post_read.clone();
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine_closing = closing.clone();
     let thread = std::thread::spawn(move || -> Result<()> {
+        let claims = posts::RecoveryClaims::from_view(&publication_view.borrow());
         let mut engine =
-            match Engine::new(&args, dir, store, locks, gateway).and_then(|mut engine| {
+            match Engine::new(&args, dir, store, locks, gateway, claims).and_then(|mut engine| {
                 engine.updates = Some(views.clone());
                 engine.native.set_bridge_wake(wake)?;
+                engine.post_read = Some(engine_post_read);
+                engine.publication_native = Some(publishing::Bridge::new(publication_rx));
+                engine.publication_view = Some(publication_view);
+                engine.publication_client = Some(publication_client);
+                engine.restore_author()?;
+                engine.refresh()?;
                 Ok(engine)
             }) {
                 Ok(e) => e,
@@ -1822,35 +1621,35 @@ async fn run() -> Result<()> {
                     return Err(e);
                 }
             };
-        engine.post_read = Some(engine_post_read);
-        engine.publication_native = Some(publishing::Bridge::new(publication_rx));
-        engine.publication_view = Some(publication_view);
-        engine.publication_client = Some(publication_client);
-        engine.restore_author()?;
-        engine.refresh()?;
         views.send_replace(engine.view.clone());
         let _ = init_tx.send(Ok(()));
         let mut checkpoint = Instant::now();
         let mut refresh = Instant::now();
         let interval = Duration::from_millis(200);
         let mut tick = Instant::now();
+        let mut checks = storage::orphans::Requests::default();
         loop {
             if stopping.try_recv().is_ok() {
                 break;
             }
-            let job = match receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
-                    let _ = ready.recv_timeout(interval.saturating_sub(tick.elapsed()));
-                    receiver.try_recv()
+            let closing = engine_closing.load(std::sync::atomic::Ordering::Acquire);
+            let job = if let Some(job) = checks.ready(closing) {
+                Ok(job)
+            } else {
+                match receiver.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let _ = ready.recv_timeout(interval.saturating_sub(tick.elapsed()));
+                        receiver.try_recv()
+                    }
+                    next => next,
                 }
-                next => next,
             };
             if engine.storage_interrupted {
                 // A partially moved payload belongs to the durable relocation
                 // journal. No further callbacks may write the old registry.
                 match job {
                     Ok(job) => {
-                        let _ = job.reply.send(Err(engine.storage_warning.clone()));
+                        let _ = job.reply.send(Err(anyhow!(engine.storage_warning.clone())));
                     }
                     Err(mpsc::TryRecvError::Disconnected) => break,
                     Err(mpsc::TryRecvError::Empty) => (),
@@ -1861,78 +1660,21 @@ async fn run() -> Result<()> {
             match job {
                 Ok(job) => {
                     let _ = ready.try_recv();
-                    let read_only = matches!(
-                        &job.command,
-                        Command::StoragePlan { .. }
-                            | Command::StorageOpen { .. }
-                            | Command::StorageList
-                            | Command::ReadPeers { .. }
-                            | Command::ReadPostHistory { .. }
-                            | Command::ReadPostVersion { .. }
-                            | Command::ReadCatalogBody { .. }
-                            | Command::ReadContent { .. }
-                            | Command::ReadCatalogEntry { .. }
-                            | Command::ReadLinkTargets { .. }
-                            | Command::CatalogPage { .. }
-                            | Command::NewsPage { .. }
-                            | Command::ReadImage { .. }
-                            | Command::InspectSource { .. }
-                            | Command::PreparePostEdit { .. }
-                    );
-                    let result = match job.command {
-                        Command::PreparePostEdit{id} => (|| -> Result<serde_json::Value> {
-                            let publication=engine.publication_view.as_ref().context("Publishing unavailable")?.borrow();
-                            if let Some(post)=publication.posts.iter().find(|p|p.id==id){return Ok(serde_json::json!({"magnet":post.magnet,"title":post.title,"record":null}));}
-                            let manager=&engine.posts.as_ref().context("Post service unavailable")?.manager;
-                            let post=manager.views().into_iter().find(|p|p.id==id).context("Post unavailable")?;
-                            Ok(serde_json::json!({"magnet":post.magnet,"title":post.name,"record":manager.latest_record(&id)?.map(|record|serde_json::to_string(&record)).transpose()?}))
-                        })(),
-                        Command::StorageList=>engine.storage_list(),
-                        Command::StorageRecover{id,data}=>engine.recover_orphan(&id,data),
-                        Command::StorageDelete{id}=>engine.delete_orphan(&id),
-                        Command::StorageOpen{id}=>engine.open_orphan(&id),
-                        Command::StoragePlan{path}=>engine.storage_plan(&path).and_then(|p|Ok(serde_json::to_value(p)?)),
-                        Command::TakeInitialPost => { let result=post_state::take_initial_post(&engine.dir); if result.is_ok(){engine.view.initial_post=None;} result.map(|id|serde_json::json!({"id":id})) },
-                        Command::ReadPostVersion{post,catalog,sequence}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.read_post_version(&post,&catalog,sequence.as_deref()).map_err(Into::into)).map(|sequence|serde_json::json!({"sequence":sequence})),
-                        Command::ReadPostHistory{post_kind,id}=>engine.read_post_history(&post_kind,&id),
-                        Command::ReadPeers{id}=>peers::read(&engine.native, &id),
-                        Command::ReadImage{id,path}=>engine.image_source(&id,&path),
-                        Command::InspectSource{uri}=>normalize_magnet_input(&uri).map_err(Into::into).and_then(|uri| {
-                            let id=engine.native.inspect(TorrentSource::Magnet(&uri))?;
-                            Ok(serde_json::json!({"ok":true,"kind":"torrent","uri":uri,"id":id}))
-                        }),
-                        Command::PreviewRemoval{target}=>engine.removal_preview(target),
-                        Command::BeginPostDelete{target,revision}=>engine.begin_removal(target,&revision),
-                        Command::FinishPostDelete{job}=>engine.finish_post_removal(job),
-                        Command::AbortPostDelete{job}=>engine.cancel_removal(job),
-                        Command::SetPin{id,pinned,revision}=>engine.set_pin(&id,pinned,revision.as_deref()),
-                        Command::FailCleanup{job,error}=>engine.change_retention(|g|{g.jobs.get_mut(&job).context("Cleanup unavailable")?.error=error;Ok(())}).map(|()|serde_json::json!({"ok":true})),
-                        Command::NewsPage{offset,anchor,hide_read}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.news_page(offset,anchor.as_deref(),hide_read).map_err(Into::into)).and_then(|p|serde_json::to_value(p).map_err(Into::into)),
-                        Command::ReadContent{id,parent,index,offset}=>engine.read_content(&id,parent.as_deref(),index,offset),
-                        Command::ReadCatalogEntry{id,path} => engine.with_reader(|reader| Ok(serde_json::json!(reader.entry_by_path(&id,&path)?))),
-                        Command::ReadLinkTargets { id, post, paths } => engine.read_link_targets(&id, post.as_deref(), &paths),
-                        Command::ReadCatalogBody{post,catalog}=>engine.catalog_body(&post,&catalog).map(|p|serde_json::json!({"path":p})),
-                        Command::CatalogPage{post,catalog,offset}=>engine.posts.as_ref().context("Post service unavailable").and_then(|h|h.manager.page(&post,&catalog,offset).map_err(Into::into)).map(|p|{
-                            let dates = engine.catalog_dates(&p.catalog.id);
-                            serde_json::json!({"catalog":p.catalog,"entries":p.entries,"offset":p.offset,"total":p.total,"created_at":dates.and_then(|d|d.created_at),"updated_at":dates.map(|d|d.updated_at)})
-                        }),
-                        c=>engine.apply(c).map(|()|serde_json::json!({"ok":true})),
-                    }.map_err(|e|format!("{e:#}"));
-                    if engine.storage_interrupted {
-                        engine.publication_native = None;
-                        engine.view.storage_progress.clear();
-                        engine.view.warning = engine.storage_warning.clone();
-                        views.send_replace(engine.view.clone());
-                        let _ = job.reply.send(result);
-                        continue;
-                    }
-                    if !read_only {
-                        if let Err(e) = engine.refresh() {
-                            engine.view.warning = format!("Engine: {e:#}");
+                    if let Some(job) = checks.prepare(&mut engine, job, closing) {
+                        let (update, result) = engine.dispatch(job.command, job.verified.as_ref());
+                        if engine.storage_interrupted {
+                            engine.publication_native = None;
+                            engine.view.storage_progress.clear();
+                            engine.view.warning = engine.storage_warning.clone();
+                            views.send_replace(engine.view.clone());
+                            let _ = job.reply.send(result);
+                            continue;
                         }
-                        views.send_replace(engine.view.clone());
+                        if update == SnapshotUpdate::Refresh {
+                            engine.publish_view(&views);
+                        }
+                        let _ = job.reply.send(result);
                     }
-                    let _ = job.reply.send(result);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break,
                 Err(mpsc::TryRecvError::Empty) if tick.elapsed() < interval => {
@@ -1950,10 +1692,7 @@ async fn run() -> Result<()> {
             engine.gateway.tick(&mut engine.native);
             engine.cleanup_tick();
             if refresh.elapsed() >= Duration::from_secs(1) {
-                if let Err(e) = engine.refresh() {
-                    engine.view.warning = format!("Engine: {e:#}");
-                }
-                views.send_replace(engine.view.clone());
+                engine.publish_view(&views);
                 refresh = Instant::now();
             }
             if checkpoint.elapsed() >= Duration::from_secs(30) {
@@ -1965,6 +1704,8 @@ async fn run() -> Result<()> {
             }
             tick = Instant::now();
         }
+        drop(checks);
+        engine.cleanup_check = None;
         engine.gateway.stop();
         if !engine.storage_interrupted {
             engine.persist()?;
@@ -1984,7 +1725,16 @@ async fn run() -> Result<()> {
     let updates = updates::Service::new(creation.directory(), update_isolated, address.port())?;
     let mut restarting = updates.restart();
     let app = Arc::new(App {
-        source_preview: source_preview::Service::new(update_isolated, preview_bootstrap),
+        removals: Arc::new(removals::Service::new(
+            jobs.clone(),
+            publishing.clone(),
+            view.clone(),
+        )),
+        source_preview: source_preview::Service::new(
+            update_isolated,
+            preview_bootstrap,
+            closing.clone(),
+        ),
         post_read,
         updates: updates.clone(),
         imports: file_imports::Service::new(creation.directory())?,
@@ -2010,39 +1760,11 @@ async fn run() -> Result<()> {
         }
     });
     let recovery = app.clone();
+    let pending = recovery.view.borrow().cleanup.clone();
     tokio::spawn(async move {
-        let pending = recovery.view.borrow().cleanup.clone();
-        for job in pending.into_iter().filter(|j| !j.detached) {
-            if let lifecycle::Target::Post { post_kind, id } = &job.target {
-                if post_kind == "own" {
-                    let exists = recovery
-                        .publishing
-                        .view
-                        .borrow()
-                        .posts
-                        .iter()
-                        .any(|p| &p.id == id);
-                    if exists {
-                        if let Err(error) = recovery
-                            .publishing
-                            .call(publishing::Command::RemovePost { id: id.clone() })
-                            .await
-                        {
-                            let _ =
-                                engine_call(&recovery, Command::FailCleanup { job: job.id, error })
-                                    .await;
-                            continue;
-                        }
-                    }
-                }
-            }
-            if let Err(error) =
-                engine_call(&recovery, Command::FinishPostDelete { job: job.id }).await
-            {
-                let _ = engine_call(&recovery, Command::FailCleanup { job: job.id, error }).await;
-            }
-        }
+        recovery.removals.recover(pending).await;
     });
+    let removals = app.removals.clone();
     let router = Router::new()
         .route("/", get(index))
         .route("/{name}", get(asset))
@@ -2124,7 +1846,11 @@ async fn run() -> Result<()> {
                 };
                 restart_reason.store(restart, std::sync::atomic::Ordering::SeqCst);
             }
+            closing.store(true, std::sync::atomic::Ordering::Release);
             closing_updates.shutdown();
+            // Disconnected clients can still have an accepted write in flight.
+            let _removals = removals.lock().await;
+            let _drafts = creation.gate.lock().await;
             creation.close().await;
             let _ = stop.send(());
         })
@@ -2149,6 +1875,99 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_deletions_wait_for_their_last_command_without_replaying_it() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        for command in [
+            Command::AbortPostDelete { job: 17 },
+            Command::FinishPostDelete { job: 17 },
+            Command::FailCleanup {
+                job: 17,
+                error: "busy".into(),
+            },
+        ] {
+            let (queue, requests) = mpsc::sync_channel(1);
+            let (wake, ready) = mpsc::sync_channel(1);
+            queue
+                .send(Job {
+                    command: Command::TakeInitialPost,
+                    verified: None,
+                    reply: oneshot::channel().0,
+                })
+                .unwrap();
+            let engine = EngineJobs { queue, wake };
+            let begin = Command::BeginPostDelete {
+                target: lifecycle::Target::Post {
+                    post_kind: "own".into(),
+                    id: "a".repeat(40),
+                },
+                instance: None,
+                subscription: None,
+                revision: "1".into(),
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                Box::pin(engine.call(begin)).as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Err(_))
+            ));
+            let expected = std::mem::discriminant(&command);
+            let mut finish = Box::pin(engine.call(command));
+            assert!(finish.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                requests.try_recv().unwrap().command,
+                Command::TakeInitialPost
+            ));
+            let actor = std::thread::spawn(move || {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                let next = requests.try_recv().unwrap();
+                assert_eq!(std::mem::discriminant(&next.command), expected);
+                next.reply
+                    .send(Err(anyhow::anyhow!("terminal failure")))
+                    .unwrap();
+                requests
+            });
+            assert_eq!(finish.await.unwrap_err(), "terminal failure");
+            let requests = actor.join().unwrap();
+            assert!(requests.try_recv().is_err());
+            drop(requests);
+            assert!(engine
+                .call(Command::AbortPostDelete { job: 18 })
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_release_a_write_or_let_an_update_overtake_it() {
+        let gate = Arc::new(updates::gate::Gate::default());
+        let serial = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = serial.clone().lock_owned().await;
+        let (entered, start) = oneshot::channel();
+        let (finish, release) = oneshot::channel();
+        let updates = gate.clone();
+        let request = tokio::spawn(async move {
+            finish_locked(&updates, guard, async move {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            })
+            .await
+            .unwrap()
+        });
+        start.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        gate.waiting(true);
+        assert!(serial.try_lock().is_err());
+        assert!(!gate.begin_apply());
+        finish.send(()).unwrap();
+        let _done = serial.lock().await;
+        assert!(gate.begin_apply());
+    }
+
     #[test]
     fn default_and_one_time_registry_migration() {
         let home = Path::new("/fixture-home");

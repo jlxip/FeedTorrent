@@ -256,7 +256,10 @@ export class PeerList {
         country.append(flag);
         country.addEventListener('mouseenter', () => this.showCountry(country));
         country.addEventListener('focus', () => this.showCountry(country));
-        country.addEventListener('click', () => this.showCountry(country));
+        country.addEventListener('click', () => {
+          country.focus({ preventScroll: true });
+          this.showCountry(country);
+        });
         country.addEventListener('mouseleave', () => this.leave());
         country.addEventListener('blur', () => this.leave());
         peer.append(country, address);

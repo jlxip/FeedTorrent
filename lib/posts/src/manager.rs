@@ -2,10 +2,13 @@ use crate::model::*;
 use feedtorrent_bep::{
     bep44::{select_mutable, MutableKey, MutableRecord},
     bep46::{self, TorrentPointer},
-    bep49::{self, EntryKind, Feed, ItemContent},
+    bep49::{self, Feed, ItemContent},
 };
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
 #[path = "authorization.rs"]
 mod authorization;
 #[path = "latest.rs"]
@@ -14,12 +17,24 @@ mod latest;
 mod news;
 #[path = "renewal.rs"]
 mod renewal;
+#[path = "views.rs"]
+mod views;
 use renewal::Renewal;
 const MAX_WORK: usize = 32;
 const MISSING_POST_RETRY_MS: u64 = 5_000;
+// Both terminal states avoid immediate rereads. Only a successful read
+// can contribute a component to the catalog's replica manifest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryRead {
+    Pending,
+    Indexed,
+    Failed,
+}
 #[derive(Clone)]
 struct Visit {
     origin: Origin,
+    // For retention only. A link URI identifies the child, not its parent.
+    link_parents: BTreeSet<String>,
     head: bool,
     trusted: bool,
     meta: Option<Feed>,
@@ -28,15 +43,37 @@ struct Visit {
     error: String,
     foreign: Option<String>,
     entries: BTreeMap<usize, EntryView>,
-    reads: BTreeMap<usize, bool>,
+    reads: BTreeMap<usize, EntryRead>,
     stage: bool,
     approve: bool,
     approved: bool,
 }
 impl Visit {
+    fn read_failed(&mut self, index: usize, message: String) {
+        self.reads.insert(index, EntryRead::Failed);
+        if let Some(entry) = self.entries.get_mut(&index) {
+            entry.error = message;
+            entry.state = "Error".into();
+        }
+    }
+
+    fn retry_entries(&mut self, matches: impl Fn(&EntryView) -> bool) {
+        for (index, entry) in &mut self.entries {
+            let read = self.reads.get(index);
+            if matches(entry) && (!entry.error.is_empty() || read == Some(&EntryRead::Failed)) {
+                entry.error.clear();
+                // Another retry may already be reading this entry.
+                if read != Some(&EntryRead::Pending) {
+                    self.reads.remove(index);
+                }
+            }
+        }
+    }
+
     fn new(origin: Origin, head: bool) -> Self {
         Self {
             origin,
+            link_parents: BTreeSet::new(),
             head,
             trusted: true,
             meta: None,
@@ -64,6 +101,7 @@ enum Work {
 #[derive(Clone, Default)]
 struct Runtime {
     head: Option<String>,
+    head_sequence: Option<i64>,
     error: String,
     next_check: u64,
     checking: bool,
@@ -89,6 +127,60 @@ pub struct PostManager {
     content_totals: BTreeMap<(String, String), u64>,
     content_failures: BTreeMap<(String, String), String>,
     authorized: std::collections::BTreeSet<String>,
+}
+// Derived from one subscription for a single scheduling or snapshot pass.
+// Neither pass can change an item's verified parent.
+#[derive(Default)]
+struct CatalogPass {
+    latest: OnceCell<BTreeSet<String>>,
+    manual_paths: OnceCell<BTreeSet<String>>,
+    history_rows: OnceCell<BTreeMap<String, BTreeSet<usize>>>,
+}
+
+// Indexing a catalog does not necessarily request its contents.
+#[derive(Clone, Copy)]
+struct CatalogSelection<'a> {
+    requested: bool,
+    mode: Mode,
+    history: bool,
+    post: &'a str,
+    pass: Option<&'a CatalogPass>,
+}
+impl CatalogSelection<'_> {
+    fn manual_only(self) -> bool {
+        self.mode == Mode::LatestRecursiveMirror && !self.requested
+    }
+    fn mirrors_payloads(self) -> bool {
+        matches!(self.mode, Mode::MirrorAll | Mode::LatestRecursiveMirror)
+    }
+    fn automatic_entry(self, manager: &PostManager, row: &EntryView) -> bool {
+        match row.kind.as_str() {
+            "torrent" => self.mirrors_payloads() && !self.history,
+            "catalog" => {
+                self.mode != Mode::CurrentCatalog
+                    && (!self.history
+                        || row.infohash.as_ref().is_some_and(|child| {
+                            manager.manual_path_needed(self.post, child, self.pass)
+                        }))
+            }
+            _ => false,
+        }
+    }
+}
+impl Subscription {
+    fn manual_item(&self, catalog: &str, index: usize) -> bool {
+        !self.manual_items.is_empty() && self.manual_items.contains(&(catalog.to_owned(), index))
+    }
+}
+impl Checkpoint {
+    fn resume(&mut self, id: &str, approve: bool) -> Result<bool> {
+        hash(id)?;
+        let paused = self.suppressed.remove(id);
+        if approve {
+            self.approvals.insert(id.into());
+        }
+        Ok(paused || approve)
+    }
 }
 impl Default for PostManager {
     fn default() -> Self {
@@ -120,16 +212,26 @@ impl PostManager {
         if bytes.len() > 32 * 1024 * 1024 {
             return Err(err("Post checkpoint exceeds 32 MiB"));
         }
-        let state: Checkpoint = serde_json::from_slice(bytes).map_err(err)?;
+        let mut state: Checkpoint = serde_json::from_slice(bytes).map_err(err)?;
         let legacy = state.version == 1;
         if !matches!(state.version, 1..=3) {
             return Err(err("Unsupported post checkpoint version"));
         }
-        for (id, s) in &state.posts {
+        let mut m = Self::new();
+        for (id, s) in &mut state.posts {
             s.config.validate()?;
             let key = identity(&s.magnet)?;
             if hex(&key.target()) != *id {
                 return Err(err("Post identity mismatch"));
+            }
+            // Match follow_with_record for profile magnets saved with an explicit
+            // empty salt or other equivalent spellings, including old unfollows.
+            if key.salt().is_empty() {
+                let uri = bep46::format_magnet(&key);
+                if s.magnet != uri {
+                    s.magnet = uri;
+                    m.dirty = true;
+                }
             }
             let mut known = None;
             for record in &s.records {
@@ -145,7 +247,6 @@ impl PostManager {
         for h in state.suppressed.iter().chain(&state.approvals) {
             hash(h)?;
         }
-        let mut m = Self::new();
         for (post, refs) in &state.references {
             if !state.posts.contains_key(post) {
                 return Err(err("Reference has unknown post"));
@@ -187,7 +288,16 @@ impl PostManager {
         Ok(m)
     }
     pub fn checkpoint(&self) -> Result<Vec<u8>> {
+        self.encode_checkpoint(self.state.clone())
+    }
+    /// Preview the permission to persist alongside a resumed transfer. No work
+    /// is scheduled until the host commits the change with the matching call.
+    pub fn resume_checkpoint(&self, id: &str, approve: bool) -> Result<Vec<u8>> {
         let mut state = self.state.clone();
+        state.resume(id, approve)?;
+        self.encode_checkpoint(state)
+    }
+    fn encode_checkpoint(&self, mut state: Checkpoint) -> Result<Vec<u8>> {
         for ((post, id), v) in &self.visits {
             if let Some(r) = state.references.get_mut(post).and_then(|r| r.get_mut(id)) {
                 r.pending = !v.ready;
@@ -198,6 +308,14 @@ impl PostManager {
             return Err(err("Post checkpoint exceeds 32 MiB"));
         }
         Ok(bytes)
+    }
+    /// Hosts acknowledging exact bytes must persist any representation change
+    /// after restore, even when the decoded subscriptions are identical.
+    pub fn require_exact_checkpoint(&mut self, saved: &[u8]) -> Result<()> {
+        if !self.dirty && self.checkpoint()? != saved {
+            self.dirty = true;
+        }
+        Ok(())
     }
     pub fn dirty(&self) -> bool {
         self.dirty
@@ -249,14 +367,18 @@ impl PostManager {
     }
     // Metadata staging starts an ordinary long-lived transfer. Waiting for a
     // missing swarm must not occupy the short-operation budget indefinitely.
-    fn work_load(&self) -> usize {
-        self.pending
-            .values()
-            .filter(|w| !matches!(w, Work::Stage(..)))
-            .count()
+    fn at_capacity(&self) -> bool {
+        self.out.len() >= MAX_WORK
+            || self
+                .pending
+                .values()
+                .filter(|w| !matches!(w, Work::Stage(..)))
+                .take(MAX_WORK)
+                .count()
+                >= MAX_WORK
     }
     fn new_work(&mut self, work: Work) -> Option<WorkId> {
-        if self.work_load() >= MAX_WORK || self.out.len() >= MAX_WORK {
+        if self.at_capacity() {
             return None;
         }
         self.next = self.next.checked_add(1)?;
@@ -323,14 +445,20 @@ impl PostManager {
             .entry((post.into(), id.into()))
             .or_insert_with(|| Visit::new(origin.clone(), head));
         v.origin = origin;
-        if head && !v.head {
-            v.meta = None;
-            v.foreign = None;
-            v.stage = false;
-            v.error.clear();
-        }
+        let promote = head && !v.head;
         v.head |= head;
         v.trusted = true;
+        if promote {
+            v.foreign = None;
+            v.error.clear();
+            // The same catalog may already be staging. Only completed
+            // metadata needs a fresh check under its new role as head.
+            if v.meta.take().is_some() {
+                v.stage = false;
+                v.reads.retain(|_, state| *state != EntryRead::Pending);
+                self.retire_reads(Some(post), id);
+            }
+        }
     }
     pub fn start(&mut self, now: u64) {
         self.now = now;
@@ -380,25 +508,37 @@ impl PostManager {
                 magnet: bep46::format_magnet(&key),
                 config: config.clone(),
                 followed: true,
+                generation: 0,
                 records: vec![],
                 manual_catalogs: Default::default(),
                 manual_items: Default::default(),
             });
+        if refollow {
+            s.generation = s
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| err("Too many subscriptions"))?;
+        }
         s.followed = true;
         s.config = config;
+        let known = self.known(&id)?;
         if refollow {
             self.pending_news.insert(id.clone());
             // A new subscription retries its current catalog, while unrelated
             // manually stopped torrents keep their durable suppression.
-            if let Some(record) = self.known(&id)? {
-                self.remember_pointer(&id, record);
+            if let Some(record) = &known {
+                self.restore_head(&id, record)?;
                 if let Some(head) = self.runtime.get(&id).and_then(|r| r.head.clone()) {
+                    // A previous subscription may still have indexed files
+                    // awaiting cleanup. Revalidate and claim the current head
+                    // through Stage before reusing those cached metadata.
+                    self.visits.remove(&(id.clone(), head.clone()));
+                    self.visit(&id, &head, Origin::Link(target_uri(&head)), true);
                     self.retry_catalog(&id, &head);
                 }
             }
         }
         self.runtime.entry(id.clone()).or_default().next_check = now;
-        let known = self.known(&id)?;
         if known.is_some() {
             self.renewals
                 .entry(id.clone())
@@ -421,6 +561,16 @@ impl PostManager {
         self.tick(now);
         Ok(id)
     }
+    /// Identifies a continuous follow of this post within one running manager.
+    /// Hosts must distinguish sessions when accepting requests across restarts.
+    pub fn subscription_generation(&self, id: &str) -> Option<u64> {
+        self.state
+            .posts
+            .get(id)
+            .filter(|post| post.followed)
+            .map(|post| post.generation)
+    }
+
     pub fn config(&self, id: &str) -> Option<&Config> {
         self.state
             .posts
@@ -434,6 +584,7 @@ impl PostManager {
         self.state
             .posts
             .get_mut(id)
+            .filter(|post| post.followed)
             .ok_or_else(|| err("Post not found"))?
             .config = config;
         self.dirty = true;
@@ -441,6 +592,17 @@ impl PostManager {
         Ok(())
     }
     pub fn unfollow(&mut self, id: &str) -> Result<()> {
+        let key = self.prepare_unfollow(id)?;
+        self.out.push_back(Action::Unwatch {
+            post: id.into(),
+            key,
+        });
+        Ok(())
+    }
+    /// For hosts committing a private copy. Unsubscribe the returned key
+    /// on commit, before the next network poll, instead of queuing Unwatch.
+    #[must_use = "unsubscribe the returned key only after committing the change"]
+    pub fn prepare_unfollow(&mut self, id: &str) -> Result<MutableKey> {
         let key = self.key(id)?;
         self.state.posts.get_mut(id).unwrap().followed = false;
         self.pending_news.remove(id);
@@ -450,12 +612,17 @@ impl PostManager {
         }
         self.dirty = true;
         self.out.retain(|a| action_post(a) != id);
-        self.pending.retain(|_, w| work_post(w) != id);
-        self.out.push_back(Action::Unwatch {
-            post: id.into(),
-            key,
-        });
-        Ok(())
+        // Pinned and shared catalogs may survive. Clear the flags which
+        // would otherwise keep a subsequent follow from scheduling work.
+        let pending: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&work, item)| (work_post(item) == id).then_some(work))
+            .collect();
+        for work in pending {
+            self.cancel(work);
+        }
+        Ok(key)
     }
     pub fn refresh(&mut self, id: &str, now: u64) -> Result<()> {
         if !self.state.posts.get(id).is_some_and(|s| s.followed) {
@@ -466,12 +633,7 @@ impl PostManager {
         for ((owner, _), v) in &mut self.visits {
             if owner == id {
                 v.error.clear();
-                for (index, entry) in &mut v.entries {
-                    if !entry.error.is_empty() {
-                        entry.error.clear();
-                        v.reads.remove(index);
-                    }
-                }
+                v.retry_entries(|_| true);
             }
         }
         self.tick(now);
@@ -499,8 +661,16 @@ impl PostManager {
         let key = self.key(id)?;
         record.verify_for(&key).map_err(err)?;
         let old = self.known(id)?;
-        let r = select_mutable(old.as_ref(), record).map_err(err)?;
+        let r = select_mutable(old.as_ref(), record).map_err(|error| {
+            if matches!(error, feedtorrent_bep::bep44::ValidationError::Conflict) {
+                self.invalidate_renewal(id);
+            }
+            err(error)
+        })?;
         if old.as_ref().is_none_or(|o| r.sequence() > o.sequence()) {
+            if let Some(renewal) = self.renewals.get_mut(id) {
+                renewal.blocked_until = 0;
+            }
             self.state
                 .posts
                 .get_mut(id)
@@ -528,6 +698,22 @@ impl PostManager {
         self.tick(now);
         Ok(())
     }
+    // After an unsubscribe and restart there is no runtime head. Recover
+    // just the last readable catalog, without authorizing older visits or
+    // replacing the signed high-water record used for lookup and renewal.
+    fn restore_head(&mut self, id: &str, latest: &MutableRecord) -> Result<()> {
+        if bep46::decode_payload(latest.value()).is_err() {
+            for earlier in self.state.posts[id].records.iter().rev().skip(1) {
+                let record = earlier.verify(latest.key())?;
+                if bep46::decode_payload(record.value()).is_ok() {
+                    self.remember_pointer(id, record);
+                    break;
+                }
+            }
+        }
+        self.remember_pointer(id, latest.clone());
+        Ok(())
+    }
     fn remember_pointer(&mut self, id: &str, record: MutableRecord) {
         let key = self.key(id).unwrap();
         match TorrentPointer::from_record(&key, record) {
@@ -535,6 +721,7 @@ impl PostManager {
                 let hash = hex(&p.infohash());
                 let r = self.runtime.entry(id.into()).or_default();
                 r.head = Some(hash.clone());
+                r.head_sequence = Some(p.record().sequence());
                 r.error.clear();
                 self.visit(id, &hash, Origin::Link(target_uri(&hash)), true);
             }
@@ -542,11 +729,17 @@ impl PostManager {
         }
     }
     pub fn lookup_observation(&mut self, work: WorkId, record: MutableRecord, now: u64) {
-        let Some(Work::Lookup(id)) = self.pending.get(&work) else {
-            return;
+        let (id, renewal) = match self.pending.get(&work) {
+            Some(Work::Lookup(id)) => (id.clone(), false),
+            Some(Work::RenewalLookup(id)) => (id.clone(), true),
+            _ => return,
         };
-        let id = id.clone();
-        if let Err(error) = self.receive_record(&id, record, now) {
+        let result = if renewal {
+            self.receive_renewal_record(&id, record, now)
+        } else {
+            self.receive_record(&id, record, now)
+        };
+        if let Err(error) = result {
             self.notice(&id, error.to_string());
         }
     }
@@ -587,26 +780,84 @@ impl PostManager {
             }
         }
     }
-    fn desired(&self, post: &str, id: &str) -> bool {
-        let Some(s) = self.state.posts.get(post) else {
-            return false;
-        };
-        if s.config.mode == Mode::LatestRecursiveMirror {
-            return s.followed
-                && (self.latest_assets(post).0.contains(id)
-                    || s.manual_catalogs.contains(id)
-                    || self.manual_path_needed(post, id));
-        }
-        s.followed
-            && (s.config.mode != Mode::CurrentCatalog
-                || self.state.approvals.contains(id)
-                || self
-                    .runtime
-                    .get(post)
-                    .is_some_and(|r| r.head.as_deref() == Some(id))
-                || s.manual_catalogs.contains(id))
+    // The compound key orders a subscription's catalogs by hash.
+    fn catalogs_for<'a>(&'a self, post: &'a str) -> impl Iterator<Item = (&'a str, &'a Visit)> {
+        self.visits
+            .range((post.to_owned(), String::new())..)
+            .take_while(move |((owner, _), _)| owner == post)
+            .map(|((_, hash), v)| (hash.as_str(), v))
     }
-    fn allowed(&self, post: &str, id: &str, size: u64) -> bool {
+
+    fn select_catalog<'a>(
+        &self,
+        post: &'a str,
+        id: &str,
+        pass: Option<&'a CatalogPass>,
+    ) -> CatalogSelection<'a> {
+        let s = &self.state.posts[post];
+        let mode = s.config.mode;
+        let head = self
+            .runtime
+            .get(post)
+            .is_some_and(|r| r.head.as_deref() == Some(id));
+        let single = OnceCell::new();
+        let tree = pass.map_or(&single, |p| &p.latest);
+        let history = mode == Mode::LatestRecursiveMirror
+            && !head
+            && !tree.get_or_init(|| self.latest_assets(post).0).contains(id);
+        let requested = s.followed
+            && (s.manual_catalogs.contains(id)
+                || match mode {
+                    Mode::CurrentCatalog => self.state.approvals.contains(id) || head,
+                    Mode::LatestRecursiveMirror => {
+                        !history || self.manual_path_needed(post, id, pass)
+                    }
+                    Mode::MirrorCatalogs | Mode::MirrorAll => true,
+                });
+        CatalogSelection {
+            requested,
+            mode,
+            history,
+            post,
+            pass,
+        }
+    }
+
+    fn desired(&self, post: &str, id: &str) -> bool {
+        self.followed(post) && self.select_catalog(post, id, None).requested
+    }
+
+    // A reference identifies a row to recheck. Only verified metadata
+    // can start staging, and no Download once permission is implied.
+    pub(super) fn catalog_source(&self, post: &str, child: &str) -> Option<(&str, usize)> {
+        if self.state.suppressed.contains(child)
+            || !(self.state.posts[post].manual_catalogs.contains(child)
+                || self.transfer_states.contains_key(child))
+        {
+            return None;
+        }
+        match &self.state.references.get(post)?.get(child)?.origin {
+            Origin::Item(parent, index) => Some((parent, *index)),
+            Origin::Link(_) => None,
+        }
+    }
+
+    fn history_rows(&self, post: &str) -> BTreeMap<String, BTreeSet<usize>> {
+        let mut rows = BTreeMap::<String, BTreeSet<usize>>::new();
+        for (parent, index) in &self.state.posts[post].manual_items {
+            rows.entry(parent.clone()).or_default().insert(*index);
+        }
+        if let Some(refs) = self.state.references.get(post) {
+            for id in refs.keys() {
+                if let Some((parent, index)) = self.catalog_source(post, id) {
+                    rows.entry(parent.to_owned()).or_default().insert(index);
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn allowed(&self, post: &str, id: &str, size: u64) -> bool {
         !self.state.suppressed.contains(id)
             && (self.state.approvals.contains(id)
                 || self.state.posts[post]
@@ -617,15 +868,16 @@ impl PostManager {
     pub fn suppressed(&self, id: &str) -> bool {
         self.state.suppressed.contains(id)
     }
+    fn retire_transfer(&mut self, id: &str) {
+        self.pending.retain(|_, work| !matches!(work,Work::Stage(_,target,_)|Work::Approve(_,target) if target == id));
+        self.out.retain(|action| !matches!(action,Action::Stage{id:target,..}|Action::Approve{id:target,..} if target == id));
+    }
     pub fn suppress(&mut self, id: &str) -> Result<()> {
         hash(id)?;
         self.state.suppressed.insert(id.into());
         self.state.approvals.remove(id);
         self.dirty = true;
-        self.pending
-            .retain(|_, w| !matches!(w,Work::Stage(_,t,_)|Work::Approve(_,t)if t==id));
-        self.out
-            .retain(|a| !matches!(a,Action::Stage{id:t,..}|Action::Approve{id:t,..}if t==id));
+        self.retire_transfer(id);
         for ((_, target), v) in &mut self.visits {
             if target == id {
                 v.stage = false;
@@ -635,24 +887,25 @@ impl PostManager {
         }
         Ok(())
     }
+    /// Resume metadata discovery under the existing download policy.
+    pub fn resume_metadata(&mut self, id: &str) -> Result<()> {
+        self.resume(id, false)
+    }
     pub fn approve_once(&mut self, id: &str) -> Result<()> {
-        hash(id)?;
-        self.state.suppressed.remove(id);
-        self.state.approvals.insert(id.into());
+        self.resume(id, true)
+    }
+    fn resume(&mut self, id: &str, approve: bool) -> Result<()> {
+        if !self.state.resume(id, approve)? {
+            return Ok(());
+        }
         self.content_failures.retain(|(_, h), _| h != id);
         self.dirty = true;
         for ((_, target), v) in &mut self.visits {
             if target == id {
-                v.stage = false;
-                v.approve = false;
+                // A concurrent permission change does not retire active work.
                 v.error.clear();
             }
-            for (index, row) in &mut v.entries {
-                if row.infohash.as_deref() == Some(id) && !row.error.is_empty() {
-                    row.error.clear();
-                    v.reads.remove(index);
-                }
-            }
+            v.retry_entries(|entry| entry.infohash.as_deref() == Some(id));
         }
         self.tick(self.now);
         Ok(())
@@ -682,8 +935,15 @@ impl PostManager {
         self.state.suppressed.remove(id);
         if let Some(v) = self.visits.get_mut(&(post.into(), id.into())) {
             v.error.clear();
-            if v.meta.is_none() && !self.transfer_states.contains_key(id) {
-                v.state = "Waiting for metadata".into();
+            if v.meta.is_none() {
+                if !self.transfer_states.contains_key(id) {
+                    v.state = "Waiting for metadata".into();
+                }
+                if let Origin::Item(parent, index) = v.origin.clone() {
+                    if let Some(source) = self.visits.get_mut(&(post.into(), parent)) {
+                        source.retry_entries(|entry| entry.index == index);
+                    }
+                }
             }
         }
     }
@@ -821,6 +1081,11 @@ impl PostManager {
             for link in links.into_iter().flatten() {
                 let next = hex(&link.infohash());
                 self.visit(&post, &next, Origin::Link(link.uri().into()), false);
+                self.visits
+                    .get_mut(&(post.clone(), next))
+                    .unwrap()
+                    .link_parents
+                    .insert(id.clone());
             }
             if !payload_enabled && self.desired(&post, &id) && self.allowed(&post, &id, total) {
                 self.queue_approval(&post, &id);
@@ -871,7 +1136,18 @@ impl PostManager {
                 .get(&(post.into(), id.into()))
                 .is_some_and(|size| self.allowed(post, id, *size))
     }
+    fn retire_reads(&mut self, owner: Option<&str>, id: &str) {
+        let retired = |post: &str, catalog: &str| catalog == id && owner.is_none_or(|p| p == post);
+        self.pending.retain(
+            |_, work| !matches!(work, Work::Read(post, catalog, _) if retired(post, catalog)),
+        );
+        self.out.retain(
+            |action| !matches!(action, Action::Read {post,catalog,..} if retired(post,catalog)),
+        );
+    }
     pub fn removed(&mut self, id: &str) {
+        self.retire_transfer(id);
+        self.retire_reads(None, id);
         self.transfer_states.remove(id);
         self.authorized.remove(id);
         self.content_totals.retain(|(_, h), _| h != id);
@@ -960,11 +1236,7 @@ impl PostManager {
                 }
                 Work::Read(post, catalog, index) => {
                     if let Some(v) = self.visits.get_mut(&(post, catalog)) {
-                        v.reads.insert(index, true);
-                        if let Some(e) = v.entries.get_mut(&index) {
-                            e.error = message;
-                            e.state = "Error".into();
-                        }
+                        v.read_failed(index, message);
                     }
                 }
             }
@@ -1017,7 +1289,7 @@ impl PostManager {
         } else {
             self.pending.remove(&work);
             let v = self.visits.get_mut(&(post, catalog)).unwrap();
-            v.reads.insert(index, true);
+            v.reads.insert(index, EntryRead::Indexed);
             let row = v.entries.get_mut(&index).unwrap();
             row.kind = "file".into();
             row.state = "Available".into();
@@ -1053,11 +1325,7 @@ impl PostManager {
         })();
         if let Err(e) = result {
             let v = self.visits.get_mut(&key).unwrap();
-            v.reads.insert(index, true);
-            if let Some(row) = v.entries.get_mut(&index) {
-                row.error = e.to_string();
-                row.state = "Error".into();
-            }
+            v.read_failed(index, e.to_string());
             return Err(e);
         }
         let mut row = self.visits[&key].entries[&index].clone();
@@ -1108,7 +1376,7 @@ impl PostManager {
                     }
                 }
                 let s = &self.state.posts[&post];
-                let manual = s.manual_items.contains(&(catalog.clone(), index));
+                let manual = s.manual_item(&catalog, index);
                 if manual {
                     self.state
                         .resolved_manual
@@ -1122,19 +1390,17 @@ impl PostManager {
                         .insert(id.clone());
                     self.dirty = true;
                 }
-                let automatic = match row.kind.as_str() {
-                    "catalog" => s.config.mode != Mode::CurrentCatalog,
-                    "torrent" => {
-                        matches!(s.config.mode, Mode::MirrorAll | Mode::LatestRecursiveMirror)
-                    }
-                    _ => false,
-                } && (s.config.mode != Mode::LatestRecursiveMirror
-                    || self.latest_assets(&post).0.contains(&catalog)
-                    || (row.kind == "catalog" && self.manual_path_needed(&post, &id)));
+                let automatic = || {
+                    self.select_catalog(&post, &catalog, None)
+                        .automatic_entry(self, &row)
+                };
                 if matches!(row.kind.as_str(), "catalog" | "torrent")
-                    && (manual || automatic)
                     && s.followed
                     && !self.state.suppressed.contains(&id)
+                    && (manual
+                        || automatic()
+                        || (row.kind == "catalog"
+                            && self.catalog_source(&post, &id) == Some((catalog.as_str(), index))))
                 {
                     let role = if row.kind == "catalog" {
                         Role::Catalog
@@ -1165,7 +1431,7 @@ impl PostManager {
         }
         let v = self.visits.get_mut(&key).unwrap();
         v.entries.insert(index, row);
-        v.reads.insert(index, true);
+        v.reads.insert(index, EntryRead::Indexed);
         if let Some((id, role)) = stage {
             if let Some(work) = self.new_work(Work::Stage(post.clone(), id.clone(), role)) {
                 if let Some(v) = self.visits.get_mut(&(post.clone(), id.clone())) {
@@ -1208,36 +1474,62 @@ impl PostManager {
                 self.queue_approval(&post, &id);
             }
         }
-        for (post, id) in self.visits.keys().cloned().collect::<Vec<_>>() {
-            if !self.followed(&post) {
+        self.schedule_catalogs();
+        self.update_latest();
+    }
+
+    fn schedule_catalogs(&mut self) {
+        if self.at_capacity() {
+            return;
+        }
+        let visits = self.visits.keys().cloned().collect::<Vec<_>>();
+        // Scheduling queues work but cannot add a verified edge. Recompute
+        // membership on the next tick, after the host has delivered results.
+        for group in visits.chunk_by(|a, b| a.0 == b.0) {
+            let post = &group[0].0;
+            if !self.followed(post) {
                 continue;
             }
-            if self.work_load() >= MAX_WORK || self.out.len() >= MAX_WORK {
-                break;
+            let pass = CatalogPass::default();
+            for key in group {
+                // Capacity changes only when we enqueue work. Idle catalogs
+                // need not recount every ongoing metadata transfer.
+                let queued = self.out.len();
+                self.schedule_catalog(key, &pass);
+                if self.out.len() != queued && self.at_capacity() {
+                    return;
+                }
             }
-            let key = (post.clone(), id.clone());
-            let desired = self.desired(&post, &id);
-            let s = &self.state.posts[&post];
-            let mode = s.config.mode;
-            let v = &self.visits[&key];
-            if !v.trusted || v.foreign.is_some() || !v.error.is_empty() {
-                continue;
-            }
-            if (desired || self.transfer_states.contains_key(&id))
-                && v.meta.is_none()
-                && !v.stage
-                && !self.state.suppressed.contains(&id)
-            {
-                if let Origin::Item(parent, index) = v.origin.clone() {
+        }
+    }
+
+    fn schedule_catalog(&mut self, key: &(String, String), pass: &CatalogPass) {
+        let (post, id) = key;
+        let v = &self.visits[key];
+        if !v.trusted || v.foreign.is_some() || !v.error.is_empty() {
+            return;
+        }
+        let selected = self.select_catalog(post, id, Some(pass));
+        if (selected.requested || self.transfer_states.contains_key(id))
+            && v.meta.is_none()
+            && !v.stage
+            && !self.state.suppressed.contains(id)
+        {
+            match v.origin.clone() {
+                Origin::Item(parent, index) => {
                     if let Some(p) = self.visits.get_mut(&(post.clone(), parent)) {
-                        p.reads.remove(&index);
+                        // Reread classified metadata for staging. Leave pending
+                        // work and failures alone until completion or explicit retry.
+                        if p.reads.get(&index) == Some(&EntryRead::Indexed) {
+                            p.reads.remove(&index);
+                        }
                     }
                 }
-                if let Origin::Link(uri) = self.visits[&key].origin.clone() {
+                Origin::Link(uri) => {
                     if let Some(work) =
                         self.new_work(Work::Stage(post.clone(), id.clone(), Role::Catalog))
                     {
-                        self.visits.get_mut(&key).unwrap().stage = true;
+                        self.visits.get_mut(key).unwrap().stage = true;
                         self.out.push_back(Action::Stage {
                             work,
                             post: post.clone(),
@@ -1248,104 +1540,123 @@ impl PostManager {
                     }
                 }
             }
-            let v = &self.visits[&key];
-            if let Some(meta) = &v.meta {
-                if desired
-                    && !v.approved
-                    && !v.approve
-                    && self.allowed(&post, &id, meta.total_length())
-                {
-                    self.queue_approval(&post, &id);
-                }
-            }
-            if mode == Mode::LatestRecursiveMirror && !desired {
-                continue;
-            }
-            let v = self.visits.get_mut(&key).unwrap();
-            if !v.ready {
-                continue;
-            }
-            let Some(meta) = &v.meta else { continue };
-            for entry in meta
-                .entries()
-                .iter()
-                .filter(|e| e.kind() == EntryKind::Item)
+        }
+        let v = &self.visits[key];
+        if let Some(meta) = &v.meta {
+            if selected.requested
+                && !v.approved
+                && !v.approve
+                && self.allowed(post, id, meta.total_length())
             {
-                v.entries.entry(entry.index()).or_insert_with(|| EntryView {
+                self.queue_approval(post, id);
+            }
+        }
+        // A historical catalog may still be local. Requesting a child
+        // does not request its parent or its siblings.
+        let rows = if selected.manual_only() {
+            let Some(indices) = pass
+                .history_rows
+                .get_or_init(|| self.history_rows(post))
+                .get(id)
+            else {
+                return;
+            };
+            Some(indices)
+        } else {
+            None
+        };
+        self.schedule_reads(key, selected, rows);
+    }
+
+    fn schedule_reads(
+        &mut self,
+        key: &(String, String),
+        selected: CatalogSelection<'_>,
+        rows: Option<&BTreeSet<usize>>,
+    ) {
+        let (post, id) = key;
+        let v = self.visits.get_mut(key).unwrap();
+        if !v.ready {
+            return;
+        }
+        let Some(meta) = &v.meta else {
+            return;
+        };
+        for entry in meta.items() {
+            v.entries.entry(entry.index()).or_insert_with(|| {
+                let path = entry.path().join("/");
+                EntryView {
                     index: entry.index(),
-                    name: entry.path().join("/"),
-                    source_name: entry.path().join("/"),
+                    name: path.clone(),
+                    source_name: path,
                     length: entry.length(),
                     kind: "pending".into(),
                     state: "Reading metadata".into(),
                     ..Default::default()
-                });
+                }
+            });
+        }
+        // An approval may have taken the last slot. The page above is
+        // still visible while its first read waits.
+        if v.approve && self.at_capacity() {
+            return;
+        }
+        for index in self.visits[key].entries.keys().copied().collect::<Vec<_>>() {
+            let v = &self.visits[key];
+            let entry = &v.entries[&index];
+            let manual = self.state.posts[post].manual_item(id, index);
+            if rows.is_some_and(|indices| !indices.contains(&index)) {
+                continue;
             }
-            let indices = v.entries.keys().copied().collect::<Vec<_>>();
-            for index in indices {
-                if self.work_load() >= MAX_WORK || self.out.len() >= MAX_WORK {
-                    break;
+            let needs_read = match v.reads.get(&index) {
+                None => true,
+                Some(EntryRead::Pending | EntryRead::Failed) => false,
+                Some(EntryRead::Indexed) => {
+                    entry.error.is_empty()
+                        && (manual || selected.automatic_entry(self, entry))
+                        && !self.already_handled(post, entry)
                 }
-                let v = &self.visits[&key];
-                if v.reads.get(&index) == Some(&false) {
-                    continue;
-                }
-                let row = &v.entries[&index];
-                let manual = self.state.posts[&post]
-                    .manual_items
-                    .contains(&(id.clone(), index));
-                let wanted = manual
-                    || match row.kind.as_str() {
-                        "catalog" => {
-                            mode != Mode::CurrentCatalog
-                                && (mode != Mode::LatestRecursiveMirror
-                                    || self.latest_assets(&post).0.contains(&id)
-                                    || row
-                                        .infohash
-                                        .as_ref()
-                                        .is_some_and(|child| self.manual_path_needed(&post, child)))
-                        }
-                        "torrent" => {
-                            mode == Mode::MirrorAll
-                                || (mode == Mode::LatestRecursiveMirror
-                                    && self.latest_assets(&post).0.contains(&id))
-                        }
-                        _ => false,
-                    };
-                let existing = row.infohash.as_ref().is_some_and(|h| {
-                    (self.transfer_states.contains_key(h)
-                        && (row.kind == "catalog"
-                            || self.content_totals.contains_key(&(post.clone(), h.clone()))))
-                        || self.state.suppressed.contains(h)
-                        || self
-                            .pending
-                            .values()
-                            .any(|w| matches!(w,Work::Stage(_,target,_)if target==h))
-                });
-                let needed =
-                    !v.reads.contains_key(&index) || (wanted && !existing && row.error.is_empty());
-                if needed {
-                    let length = v.entries[&index].length;
-                    if let Some(work) = self.new_work(Work::Read(post.clone(), id.clone(), index)) {
-                        self.visits
-                            .get_mut(&key)
-                            .unwrap()
-                            .reads
-                            .insert(index, false);
-                        self.out.push_back(Action::Read {
-                            work,
-                            post: post.clone(),
-                            catalog: id.clone(),
-                            index,
-                            length,
-                        });
-                    }
-                }
+            };
+            if !needs_read {
+                continue;
+            }
+            let length = entry.length;
+            let Some(work) = self.new_work(Work::Read(post.clone(), id.clone(), index)) else {
+                break;
+            };
+            self.visits
+                .get_mut(key)
+                .unwrap()
+                .reads
+                .insert(index, EntryRead::Pending);
+            self.out.push_back(Action::Read {
+                work,
+                post: post.clone(),
+                catalog: id.clone(),
+                index,
+                length,
+            });
+            if self.at_capacity() {
+                break;
             }
         }
-        self.update_latest();
     }
+
+    fn already_handled(&self, post: &str, entry: &EntryView) -> bool {
+        entry.infohash.as_ref().is_some_and(|h| {
+            (self.transfer_states.contains_key(h)
+                && (entry.kind == "catalog"
+                    || self.content_totals.contains_key(&(post.into(), h.clone()))))
+                || self.state.suppressed.contains(h)
+                || self
+                    .pending
+                    .values()
+                    .any(|w| matches!(w, Work::Stage(_, target, _) if target == h))
+        })
+    }
+
     pub fn cancel(&mut self, work: WorkId) {
+        self.defer_blocked_renewal(work);
         if let Some(w) = self.pending.remove(&work) {
             match w {
                 Work::Stage(f, h, _) => {
@@ -1395,49 +1706,6 @@ impl PostManager {
     }
     pub fn work_is_current(&self, id: WorkId) -> bool {
         self.pending.contains_key(&id)
-    }
-    fn catalog_view(&self, _post: &str, id: &str, v: &Visit) -> CatalogView {
-        let (name, total, previous, archive, count) = if let Some(m) = &v.meta {
-            (
-                m.name().to_string(),
-                m.total_length(),
-                m.fields().previous.as_ref().map(|l| hex(&l.infohash())),
-                m.fields().archive_next.as_ref().map(|l| hex(&l.infohash())),
-                m.items().count(),
-            )
-        } else {
-            (id.into(), 0, None, None, 0)
-        };
-        CatalogView {
-            confirmed_catalog: v.meta.is_some(),
-            id: id.into(),
-            name,
-            total,
-            state: if v.error.is_empty()
-                && v.foreign.is_none()
-                && !self.state.suppressed.contains(id)
-                && !matches!(v.state.as_str(), "Paused" | "Error")
-                && !v.approved
-            {
-                let authorization = self.download_authorization(id);
-                if authorization == DownloadAuthorization::NotRequested {
-                    authorization.waiting_state().into()
-                } else if v.meta.is_none() {
-                    "Waiting for metadata".into()
-                } else {
-                    authorization.waiting_state().into()
-                }
-            } else {
-                v.state.clone()
-            },
-            error: v.error.clone(),
-            ready: v.ready,
-            previous,
-            archive,
-            foreign_post: v.foreign.clone(),
-            count,
-            indexed: v.reads.values().filter(|done| **done).count(),
-        }
     }
     /// Resolve a reading selection from retained, verified signed root records only.
     pub fn read_post_version(
@@ -1521,7 +1789,7 @@ impl PostManager {
             }
         }
         Ok(Page {
-            catalog: self.catalog_view(post, catalog, v),
+            catalog: self.catalog_view(post, catalog, v, None),
             total: v.entries.len(),
             entries,
             offset,
@@ -1537,17 +1805,14 @@ impl PostManager {
                 || !visit.ready
                 || !visit.error.is_empty()
                 || visit.reads.len() != meta.items().count()
-                || visit.reads.values().any(|done| !done)
+                || visit.reads.values().any(|read| *read != EntryRead::Indexed)
             {
                 continue;
             }
             let mut parts = BTreeSet::from([root.clone()]);
             let mut valid = true;
             for entry in visit.entries.values() {
-                if matches!(
-                    entry.kind.as_str(),
-                    "catalog" | "unsupported" | "external_post"
-                ) {
+                if !matches!(entry.kind.as_str(), "file" | "torrent") {
                     valid = false;
                     break;
                 }
@@ -1565,137 +1830,6 @@ impl PostManager {
             }
         }
         scopes.into_iter().collect()
-    }
-    pub fn views(&self) -> Vec<PostView> {
-        self.state
-            .posts
-            .iter()
-            .filter(|(_, s)| s.followed)
-            .map(|(id, s)| {
-                let r = self.runtime.get(id);
-                let mut catalogs: Vec<_> = self
-                    .visits
-                    .iter()
-                    .filter(|((owner, _), _)| owner == id)
-                    .map(|((_, h), v)| self.catalog_view(id, h, v))
-                    .collect();
-                catalogs.sort_by(|a, b| a.id.cmp(&b.id));
-                let head = r.and_then(|r| r.head.clone());
-                let available = head
-                    .as_ref()
-                    .filter(|h| {
-                        self.visits
-                            .get(&(id.clone(), (*h).clone()))
-                            .is_some_and(|v| v.ready)
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        s.records
-                            .iter()
-                            .rev()
-                            .filter_map(|d| d.verify(&identity(&s.magnet).ok()?).ok())
-                            .filter_map(|r| bep46::decode_payload(r.value()).ok())
-                            .map(|h| hex(&h))
-                            .find(|h| {
-                                self.visits
-                                    .get(&(id.clone(), h.clone()))
-                                    .is_some_and(|v| v.ready)
-                            })
-                    });
-                let relevant: Vec<_> = catalogs
-                    .iter()
-                    .filter(|c| self.desired(id, &c.id) && c.foreign_post.is_none())
-                    .collect();
-                let ready = available.is_some();
-                let mut needs = relevant.iter().any(|c| {
-                    !c.error.is_empty()
-                        || c.state == "Awaiting approval"
-                        || c.state == "Paused"
-                        || c.state == "Paused or removed"
-                        || c.state == "Error"
-                });
-                let mut running =
-                    head.is_none() || relevant.iter().any(|c| !c.ready || c.indexed < c.count);
-                for ((owner, h), v) in &self.visits {
-                    if owner != id || !self.desired(id, h) || v.foreign.is_some() || !v.ready {
-                        continue;
-                    }
-                    for e in v.entries.values() {
-                        if !e.error.is_empty() {
-                            needs = true;
-                        }
-                        if matches!(s.config.mode, Mode::MirrorAll | Mode::LatestRecursiveMirror)
-                            && e.kind == "torrent"
-                        {
-                            match e
-                                .infohash
-                                .as_ref()
-                                .and_then(|h| self.transfer_states.get(h))
-                            {
-                                Some((state, true)) if state != "Paused" => {}
-                                Some((state, _))
-                                    if matches!(
-                                        state.as_str(),
-                                        "Awaiting approval" | "Paused" | "Error"
-                                    ) =>
-                                {
-                                    needs = true
-                                }
-                                _ if e
-                                    .infohash
-                                    .as_ref()
-                                    .is_some_and(|h| self.state.suppressed.contains(h)) =>
-                                {
-                                    needs = true
-                                }
-                                _ => running = true,
-                            }
-                        }
-                    }
-                }
-                let state = if needs {
-                    "Needs attention"
-                } else if ready {
-                    "Ready"
-                } else if head.is_some() {
-                    "Syncing catalog"
-                } else {
-                    "Resolving post"
-                };
-                let mirror_status = if needs {
-                    "Incomplete"
-                } else if running {
-                    "Syncing observed catalogs"
-                } else {
-                    "Observed catalogs up to date"
-                };
-                PostView {
-                    local_name: s.config.name.clone(),
-                    id: id.clone(),
-                    name: if !s.config.name.is_empty() {
-                        s.config.name.clone()
-                    } else {
-                        head.as_ref()
-                            .and_then(|h| self.visits.get(&(id.clone(), h.clone())))
-                            .and_then(|v| v.meta.as_ref())
-                            .map(|m| m.name().to_string())
-                            .unwrap_or_else(|| format!("{}…", &id[..12]))
-                    },
-                    magnet: s.magnet.clone(),
-                    mode: s.config.mode,
-                    automatic_limit: s.config.automatic_limit,
-                    sequence: s.records.last().map(|r| r.sequence.to_string()),
-                    head,
-                    available,
-                    state: state.into(),
-                    error: r.map(|r| r.error.clone()).unwrap_or_default(),
-                    update_peers: r.map_or(0, |r| r.peers),
-                    last_checked_ms: r.and_then(|r| r.last_checked),
-                    catalogs,
-                    mirror_status: mirror_status.into(),
-                }
-            })
-            .collect()
     }
     pub fn approval_size(&self, id: &str) -> Option<u64> {
         self.visits
@@ -1718,7 +1852,7 @@ impl PostManager {
             .find_map(|((_, h), v)| (h == id && !v.error.is_empty()).then_some(v.error.as_str()))
     }
     pub fn followed(&self, id: &str) -> bool {
-        self.state.posts.get(id).is_some_and(|s| s.followed)
+        self.subscription_generation(id).is_some()
     }
 }
 fn action_post(a: &Action) -> &str {

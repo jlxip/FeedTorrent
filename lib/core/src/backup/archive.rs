@@ -111,6 +111,8 @@ impl AuthorPost {
             history: post.history.clone(),
             baseline: sync.baseline,
             uncertain_revision: sync.uncertain_revision,
+            // The strict v4 author format carries a recoverable catalog target.
+            // Unsupported network observations stay in the local profile.
             target: sync.target,
             externally_adopted: sync.externally_adopted,
         }

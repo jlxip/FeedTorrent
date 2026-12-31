@@ -6,14 +6,32 @@ import { pathToFileURL } from 'node:url';
 
 const semantic =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)((?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+// Mask comments and multiline metadata without shifting offsets. A quoted
+// example can contain both a table header and a plausible version assignment.
+const stringsAndComments =
+  /#[^\r\n]*|"{3}(?:\\[\s\S]|[^\\])*?"{3,5}|'{3}[\s\S]*?'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'/g;
 function declaration(text) {
-  const section = text.match(/^\[workspace\.package\]\s*\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m)?.[1];
-  const version = section?.match(/^version\s*=\s*"([^"]+)"\s*$/m)?.[1];
-  assert(version && semantic.test(version), 'Missing or invalid workspace package version');
-  return version;
+  const source = text.replace(stringsAndComments, (s) => {
+    // TOML trims an initial newline after triple quotes. Pad on the
+    // left so a following version still starts at its original offset.
+    const token = s.replace(/^("""|'{3})\r?\n/, '$1').padStart(s.length);
+    return token.startsWith('#') || token.includes('\n') ? ' '.repeat(s.length) : token;
+  });
+  let shared = false;
+  for (const line of source.matchAll(/^[^\r\n]+/gm)) {
+    const row = line[0].trim().replace(/(["'])(\w+)\1(?=\s*[.\]=])/g, '$2');
+    if (row.startsWith('[')) shared = /^\[\s*workspace\s*\.\s*package\s*\]$/.test(row);
+    if (!shared) continue;
+    const match = /^version\s*=\s*("""|'{3}|["'])([^"']+)\1$/.exec(row);
+    if (!match) continue;
+    const version = match[2];
+    assert(semantic.test(version), 'Missing or invalid workspace package version');
+    return { version, offset: line.index + line[0].indexOf(version) };
+  }
+  assert.fail('Missing or invalid workspace package version');
 }
 export async function workspaceVersion(root = '.') {
-  return declaration(await readFile(join(root, 'Cargo.toml'), 'utf8'));
+  return declaration(await readFile(join(root, 'Cargo.toml'), 'utf8')).version;
 }
 
 // Explicit task-start operation only. Builds, hooks and application startup never call it.
@@ -32,7 +50,7 @@ export async function bumpVersion(root = '.') {
   const manifestPath = join(root, 'Cargo.toml'),
     lockPath = join(root, 'Cargo.lock');
   const manifest = await readFile(manifestPath, 'utf8'),
-    current = declaration(manifest);
+    { version: current, offset } = declaration(manifest);
   if (git(['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']))
     return { version: current, changed: false, reason: 'dirty' };
   let version = current;
@@ -64,10 +82,7 @@ export async function bumpVersion(root = '.') {
   try {
     await writeFile(
       manifestPath,
-      manifest.replace(
-        /(^\[workspace\.package\]\s*\n[\s\S]*?^version\s*=\s*")[^"]+/m,
-        `$1${version}`,
-      ),
+      manifest.slice(0, offset) + version + manifest.slice(offset + current.length),
     );
   } catch (error) {
     await writeFile(lockPath, lock);

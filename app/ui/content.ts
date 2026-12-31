@@ -1,14 +1,16 @@
 import type { Publisher } from './publisher.js';
 import { capabilities } from './services.js';
-import { routeParts, withQuery, torrentLink } from './post-version.js';
-import { action } from './actions.js';
+import { torrentRoute, withQuery, torrentLink, historyVersionLink } from './post-version.js';
+import { action, bindAction } from './actions.js';
 import { PeerList } from './peers.js';
-import { settingsButton } from './reader.js';
 import { torrentImages } from './images.js';
-import { Reader, ReaderHistory, size, type Crumb, type ReaderEntry } from './reader.js';
+import { Reader, ReaderHistory, size, uniqueLink, type Crumb, type ReaderEntry } from './reader.js';
+import { settingsButton } from './reader-settings.js';
 import type {
+  CatalogPage,
   Command,
   ContentData,
+  HistoryPointer,
   Snapshot,
   Transfer,
   PostEntry,
@@ -33,7 +35,7 @@ export interface ContentHost {
   call: (command: Command, refresh?: boolean) => Promise<any>;
   remove: (id: string) => void;
   download?: (id: string, command: Command) => Promise<unknown>;
-  pin?: (id: string, pinned: boolean) => Promise<unknown> | void;
+  pin?: (id: string, pinned: boolean, current: () => boolean) => Promise<unknown> | void;
 }
 export interface Summary {
   is_private?: boolean;
@@ -47,12 +49,14 @@ export interface Summary {
   warning?: string;
   info?: string;
   source?: string;
+  sourceDigest?: string;
   download?: () => Promise<unknown>;
   action?: (c: Command) => Promise<unknown>;
   remove?: () => void;
   noTorrent?: boolean;
   busy?: boolean;
-  pin?: (id: string, pinned: boolean) => Promise<unknown> | void;
+  downloadPending?: boolean;
+  pin?: ContentHost['pin'];
   protectedNames?: string[];
   status?: string;
   otherApproval?: string;
@@ -83,14 +87,15 @@ export class ContentHeader {
   private up = node('span');
   private peers = node('span');
   private error = node('div', '', 'alert');
-  private warning = node('div', '', 'alert');
+  readonly warning = node('div', '', 'alert');
   private approve = button('Download once');
   private approveOther = button('Download new version once');
   private value: Summary = { title: '', connected: false, noTorrent: true };
   private failure = '';
-  private id = '';
+  private route = '';
   private pending = false;
   private generation = 0;
+  private pinRevision = 0;
   constructor(
     prefix: string,
     private toolbar: HTMLElement,
@@ -159,24 +164,38 @@ export class ContentHeader {
       this.approveOther,
     );
     this.root.append(this.identity, this.sharing);
-    this.toggle.onclick = () => {
-      const m = this.value;
-      if (m.t)
-        void this.run(() => m.action?.({ type: m.t!.active ? 'pause' : 'resume', id: m.t!.id }));
-      else if (m.download) void this.run(m.download);
-    };
-    this.folder.onclick = () => {
+    const current = () => this.generation + '/' + this.value.t?.id;
+    bindAction(
+      this.toggle,
+      () => current() + '/' + this.toggle.dataset.label,
+      () => {
+        const m = this.value;
+        if (m.t)
+          void this.run(() => m.action?.({ type: m.t!.active ? 'pause' : 'resume', id: m.t!.id }));
+        else if (m.download && !m.downloadPending) void this.run(m.download);
+      },
+    );
+    bindAction(this.folder, current, () => {
       const value = this.value;
       if (value.t)
         void this.run(() => value.action?.({ type: 'reveal', id: value.t!.id, file: null }));
-    };
-    this.pin.onclick = () => {
+    });
+    const pinIntent = () => current() + '/' + this.pinRevision;
+    bindAction(this.pin, pinIntent, () => {
       const { t, pin } = this.value;
-      if (t && pin) void this.run(() => pin(t.id, !t.pinned));
-    };
-    this.remove.onclick = () => this.value.remove?.();
-    this.approve.onclick = () => this.approveTransfer(this.value.t?.id);
-    this.approveOther.onclick = () => this.approveTransfer(this.value.otherApproval);
+      if (!t || !pin) return;
+      const intent = pinIntent();
+      void this.run(() =>
+        pin(t.id, !t.pinned, () => this.route === location.hash && pinIntent() === intent),
+      );
+    });
+    bindAction(this.remove, current, () => this.value.remove?.());
+    bindAction(this.approve, current, () => this.approveTransfer(this.value.t?.id));
+    bindAction(
+      this.approveOther,
+      () => this.generation + '/' + this.value.otherApproval,
+      () => this.approveTransfer(this.value.otherApproval),
+    );
     if (identity) this.adopt(identity);
   }
   mountBodyStatus(element: HTMLElement) {
@@ -222,16 +241,28 @@ export class ContentHeader {
       }
     }
   }
+  leave() {
+    // A draft reload temporarily hides the reader without ending the visit.
+    if (this.route && this.route !== location.hash) this.reset('');
+  }
+  reset(route = '') {
+    this.route = route;
+    this.generation++;
+    this.pending = false;
+    this.failure = '';
+    for (const tip of this.identity.querySelectorAll<HTMLElement>('[role=tooltip]'))
+      tip.hidden = true;
+  }
   update(value: Summary) {
-    const context = location.hash + '/' + (value.id || '');
-    if (this.id !== context) {
-      this.id = context;
-      this.generation++;
-      this.pending = false;
-      this.failure = '';
-      for (const tip of this.identity.querySelectorAll<HTMLElement>('[role=tooltip]'))
-        tip.hidden = true;
-    }
+    // Removing and re-adding the same pinned torrent need not change the route.
+    if (this.value.connected !== value.connected || this.value.t?.pinned !== value.t?.pinned)
+      this.pinRevision++;
+    if (
+      this.route !== location.hash ||
+      this.value.id !== value.id ||
+      this.value.sourceDigest !== value.sourceDigest
+    )
+      this.reset(location.hash);
     this.value = value;
     this.draw();
   }
@@ -281,7 +312,9 @@ export class ContentHeader {
     this.toggle.dataset.label = label;
     action(this.toggle, t ? (t.active ? 'pause' : 'play') : 'arrow-down', label);
     this.toggle.hidden = !t && !m.download;
-    this.toggle.disabled = !enabled || (!t && !m.download) || !!(t?.held && !t.active);
+    const needsApproval = t?.held && !t.active && !t.can_resume;
+    this.toggle.disabled =
+      !enabled || (!t && (!m.download || !!m.downloadPending)) || !!needsApproval;
     this.folder.hidden =
       !t || !!m.noTorrent || !m.action || capabilities()?.file_action === 'download';
     this.pin.hidden = !t || !!m.noTorrent || !m.pin;
@@ -317,9 +350,16 @@ export class ContentHeader {
       this.error.firstElementChild!.textContent = error;
     if (this.warning.firstElementChild!.textContent !== warning)
       this.warning.firstElementChild!.textContent = warning;
+    // A failed post action can have an alert before any torrent exists.
+    if (m.noTorrent && error) {
+      if (this.root.nextElementSibling !== this.error) this.root.after(this.error);
+    } else if (this.error.parentElement !== this.sharing) this.peerList.root.after(this.error);
     this.error.hidden = !error;
     this.warning.hidden = !warning;
-    this.approve.hidden = !(t?.state === 'Awaiting approval' && t.files.length);
+    this.approve.hidden = !(
+      t?.files.length &&
+      (t.state === 'Awaiting approval' || (t.state === 'Paused' && needsApproval))
+    );
     this.approve.disabled = !enabled;
     this.approveOther.hidden = !m.otherApproval;
     this.approveOther.disabled = !enabled;
@@ -475,19 +515,28 @@ export class PostHistory {
   }
 }
 
-export const torrentRoute = () => {
-  const parts = routeParts(),
-    at = parts.lastIndexOf('torrent');
-  if (at < 0 || at + 2 !== parts.length || !/^[0-9a-f]{40}$/.test(parts[at + 1])) return null;
-  return {
-    id: parts[at + 1],
-    parent: parts
-      .slice(0, at)
-      .reverse()
-      .find((p) => /^[0-9a-f]{40}$/.test(p)),
-    base: parts.slice(0, at).join('/'),
-  };
-};
+// The same info hash can occur in two files with different metadata, or
+// in a history pointer. Only a complete, unambiguous page can use the
+// short URL and cache a single file index for that hash.
+type EntrySource = ContentData | CatalogPage;
+export function needsIndex(entry: PostEntry, source: EntrySource) {
+  const { entries } = source,
+    catalog = 'catalog' in source ? source.catalog : source;
+  const id = entry.infohash;
+  return (
+    id === catalog.previous ||
+    id === catalog.archive ||
+    catalog.count !== entries.length ||
+    ('catalog' in source && source.total > entries.length) ||
+    entries.some(
+      (other) => other.index !== entry.index && (other.infohash === id || other.kind === 'pending'),
+    )
+  );
+}
+export function entryTorrentLink(entry: PostEntry, source: EntrySource, base = location.hash) {
+  const id = entry.infohash!;
+  return torrentLink(id, base, needsIndex(entry, source) ? entry.index : undefined);
+}
 export interface PageOptions {
   publisher?: (data: ContentData | null) => Publisher | null;
   id: string;
@@ -502,22 +551,26 @@ export interface PageOptions {
   otherApproval?: string;
   error?: string;
   link?: (href: string) => string;
-  historyLink?: (id: string) => string;
+  historyPost?: string;
+  pointer?: HistoryPointer;
   load?: (offset: number) => Promise<ContentData>;
   download?: (data: ContentData) => Promise<unknown>;
   signature?: string;
   source?: string;
-  shown?: (data: ContentData) => Promise<unknown>;
+  sourceDigest?: string;
+  shown?: (data: ContentData) => void;
   entryDownload?: (entry: PostEntry) => Promise<unknown>;
+  entryPending?: (catalog: string, index: number) => boolean;
+  actionError?: () => string;
 }
 export class ContentPage {
   private indices = new Map<string, number>();
   private options: PageOptions | null = null;
   private data: ContentData | null = null;
-  private key = '';
-  private signature = '';
+  // A new visit can have the same URL. Ordinary snapshots keep the visit.
+  private visit = { hash: '' };
+  private request?: { signature: string };
   private loading = false;
-  private request = 0;
   private error = '';
   private offset = 0;
   private adding = new Set<string>();
@@ -556,10 +609,13 @@ export class ContentPage {
       if (e.key === 'Escape') this.history.open = false;
     });
   }
+  private current(visit: { hash: string }) {
+    return this.visit === visit && location.hash === visit.hash;
+  }
   leave() {
-    this.request++;
-    this.key = '';
-    this.signature = '';
+    this.reader.header.leave();
+    this.visit = { hash: '' };
+    this.request = undefined;
     this.options = null;
     this.loading = false;
     this.pager.hidden = true;
@@ -576,25 +632,29 @@ export class ContentPage {
               this.data?.name ||
               this.options.state?.transfers.find((t) => t.id === this.options!.id)?.name ||
               'Torrent',
-            href: this.key,
+            href: this.visit.hash,
           },
         ]
       : [];
   }
   render(o: PageOptions) {
     const key = location.hash;
-    if (this.key !== key) {
-      this.request++;
-      this.key = key;
+    // An unqualified link can select different bytes after a draft edit.
+    if (
+      this.visit.hash !== key ||
+      this.options?.id !== o.id ||
+      this.options.sourceDigest !== o.sourceDigest
+    ) {
+      this.visit = { hash: key };
       this.data = null;
       this.history.open = false;
       this.error = '';
-      this.signature = '';
+      this.request = undefined;
       this.loading = false;
       this.offset = o.position?.saved()?.offset || 0;
     }
+    const reconnected = o.connected && !this.options?.connected;
     this.options = o;
-    this.draw();
     const t = o.state?.transfers.find((t) => t.id === o.id),
       parent = o.state?.transfers.find((t) => t.id === o.parent);
     const signature = JSON.stringify([
@@ -608,19 +668,27 @@ export class ContentPage {
       parent?.state,
       parent?.files.map((f) => [f.name, f.ready]),
     ]);
-    if (o.connected && !this.loading && signature !== this.signature) {
-      this.signature = signature;
-      void this.load();
+    const refresh = reconnected || signature !== this.request?.signature;
+    // Invalidate a pending magnet when its source disappears. A paused
+    // catalog with an empty file list may still validate it on the next read.
+    if (refresh && !t && o.parent && !parent?.files.length && this.data?.source_uri)
+      this.data = null;
+    this.draw();
+    if (refresh) {
+      this.request = { signature };
+      if (o.connected && !this.loading) void this.load();
     }
   }
   private async load() {
-    const o = this.options;
-    if (!o) return;
-    const request = ++this.request,
-      key = this.key;
+    const o = this.options,
+      request = this.request,
+      visit = this.visit;
+    if (!o || !request) return;
     this.loading = true;
     this.draw();
     try {
+      const route = torrentRoute(visit.hash),
+        pointer = route?.pointer ?? o.pointer;
       const data = o.load
         ? await o.load(this.offset)
         : ((await this.host.call(
@@ -628,32 +696,37 @@ export class ContentPage {
               type: 'read_content',
               id: o.id,
               parent: o.parent,
-              index: this.indices.get(o.parent + '/' + o.id),
+              pointer,
+              index: pointer
+                ? undefined
+                : (route?.index ?? this.indices.get(o.parent + '/' + o.id)),
               offset: this.offset,
             },
             false,
           )) as ContentData);
-      if (request !== this.request || location.hash !== key) return;
+      if (!this.current(visit) || request !== this.request) return;
       if (data.id !== o.id) throw Error('Content identity mismatch');
-      if (o.parent && data.source_index !== undefined)
-        this.indices.set(o.parent + '/' + o.id, data.source_index);
       for (const entry of data.entries || [])
-        if (entry.infohash) this.indices.set(o.id + '/' + entry.infohash, entry.index);
+        if (entry.infohash && !needsIndex(entry, data))
+          this.indices.set(o.id + '/' + entry.infohash, entry.index);
       while (this.indices.size > 1024) this.indices.delete(this.indices.keys().next().value!);
       this.data = data;
       this.error = '';
       this.draw();
-      if (o.shown) await o.shown(data);
+      this.options?.shown?.(data);
     } catch (e) {
-      if (request === this.request && location.hash === key) this.error = String(e);
+      if (this.current(visit) && request === this.request) this.error = String(e);
     } finally {
-      if (request === this.request && location.hash === key) {
+      if (this.current(visit)) {
         this.loading = false;
-        this.draw();
+        // A download can finish or the reader can reconnect during read_content.
+        // Read the latest state once, after the previous request has settled.
+        if (this.options?.connected && request !== this.request) void this.load();
+        else this.draw();
       }
     }
   }
-  private draw() {
+  draw() {
     const o = this.options;
     if (!o) return;
     const registered = o.state?.transfers.find((t) => t.id === o.id),
@@ -689,8 +762,14 @@ export class ContentPage {
       otherApproval: o.otherApproval,
       connected: o.connected,
       total: d?.total,
-      error: this.error || d?.error || o.error,
+      error: [this.error || d?.error || o.error, o.actionError?.()].filter(Boolean).join('\n'),
+      downloadPending:
+        !t &&
+        !!o.parent &&
+        d?.source_index !== undefined &&
+        o.entryPending?.(o.parent, d.source_index),
       source: o.source,
+      sourceDigest: o.sourceDigest,
       info: o.info,
       download,
       action: (c) => this.host.call(c),
@@ -740,11 +819,14 @@ export class ContentPage {
             };
             if (e.kind === 'torrent' || e.kind === 'catalog') {
               if (e.infohash) entry.libraryTarget = { kind: 'torrent', id: e.infohash };
-              entry.href = o.link?.(torrentLink(e.infohash!)) || torrentLink(e.infohash!);
+              const href = entryTorrentLink(e, d);
+              entry.href = o.link?.(href) || href;
               entry.disabled = !e.infohash;
+              entry.prepare = () => o.position?.follow(entry.href!, e.kind);
               if (e.infohash && !o.state?.transfers.some((t) => t.id === e.infohash) && !e.error) {
                 entry.label = 'Download';
-                entry.actionDisabled = !o.connected || this.adding.has(e.infohash);
+                entry.actionDisabled =
+                  !o.connected || this.adding.has(e.infohash) || o.entryPending?.(o.id, e.index);
                 entry.action = () => void this.downloadEntry(e);
               }
             } else if (e.post_magnet) {
@@ -780,22 +862,27 @@ export class ContentPage {
     this.previous.disabled = !o.connected || this.loading || !this.offset;
     this.next.disabled =
       !o.connected || this.loading || !d || this.offset + (d.entries?.length || 0) >= d.count;
-    const historySignature = JSON.stringify([this.key, d?.previous, d?.archive]);
+    const historySignature = JSON.stringify([this.visit.hash, d?.previous, d?.archive]);
     if (this.history.dataset.signature !== historySignature) {
       this.history.dataset.signature = historySignature;
       this.historyLinks.replaceChildren();
-      for (const [label, id] of [
-        ['Previous version', d?.previous],
-        ['Archive', d?.archive],
-      ] as const)
+      for (const [label, pointer] of [
+        ['Previous version', 'previous'],
+        ['Archive', 'archive'],
+      ] as const) {
+        const id = d?.[pointer];
         if (id) {
           const a = document.createElement('a');
-          a.href = o.historyLink?.(id) || torrentLink(id, this.key);
+          const source = d.previous === d.archive ? pointer : undefined;
+          a.href = o.historyPost
+            ? historyVersionLink(o.historyPost, id, o.id, source)
+            : torrentLink(id, this.visit.hash, source);
           a.textContent = label;
           a.className = 'btn';
           a.dataset.variant = 'ghost';
           this.historyLinks.append(a);
         }
+      }
     }
     this.history.hidden = !this.historyLinks.children.length;
     if (d) {
@@ -805,7 +892,7 @@ export class ContentPage {
   }
   private async downloadEntry(entry: PostEntry) {
     const o = this.options,
-      route = this.key,
+      visit = this.visit,
       id = entry.infohash;
     if (
       !o ||
@@ -826,7 +913,7 @@ export class ContentPage {
         { type: 'read_content', id, parent: o.id, index: entry.index, offset: 0 },
         false,
       )) as ContentData;
-      if (location.hash !== route) return;
+      if (!this.current(visit) || this.options?.state?.transfers.some((t) => t.id === id)) return;
       if (data.id !== id) throw Error('Content identity mismatch');
       if (data.source)
         await this.download(id, {
@@ -836,21 +923,24 @@ export class ContentPage {
         });
       else throw Error('Torrent metadata unavailable');
     } catch (e) {
-      if (location.hash === route) this.error = String(e);
+      if (this.current(visit)) this.error = String(e);
     } finally {
       this.adding.delete(id);
-      if (location.hash === route) this.draw();
+      // A new catalog can display the same in-flight download.
+      if (this.current(visit) || this.data?.entries.some((e) => e.infohash === id)) this.draw();
     }
   }
   private download(id: string, c: Command, parent = this.options?.id) {
     if ((c.type === 'add_torrent' || c.type === 'add_magnet') && !c.origin && parent)
-      c = { ...c, origin: { kind: 'catalog', parent, index: this.indices.get(parent + '/' + id) } };
+      c = { ...c, origin: { kind: 'catalog', parent, index: this.data?.source_index } };
     return this.host.download ? this.host.download(id, c) : this.host.call(c);
   }
   private async run(c: Command) {
+    const visit = this.visit;
     try {
       await this.host.call(c);
     } catch (e) {
+      if (!this.current(visit)) return;
       this.error = String(e);
       this.draw();
     }
@@ -861,14 +951,13 @@ export class ContentPage {
     o.position?.save();
     this.offset = Math.max(0, this.offset + delta);
     o.position?.patch({ offset: this.offset, scroll: 0, focus: null });
-    this.signature = '';
     this.render(o);
     scrollTo({ top: 0, behavior: 'instant' });
   }
   private async relative(target: string) {
     const o = this.options,
       d = this.data,
-      route = location.hash;
+      visit = this.visit;
     if (!o || !d) return;
     try {
       if (target.startsWith('magnet:')) {
@@ -878,14 +967,15 @@ export class ContentPage {
       const name = decodeURIComponent(target).replace(/^\.\//, '');
       if (!name || name.startsWith('/') || name.split('/').includes('..'))
         throw Error('Link unavailable');
-      let entry = d.entries.find((e) => e.source_name === name);
-      if (!entry && d.kind === 'catalog' && d.count > d.entries.length) {
+      let entry: PostEntry | undefined;
+      if (d.kind === 'catalog' && d.count > d.entries.length) {
         entry = (await this.host.call(
           { type: 'read_catalog_entry', id: o.id, path: name },
           false,
         )) as PostEntry | undefined;
-        if (location.hash !== route) return;
-        if (entry?.infohash) this.indices.set(o.id + '/' + entry.infohash, entry.index);
+        if (!this.current(visit)) return;
+      } else {
+        entry = uniqueLink(d.entries, (e) => e.source_name === name);
       }
       if (entry?.infohash && (entry.kind === 'catalog' || entry.kind === 'torrent')) {
         if (
@@ -893,9 +983,12 @@ export class ContentPage {
           !this.options?.state?.transfers.some((t) => t.id === entry!.infohash)
         )
           await this.downloadEntry(entry);
-        else
-          location.hash =
-            o.link?.(torrentLink(entry.infohash, route)) || torrentLink(entry.infohash, route);
+        else {
+          const href = entryTorrentLink(entry, d, visit.hash);
+          const target = o.link?.(href) || href;
+          o.position?.follow(target, entry.kind);
+          location.hash = target;
+        }
         return;
       }
       if (entry?.post_magnet) {
@@ -906,14 +999,14 @@ export class ContentPage {
         await this.run({ type: 'reveal_entry', catalog: o.id, index: entry.index });
         return;
       }
-      const file = d.files.find((f) => f.name === name || f.name === d.name + '/' + name);
+      const file = uniqueLink(d.files, (f) => f.name === name || f.name === d.name + '/' + name);
       if (file?.ready) {
         await this.run({ type: 'reveal', id: o.id, file: file.index });
         return;
       }
       throw Error('Link unavailable');
     } catch (e) {
-      if (location.hash === route) {
+      if (this.current(visit)) {
         this.error = String(e);
         this.draw();
       }

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { finished } from 'node:stream/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { nativePorts } from './test-ports.mjs';
 
 // Unknown suites require an empty host until their transitive fixtures are audited.
 const isolated = new Set([
@@ -31,9 +32,8 @@ const isolated = new Set([
   'program-version',
   'application-updates',
 ]);
-const ports = new Set(['private', 'peers', 'webtorrent', 'http-ports']);
 export const resources = (suite) =>
-  ports.has(suite) ? ['default-http-ports'] : isolated.has(suite) ? [] : ['*'];
+  nativePorts([suite]).length ? ['default-http-ports'] : isolated.has(suite) ? [] : ['*'];
 export function selection(all, suites, jobs = 1) {
   if (!Number.isSafeInteger(jobs) || jobs < 1)
     throw Error('NATIVE_TEST_JOBS must be a positive integer');

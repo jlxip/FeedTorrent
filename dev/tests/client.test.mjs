@@ -1,17 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createPrivateKey, createPublicKey, sign, verify, createHash } from 'node:crypto';
 import bencode from 'bencode';
 import {
   publicationIdentity,
   verifyRecord,
+  verifyMutable,
+  bdecode,
   compareRecords,
   verifyMetadata,
   verifyCatalogItem,
   metadataInfoHash,
   verifyCatalogSource,
 } from '../../lib/client/protocol.js';
-import { createClient } from '../../lib/client/worker.js';
+import { createClient, createPublisher, createRecords } from '../../lib/client/worker.js';
+import { WindowTorrents } from '../../lib/client/transport.js';
 const privateKey = createPrivateKey({
   key: Buffer.concat([
     Buffer.from('302e020100300506032b657004220420', 'hex'),
@@ -34,8 +38,10 @@ const verifier = (key, payload, signature) =>
     signature,
   );
 function record(sequence, salt = '', hash = 'ab'.repeat(20)) {
-  const value = Buffer.from(bencode.encode({ ih: Buffer.from(hash, 'hex') })),
-    s = Buffer.from(salt, 'hex');
+  return signedValue(sequence, salt, Buffer.from(bencode.encode({ ih: Buffer.from(hash, 'hex') })));
+}
+function signedValue(sequence, salt, value) {
+  const s = Buffer.from(salt, 'hex');
   const payload = Buffer.concat([
     ...(s.length ? [Buffer.from('4:salt' + s.length + ':'), s] : []),
     Buffer.from('3:seqi' + sequence + 'e1:v'),
@@ -78,6 +84,69 @@ test('BEP44 signs exact i64 sequences with empty and binary salts', () => {
     code: 'INVALID_PUBLICATION',
   });
 });
+test('BEP44 values have a separate depth limit and byte keys', () => {
+  const identity = { key, salt: '00ff' },
+    hash = Buffer.alloc(20, 0xab);
+  const signed = (...parts) =>
+    signedValue('9', identity.salt, Buffer.concat(parts.map((p) => Buffer.from(p))));
+  const lists = (n) => 'l'.repeat(n) + 'i0e' + 'e'.repeat(n);
+  const binary = signed('d2:ih20:', hash, '1:', [255], lists(63), 'e');
+  assert.equal(verifyRecord(binary, identity, verifier).infoHash, hash.toString('hex'));
+  assert.throws(() => bdecode(Buffer.from(lists(18))));
+  const empty = signed(lists(64));
+  assert.equal(verifyMutable(empty, identity, verifier).infoHash, null);
+  assert.throws(() => verifyRecord(empty, identity, verifier), { code: 'INVALID_PUBLICATION' });
+  const other = signed('d5:', [239, 187, 191], 'ih20:', hash, 'e');
+  assert.equal(verifyMutable(other, identity, verifier).infoHash, null);
+  for (const invalid of [
+    signed(lists(65)),
+    signed('i', [239, 187, 191], '1e'),
+    signed('d1:', [255], '0:2:ih20:', hash, 'e'),
+  ])
+    assert.throws(() => verifyMutable(invalid, identity, verifier), {
+      code: 'INVALID_PUBLICATION',
+    });
+});
+test('client conflict proofs only expose signed torrent pointers', () => {
+  const identity = publicationIdentity({ key, salt: '' });
+  const records = createRecords({ storage: {}, identity, verify: verifier });
+  const a = record('9'),
+    b = record('9', '', 'ef'.repeat(20)),
+    other = signedValue('9', '', Buffer.from('3:bad'));
+  const disputed = (conflictProof) => records.rowState({ ...a, conflictProof });
+  assert.deepEqual(
+    disputed([a, b]).proof.map((r) => r.infoHash.toUpperCase()),
+    ['AB'.repeat(20), 'EF'.repeat(20)],
+  );
+  for (const proof of [
+    [a, other],
+    [other, a],
+  ]) {
+    const state = disputed(proof);
+    assert.equal(state.blocked, true);
+    assert.equal(state.record.infoHash, 'ab'.repeat(20));
+    assert.equal(state.proof, null);
+  }
+  assert.throws(() => disputed([a, { ...other, signature: '00'.repeat(64) }]));
+  const later = record('10');
+  const previousMixedProof = [a, other];
+  const saved = records.rowState({ ...later, previousMixedProof });
+  assert.equal(saved.blocked, false);
+  assert.equal(saved.proof, null);
+  assert.throws(() => records.rowState({ ...a, previousMixedProof }));
+  assert.throws(() =>
+    records.rowState({
+      ...later,
+      previousMixedProof: [a, { ...other, signature: '00'.repeat(64) }],
+    }),
+  );
+  assert.throws(() => records.rowState({ ...later, conflictProof: [a, b], previousMixedProof }));
+  assert.equal(
+    records.rowState({ ...a, unreadable: signedValue('10', '', Buffer.from('3:bad')) }).blocked,
+    false,
+  );
+});
+
 test('authenticated records reject regressions and equal-sequence forks', () => {
   const identity = { key, salt: '00ff' },
     a = verifyRecord(record('9', identity.salt), identity, verifier),
@@ -118,10 +187,61 @@ test('generic metadata accepts arbitrary payload names and rejects unsafe or pri
     code: 'INVALID_PUBLICATION',
   });
 });
+test('torrent names preserve an initial U+FEFF in every path component', async () => {
+  const name = '\uFEFFsample.bin',
+    single = torrent(name, Buffer.from('a')),
+    meta = await verifyMetadata(single, await metadataInfoHash(single));
+  assert.equal(meta.filename, name);
+  assert.deepEqual(meta.files[0].path, [name]);
+});
+
+test('a leading U+FEFF distinguishes otherwise identical torrent paths', async () => {
+  const paths = [
+      ['dir', 'sample.bin'],
+      ['dir', '\uFEFFsample.bin'],
+    ],
+    multi = bencode.encode({
+      info: {
+        name: 'folder',
+        files: paths.map((path) => ({ length: 1, path })),
+        'piece length': 16384,
+        pieces: createHash('sha1').update('ab').digest(),
+      },
+    });
+  const meta = await verifyMetadata(multi, await metadataInfoHash(multi));
+  assert.deepEqual(
+    meta.files.map((file) => file.path),
+    paths,
+  );
+});
+
+test('preparing the last piece or metainfo honors cancellation and client close', async () => {
+  const bytes = Buffer.from('a');
+  for (const source of [{ data: new Blob([bytes]) }, { metadata: torrent('a', bytes) }]) {
+    const client = await createClient({
+      identity: { key, salt: '' },
+      io: { call: () => assert.fail('Unexpected transport') },
+      storage: {},
+      protocol: { verify: verifier, call: () => assert.fail('Building after cancellation') },
+    });
+    const entries = [{ path: ['a.torrent'], ...source }];
+    const controller = new AbortController();
+    const first = client.prepare({ entries, signal: controller.signal });
+    controller.abort(Error('Caller stopped'));
+    await assert.rejects(first, (error) => error === controller.signal.reason);
+
+    const second = client.prepare({ entries });
+    const closing = client.close();
+    await assert.rejects(second, { code: 'CANCELLED' });
+    await closing;
+  }
+});
+
 test('independent range handles preserve cancellation, exact bounds and other readers', async () => {
   const bytes = Buffer.from('independent range content'),
     meta = torrent('sample.bin', bytes),
     hash = await metadataInfoHash(meta),
+    prefetched = [],
     sessions = new Set();
   const io = {
     async call(op, args, signal) {
@@ -148,7 +268,7 @@ test('independent range handles preserve cancellation, exact bounds and other re
             }, 5);
           signal?.addEventListener('abort', abort, { once: true });
         });
-      if (op === 'prefetch') return;
+      if (op === 'prefetch') prefetched.push(args.ranges);
     },
     close() {
       throw Error('Shared transport must not be closed');
@@ -175,6 +295,16 @@ test('independent range handles preserve cancellation, exact bounds and other re
   await assert.rejects(a.readRange(entry.id, { offset: bytes.length, length: 1 }), {
     code: 'INVALID_RANGE',
   });
+  const ranges = [
+    { offset: 3, length: 7 },
+    { offset: entry.size, length: 0 },
+  ];
+  await a.prefetch(entry.id, ranges);
+  assert.deepEqual(prefetched, [ranges]);
+  for (const invalid of [[null], Array(1), [{ offset: entry.size, length: 1 }]]) {
+    await assert.rejects(a.prefetch(entry.id, invalid), { code: 'INVALID_RANGE' });
+  }
+  assert.equal(prefetched.length, 1);
   const controller = new AbortController(),
     reason = Object.assign(Error('caller cancelled'), { code: 'CANCELLED' });
   const pending = a.readRange(entry.id, { offset: 0, length: 1, signal: controller.signal });
@@ -189,6 +319,93 @@ test('independent range handles preserve cancellation, exact bounds and other re
   await client.close();
   assert.equal(sessions.size, 0);
   await assert.rejects(b.readRange(entry.id, { offset: 0, length: 1 }), { code: 'CANCELLED' });
+});
+
+test('Window prefetch accepts legacy pairs and skips empty ranges without selecting pieces', async () => {
+  const transport = new WindowTorrents({ storage: {} });
+  const selected = [];
+  const pieceLength = 16384;
+  const hash = 'ab'.repeat(20);
+  transport.entries.set(hash, {
+    pieceLength,
+    pieces: 2,
+    payloadOffset: 0,
+    size: 2 * pieceLength,
+    torrent: {
+      bitfield: { get: () => true },
+      resume() {},
+      select(first, last) {
+        selected.push([first, last]);
+      },
+      deselect() {},
+    },
+  });
+  await transport.prefetch(hash, [
+    [pieceLength - 1, 2],
+    { offset: pieceLength, length: 1 },
+    { offset: 2 * pieceLength, length: 0 },
+  ]);
+  assert.deepEqual(selected, [
+    [0, 1],
+    [1, 1],
+  ]);
+  await assert.rejects(transport.prefetch(hash, [[0, 0]]), { code: 'INVALID_RANGE' });
+});
+
+test('Window applies background changes deferred by startup prefetch', async () => {
+  const transport = new WindowTorrents({ storage: {} });
+  const calls = [];
+  const infoHash = 'ab'.repeat(20);
+  const pieceLength = 16384;
+  const bits = new Uint8Array(1);
+  let check;
+  const torrent = Object.assign(new EventEmitter(), {
+    bitfield: { buffer: bits, get: (i) => !!(bits[0] & (128 >> i)) },
+    _verifyPiece(i, done) {
+      check.resolve(() => {
+        bits[0] |= 128 >> i;
+        done(null, true);
+      });
+    },
+    resume() {},
+    pause() {},
+    select: (first, last) => calls.push(['select', first, last]),
+    deselect: (first, last) => calls.push(['deselect', first, last]),
+  });
+  transport.entries.set(infoHash, {
+    infoHash,
+    pieceLength,
+    pieces: 2,
+    payloadOffset: 0,
+    size: 2 * pieceLength,
+    readers: new Set(),
+    rescanned: true,
+    torrent,
+  });
+  const start = () => transport.prefetchStartup({ infoHash, ranges: [[0, 1]] });
+  for (const enabled of [true, false]) {
+    bits[0] = 0;
+    check = Promise.withResolvers();
+    const startup = start();
+    const finish = await check.promise;
+    transport.setBackground(infoHash, enabled);
+    assert.deepEqual(calls, []);
+    finish();
+    assert.deepEqual(await startup, { completed: pieceLength, total: pieceLength });
+    assert.deepEqual(calls.splice(0), [[enabled ? 'select' : 'deselect', 0, 1]]);
+  }
+  // Starting again after a pause must not reselect the whole torrent.
+  bits[0] = 0;
+  check = Promise.withResolvers();
+  const startup = start();
+  const finish = await check.promise;
+  transport.setBackground(infoHash, true);
+  transport.cancel();
+  finish();
+  await assert.rejects(startup, { code: 'CANCELLED' });
+  calls.length = 0;
+  await start();
+  assert.deepEqual(calls, []);
 });
 
 test('catalog child checksums use authenticated item descriptors and preserve nested metadata', async () => {
@@ -221,8 +438,10 @@ test('catalog child checksums use authenticated item descriptors and preserve ne
     }),
   );
   const rootHash = await metadataInfoHash(root),
+    prefetched = [],
     io = {
       async call(op, args) {
+        if (op === 'prefetch') prefetched.push([args.infoHash, args.ranges]);
         if (op === 'metadata') return args.infoHash === rootHash ? root : child;
         if (op === 'read')
           return new Uint8Array(
@@ -259,6 +478,8 @@ test('catalog child checksums use authenticated item descriptors and preserve ne
     Buffer.from(await snapshot.readRange(files[1].id, { offset: 0, length: note.length })),
     note,
   );
+  await snapshot.prefetch(files[1].id, [{ offset: 1, length: 3 }]);
+  assert.deepEqual(prefetched, [[rootHash, [{ offset: child.length + 1, length: 3 }]]]);
   await client.close();
 });
 
@@ -491,4 +712,279 @@ test('large catalog metainfo is fetched through bounded exact range calls', asyn
     code: 'INVALID_RANGE',
   });
   await client.close();
+});
+
+test('reading publication status from its observer does not send another notification', async () => {
+  const { PublicationJob } = createPublisher({
+    storage: {},
+    identity: { key, salt: '' },
+    records: {},
+  });
+  const updates = [];
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    io: { async call() {} },
+    onStatus(status) {
+      updates.push(status);
+      assert.ok(updates.length <= 3, 'Unexpected recursive notification');
+      assert.deepEqual(job.current(), status);
+    },
+  });
+  const replicas = { complete: 1, fraction: 0, connected: 2, unavailable: 0, label: '1' };
+  assert.equal(job.current().state, 'idle');
+  assert.equal(job.target, '');
+  assert.equal(updates.length, 0);
+  job.replication(replicas);
+  assert.deepEqual(job.current().replicas, replicas);
+  job.seedingError({ code: 'OFFLINE', message: 'Disconnected' });
+  assert.equal(job.current().seedError.code, 'OFFLINE');
+  await job.stop();
+  assert.equal(job.current().state, 'stopped');
+  assert.equal(updates.length, 3);
+  assert.equal(updates[0].active, true);
+  assert.equal(updates[2].active, false);
+});
+
+test('stopping during a lookup prevents a late signing request', async () => {
+  const calls = [];
+  const { PublicationJob } = createPublisher({
+    storage: {
+      async openDatabase() {
+        throw Error('Unexpected signing transaction');
+      },
+    },
+    identity: { key, salt: '' },
+    records: {
+      async resolveRecord() {
+        await job.stop();
+        return null;
+      },
+    },
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    io: {
+      async call(name) {
+        calls.push(name);
+      },
+    },
+  });
+  const snapshot = { infoHash: 'ab'.repeat(20), parts: [] };
+  await assert.rejects(job.start(snapshot), { code: 'CANCELLED' });
+  await assert.rejects(job.start(snapshot), { code: 'CANCELLED' });
+  assert.deepEqual(calls, ['create', 'close']);
+  assert.equal(job.current().state, 'stopped');
+});
+
+// These jobs inject a signed record directly. Model the pre-send read of
+// two empty stores without introducing storage delays into the observer.
+function emptyPublicationStorage() {
+  return {
+    recordKey: (key) => key,
+    async openDatabase() {
+      return {
+        close() {},
+        transaction() {
+          const requests = [];
+          const tx = {
+            objectStore: () => ({
+              get() {
+                const request = {};
+                requests.push(request);
+                return request;
+              },
+            }),
+          };
+          queueMicrotask(() => {
+            for (const request of requests) request.onsuccess?.();
+            tx.oncomplete();
+          });
+          return tx;
+        },
+      };
+    },
+  };
+}
+
+test('a PUT conflict takes precedence over an unreadable response body', async (t) => {
+  const target = 'ab'.repeat(20);
+  let conflict = true;
+  const events = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    events.push(new URL(url).pathname.split('/')[1]);
+    if (conflict) {
+      conflict = false;
+      return new Response(Uint8Array.of(255), { status: 409 });
+    }
+    return Response.json({ target, acknowledged_nodes: 1 });
+  });
+  const { PublicationJob } = createPublisher({
+    storage: emptyPublicationStorage(),
+    identity: { key, salt: '' },
+    records: {
+      boundedBytes: (r) => r.arrayBuffer(),
+      async observeRecord() {},
+      async resolveRecord() {
+        events.push('lookup');
+        return null;
+      },
+    },
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: {
+      gateways: ['http://127.0.0.1/a', 'http://127.0.0.1/b'],
+      trackers: ['ws://127.0.0.1'],
+    },
+    io: { async call() {} },
+  });
+  job.target = target;
+  job.record = record('7');
+  try {
+    const blocked = await job.announce();
+    assert.deepEqual(events, ['lookup', 'a']);
+    assert.equal(blocked.error.code, 'PUBLICATION_CONFLICT');
+    assert.equal((await job.announce()).state, 'seeding');
+    assert.deepEqual(events, ['lookup', 'a', 'lookup', 'a']);
+  } finally {
+    await job.stop();
+  }
+});
+test('stopping a publication is final even when storage completes late', async (t) => {
+  const target = 'ab'.repeat(20);
+  let sent = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    sent++;
+    return Response.json({ target, acknowledged_nodes: 1 });
+  });
+  for (const mode of ['success', 'failure', 'stop from observer']) {
+    const seen = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    const { PublicationJob } = createPublisher({
+      storage: emptyPublicationStorage(),
+      identity: { key, salt: '' },
+      records: {
+        boundedBytes: (response) => response.arrayBuffer(),
+        async observeRecord() {
+          seen.resolve();
+          await release.promise;
+          if (mode === 'failure') throw Error('Storage unavailable');
+        },
+      },
+    });
+    const updates = [];
+    const job = new PublicationJob({
+      publicKey: key,
+      sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+      io: { async call() {} },
+      onStatus({ state }) {
+        updates.push(state);
+        if (mode === 'stop from observer' && state === 'announcing') void job.stop();
+      },
+    });
+    job.target = target;
+    job.record = { sequence: '1', signature: '00', value: '00' };
+    const flight = job.announce(undefined, false);
+    await Promise.race([seen.promise, flight]);
+    await job.stop();
+    release.resolve();
+    assert.equal((await flight).state, 'stopped');
+    assert.equal((await job.announce()).state, 'stopped');
+    assert.deepEqual(updates, ['announcing', 'stopped']);
+  }
+  assert.equal(sent, 2);
+});
+
+test('a status observer joins an announcement in progress instead of starting another', async (t) => {
+  const target = 'ab'.repeat(20);
+  let reads = 0,
+    puts = 0,
+    nested;
+  const gate = Promise.withResolvers();
+  const { PublicationJob } = createPublisher({
+    storage: emptyPublicationStorage(),
+    identity: { key, salt: '' },
+    records: {
+      boundedBytes: (r) => r.arrayBuffer(),
+      async observeRecord() {},
+      async resolveRecord() {
+        reads++;
+        await gate.promise;
+        return null;
+      },
+    },
+  });
+  t.mock.method(globalThis, 'fetch', async () => {
+    puts++;
+    return Response.json({ target, acknowledged_nodes: 1 });
+  });
+  let reenter = true;
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    io: { async call() {} },
+    onStatus({ state }) {
+      if (state === 'announcing' && reenter) {
+        reenter = false;
+        nested = job.announce();
+      }
+    },
+  });
+  job.target = target;
+  job.record = { sequence: '1', signature: '00', value: '00' };
+  try {
+    const first = job.announce();
+    gate.resolve();
+    await first;
+    await nested;
+    assert.equal(reads, 1);
+    assert.equal(puts, 1);
+    assert.equal(nested, first);
+  } finally {
+    await job.stop();
+  }
+});
+
+test('a confirmed publication retries its local record write without another PUT', async (t) => {
+  const target = 'ab'.repeat(20);
+  let puts = 0,
+    writes = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    puts++;
+    return Response.json({ target, acknowledged_nodes: 1 });
+  });
+  const { PublicationJob } = createPublisher({
+    storage: emptyPublicationStorage(),
+    identity: { key, salt: '' },
+    records: {
+      boundedBytes: (r) => r.arrayBuffer(),
+      async resolveRecord() {
+        return null;
+      },
+      async observeRecord() {
+        if (++writes === 1) throw Error('Storage unavailable');
+      },
+    },
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    io: { async call() {} },
+  });
+  job.target = target;
+  job.record = record('7');
+  const scheduled = [];
+  job.schedule = (ms) => scheduled.push(ms);
+  try {
+    assert.equal((await job.announce(undefined, false)).state, 'unconfirmed');
+    assert.equal((await job.announce()).state, 'seeding');
+    assert.deepEqual(
+      { puts, writes, scheduled },
+      { puts: 1, writes: 2, scheduled: [15000, 1200000] },
+    );
+  } finally {
+    await job.stop();
+  }
 });

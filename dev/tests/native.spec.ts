@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
+import { controlNotifications, holdConfirmation } from './snapshot-fixture.js';
 import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
+import bencode from 'bencode';
 import {
   temporary,
   startApp,
@@ -351,12 +353,27 @@ test('no-seed downloads stay enabled as Completed across pause and restart', asy
     expect((await app.api()).transfers[0].active).toBe(true);
     await row.getByRole('button', { name: 'Pause', exact: true }).click();
     await expect(row.locator('.state')).toHaveText('Paused');
+    const { id, bytes } = ref;
+    const checkDownload = async () => {
+      const download = page.waitForEvent('download');
+      await page.locator('#creation-download').click();
+      const file = await download;
+      expect(file.suggestedFilename()).toBe('torrent.torrent');
+      const saved = bencode.decode(await readFile(await file.path()));
+      expect(saved.info).toEqual(bencode.decode(Buffer.from(bytes)).info);
+    };
+    await checkDownload();
+    await expect(row.locator('.state')).toHaveText('Paused');
     await row.getByRole('button', { name: 'Resume', exact: true }).click();
     await expect(row.locator('.state')).toHaveText('Completed');
     await app.stop();
+    await ref.stop();
+    ref = undefined;
     app = await startApp(root);
-    await page.goto(app.url + '/#/library/' + ref.id);
+    await page.goto(app.url + '/#/library/' + id);
     await expect(row.locator('.state')).toHaveText('Completed');
+    expect((await app.api()).transfers[0].active).toBe(true);
+    await checkDownload();
     expect((await app.api()).transfers[0].active).toBe(true);
     await page.locator('#settings-open').click();
     await expect(page.locator('#seed-by-default')).not.toBeChecked();
@@ -387,6 +404,10 @@ test('Settings autosave, invalid edits, ordered writes, retry and close', async 
     const close = dialog.getByRole('button', { name: 'Close', exact: true });
 
     await expect(dialog.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
+    await close.click();
+    await expect(dialog).toBeHidden();
+    expect(configurations).toHaveLength(0);
+    await page.locator('#settings-open').click();
     await checkbox.uncheck();
     await expect.poll(async () => (await app.api()).settings.seed_by_default).toBe(false);
     await expect(dialog).toBeVisible();
@@ -493,6 +514,48 @@ test('Settings autosave, invalid edits, ordered writes, retry and close', async 
   }
 });
 
+test('a late Settings save cannot close a newer edit or hide its error', async ({ page }) => {
+  const root = await temporary();
+  let app,
+    release = () => {};
+  try {
+    app = await startApp(root);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#settings-open').click();
+    const dialog = page.locator('#settings-dialog'),
+      close = dialog.locator('[data-close]'),
+      port = page.locator('#peer-port'),
+      title = page.locator('#settings-title');
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let writes = 0;
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type === 'configure') {
+        if (++writes === 1) await held;
+        else if (writes === 2)
+          return route.fulfill({ status: 400, json: { error: 'Rejected port' } });
+      }
+      await route.continue();
+    });
+    await port.fill('51888');
+    await title.click();
+    await expect.poll(() => writes).toBe(1);
+    await close.click();
+    await port.fill('51889');
+    await title.click();
+    release();
+    await expect(page.locator('#settings-error')).toContainText('Rejected port');
+    await expect(dialog).toHaveJSProperty('open', true);
+    await expect(port).toHaveValue('51889');
+    expect((await app.api()).settings.peer_port).toBe(51888);
+    await close.click();
+    await expect(dialog).toBeHidden();
+    expect((await app.api()).settings.peer_port).toBe(51889);
+  } finally {
+    release();
+    await cleanup(root, app);
+  }
+});
+
 test('autosave status cannot move Settings controls between pointerdown and pointerup', async ({
   page,
 }, info) => {
@@ -543,5 +606,466 @@ test('autosave status cannot move Settings controls between pointerdown and poin
   } finally {
     release();
     await cleanup(root, app);
+  }
+});
+
+test('a late Settings request preserves other fields, including those in the same gateway', async ({
+  page,
+  context,
+}) => {
+  const root = await temporary(),
+    other = await context.newPage();
+  const held = Promise.withResolvers<void>();
+  let app;
+  try {
+    app = await startApp(root);
+    // This tab learns the backend capabilities from the first notification.
+    let missed = 0;
+    await page.route(
+      '**/api/snapshot',
+      (route) => {
+        ++missed;
+        return route.fulfill({ status: 503, json: { error: 'No initial snapshot' } });
+      },
+      { times: 2 },
+    );
+    for (const tab of [page, other]) {
+      await tab.goto(app.url + '/#/library');
+      await tab.locator('#settings-open').click();
+    }
+    let writes = 0;
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type === 'configure') {
+        writes++;
+        await held.promise;
+      }
+      await route.continue();
+    });
+    expect(missed).toBe(2);
+    const address = '127.0.0.1:49174';
+    await page.locator('#dht-gateway-listen').fill(address);
+    await page.locator('#settings-title').click();
+    await expect.poll(() => writes).toBe(1);
+
+    await other.locator('#seed-by-default').uncheck();
+    await expect(other.locator('#settings-save-status')).toHaveText('Saved');
+    await other.locator('#dht-gateway-publish').check();
+    await expect(other.locator('#settings-save-status')).toHaveText('Saved');
+    const saved = (await app.api()).settings;
+    expect(saved).toMatchObject({ seed_by_default: false, dht_gateway: { allow_publish: true } });
+    held.resolve();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect((await app.api()).settings).toEqual({
+      ...saved,
+      dht_gateway: { ...saved.dht_gateway, listen: address },
+    });
+    expect(writes).toBe(1);
+  } finally {
+    held.resolve();
+    await other.close();
+    await cleanup(root, app);
+  }
+});
+
+test('a competing port edit is rejected until the user edits it again', async ({ page }) => {
+  const root = await temporary(),
+    held = Promise.withResolvers<void>();
+  let app;
+  try {
+    app = await startApp(root);
+    await controlNotifications(page);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#settings-open').click();
+    let writes = 0;
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type === 'configure') {
+        writes++;
+        await held.promise;
+      }
+      await route.continue();
+    });
+    const port = page.locator('#peer-port'),
+      title = page.locator('#settings-title');
+    await port.fill('51887');
+    await title.click();
+    await expect.poll(() => writes).toBe(1);
+    const old = (await app.api()).settings;
+    await app.command({ type: 'configure', settings: { ...old, peer_port: 51888 } });
+    const receipt = page.waitForResponse(
+      (r) => r.url().endsWith('/api/commands') && r.request().postDataJSON().type === 'configure',
+    );
+    held.resolve();
+    expect((await receipt).status()).toBe(409);
+    await expect(page.locator('#settings-error')).toContainText('changed');
+    await expect(port).toHaveValue('51887');
+    await page.locator('#seed-by-default').uncheck();
+    await expect(page.locator('#settings-error')).toContainText('changed');
+    expect((await app.api()).settings.peer_port).toBe(51888);
+    // Returning to the stale local value is still an edit of the conflicting port.
+    await port.fill(String(old.peer_port));
+    await title.click();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect((await app.api()).settings).toMatchObject({
+      peer_port: old.peer_port,
+      seed_by_default: false,
+    });
+    await port.fill('51889');
+    await title.click();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect((await app.api()).settings.peer_port).toBe(51889);
+  } finally {
+    held.resolve();
+    await cleanup(root, app);
+  }
+});
+
+for (const field of ['bridge', 'publish'])
+  test('Settings can revoke ' + field + ' after losing the activation reply', async ({ page }) => {
+    const root = await temporary();
+    let app;
+    try {
+      app = await startApp(root);
+      const notify = await controlNotifications(page);
+      await page.goto(app.url + '/#/library');
+      await page.locator('#settings-open').click();
+      const bridge = field === 'bridge';
+      const control = page.locator(bridge ? '#dht-bridge' : '#dht-gateway-publish');
+      const set = (on: boolean) =>
+        bridge ? control.selectOption(on ? 'read_write' : 'disabled') : control.setChecked(on);
+      const enabled = (s: { dht_bridge?: string; dht_gateway: { allow_publish: boolean } }) =>
+        bridge ? s.dht_bridge === 'read_write' : s.dht_gateway.allow_publish;
+      const writes: boolean[] = [];
+      const error = page.locator('#settings-error');
+      await page.route('**/api/commands', async (route) => {
+        const cmd = route.request().postDataJSON();
+        if (cmd.type !== 'configure') return route.continue();
+        writes.push(enabled(cmd.settings));
+        if (writes.length === 1) {
+          const res = await route.fetch();
+          expect(res.ok()).toBe(true);
+          const current = await app.api();
+          expect(enabled(current.settings)).toBe(true);
+          await notify(current);
+          return route.fulfill({ status: 503, json: { error: 'Activation reply lost' } });
+        }
+        if (writes.length === 2 && !bridge)
+          return route.fulfill({ status: 503, json: { error: 'Revocation refused' } });
+        return route.continue();
+      });
+      await set(true);
+      await expect(error).toContainText('Activation reply lost');
+      await set(false);
+      if (!bridge) await expect(error).toContainText('Revocation refused');
+      await page.locator('#settings-dialog [data-close]').click();
+      await expect(page.locator('#settings-dialog')).toBeHidden();
+      expect(enabled((await app.api()).settings)).toBe(false);
+      expect(writes).toEqual(bridge ? [true, false] : [true, false, false]);
+    } finally {
+      await cleanup(root, app);
+    }
+  });
+
+test('confirmed Settings can be reversed with notifications suspended and reads failing', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(root);
+    const notify = await controlNotifications(page);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#settings-open').click();
+    const writes: boolean[] = [];
+    const images: boolean[] = [];
+    page.on('request', (req) => {
+      if (!req.url().endsWith('/api/commands')) return;
+      const c = req.postDataJSON();
+      if (c.type === 'configure') writes.push(c.settings.seed_by_default);
+      if (c.type === 'set_image_preferences') images.push(c.update.automatic);
+    });
+    let reads = 0;
+    await page.route('**/api/snapshot', async (route) => {
+      ++reads;
+      await route.fulfill({ status: 503, json: { error: 'No settings snapshot' } });
+    });
+    const seed = page.locator('#seed-by-default'),
+      automatic = page.locator('#external-images-automatic');
+    for (const control of [seed, automatic]) {
+      const initial = await control.isChecked();
+      for (const checked of [!initial, initial]) {
+        const before = reads;
+        await control.setChecked(checked);
+        await expect.poll(() => reads).toBeGreaterThan(before);
+        await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+        await expect(page.locator('#settings-error')).toBeEmpty();
+      }
+    }
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect(writes).toEqual([false, true]);
+    expect(images).toEqual([true, false]);
+    const current = await app.api();
+    expect(current.settings.seed_by_default).toBe(true);
+    expect(current.image_preferences.automatic).toBe(false);
+    await expect(page.locator('#network-warning')).toContainText('No settings snapshot');
+    await notify(current);
+    await expect(page.locator('#network-warning')).not.toContainText('No settings snapshot');
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('a saved folder keeps its path when only the confirmation read fails', async ({ page }) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(root);
+    await controlNotifications(page);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#settings-open').click();
+    const path = join(root, 'new-folder');
+    let writes = 0,
+      failed = 0;
+    page.on('request', (req) => {
+      if (req.url().endsWith('/api/commands') && req.postDataJSON().type === 'configure') writes++;
+    });
+    await page.route('**/api/snapshot', async (route) => {
+      if (!writes) return route.continue();
+      failed++;
+      await route.fulfill({ status: 503, json: { error: 'No folder snapshot' } });
+    });
+    const folder = page.locator('#download-dir');
+    await folder.fill(path);
+    await page.locator('#settings-title').click();
+    await expect.poll(() => failed).toBeGreaterThan(0);
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    expect((await app.api()).settings.download_dir).toBe(path);
+    await expect(folder).toHaveValue(path);
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+    expect(writes).toBe(1);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('opening a magnet succeeds even if the following snapshot is unavailable', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(root);
+    const notify = await controlNotifications(page);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#open-button').click();
+    const id = '1234567890123456789012345678901234567890';
+    await page.route('**/api/snapshot', (route) =>
+      route.fulfill({ status: 503, json: { error: 'No magnet snapshot' } }),
+    );
+    await page.locator('#magnet').fill('magnet:?xt=urn:btih:' + id);
+    await page.locator('#magnet-form button[type=submit]').click();
+    await expect(page.locator('#open-dialog')).toBeHidden();
+    await expect(page.locator('#network-warning')).toContainText('No magnet snapshot');
+    const current = await app.api();
+    expect(current.transfers.map((t) => t.id)).toEqual([id]);
+    await notify(current);
+    await expect(page.locator('[data-id="' + id + '"] .transfer-name')).toBeVisible();
+    await expect(page.locator('#network-warning')).not.toContainText('No magnet snapshot');
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('Settings order a confirmed form before a later edit and after a delayed notification', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(root);
+    const notify = await controlNotifications(page);
+    await page.goto(app.url + '/#/library');
+    const open = page.locator('#settings-open'),
+      dialog = page.locator('#settings-dialog');
+    await open.click();
+    const original = await app.api(),
+      writes: number[] = [];
+    page.on('request', (req) => {
+      if (req.url().endsWith('/api/commands') && req.postDataJSON().type === 'configure')
+        writes.push(req.postDataJSON().settings.peer_port);
+    });
+    await page.route('**/api/snapshot', (route) =>
+      route.fulfill({ status: 503, json: { error: 'No settings snapshot' } }),
+    );
+    const port = page.locator('#peer-port'),
+      seed = page.locator('#seed-by-default');
+    await seed.uncheck();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    await notify(original);
+    await expect(page.locator('#network-warning')).toContainText('No settings snapshot');
+    await dialog.locator('[data-close]').click();
+    await expect(dialog).toBeHidden();
+    await open.click();
+    await expect(seed).not.toBeChecked();
+    const saved = await app.api();
+    expect(saved.settings.seed_by_default).toBe(false);
+    await app.command({ type: 'configure', settings: original.settings });
+    await notify(await app.api());
+    for (const value of [51901, 51902]) {
+      await port.fill(String(value));
+      await page.locator('#settings-title').click();
+      await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+      await expect(page.locator('#settings-error')).toBeEmpty();
+      expect((await app.api()).settings).toMatchObject({ seed_by_default: true, peer_port: value });
+    }
+    await dialog.locator('[data-close]').click();
+    await expect(dialog).toBeHidden();
+    await open.click();
+    await expect(seed).toBeChecked();
+    await expect(port).toHaveValue('51902');
+    expect(writes).toEqual([original.settings.peer_port, 51901, 51902]);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+for (const source of ['magnet', 'reopened magnet', 'torrent'])
+  test('an accepted ' + source + ' leaves a later draft intact', async ({ page }) => {
+    const root = await temporary(),
+      file = source === 'torrent',
+      reopen = source === 'reopened magnet';
+    const save = await holdConfirmation(page, file ? 'add_torrent' : 'add_magnet', reopen);
+    let app, ref;
+    try {
+      app = await startApp(root);
+      await page.goto(app.url + '/#/library');
+      const dialog = page.locator('#open-dialog'),
+        field = page.locator('#magnet'),
+        open = page.locator('#open-button');
+      const torrent = page.locator('#torrent-file'),
+        draft = 'magnet:?xt=urn:btih:' + '7'.repeat(40);
+      let id = '0123456789012345678901234567890123456789';
+      await open.click();
+      if (file) {
+        ref = await seed(join(root, 'open'), [32001]);
+        id = ref.id;
+        await page.locator('#torrent-tab').click();
+        await torrent.setInputFiles({
+          name: 'first.torrent',
+          mimeType: 'application/x-bittorrent',
+          buffer: Buffer.from(ref.bytes),
+        });
+      } else await field.fill('magnet:?xt=urn:btih:' + id);
+      const submit = page.locator(
+        (file ? '#torrent-form' : '#magnet-form') + ' button[type=submit]',
+      );
+      await submit.click();
+      await save.refreshing;
+      if (reopen) {
+        await dialog.locator('[data-close]').click();
+        await open.click();
+      }
+      if (file)
+        await torrent.setInputFiles({
+          name: 'next.torrent',
+          mimeType: 'application/x-bittorrent',
+          buffer: Buffer.from('next'),
+        });
+      else await field.fill(draft);
+      save.release();
+      await page.waitForFunction(
+        (id) =>
+          !document.querySelector<HTMLDialogElement>('#open-dialog')?.open ||
+          !document.querySelector<HTMLButtonElement>(id + ' button[type=submit]')?.disabled,
+        file ? '#torrent-form' : '#magnet-form',
+      );
+      if (file)
+        expect(await torrent.evaluate((input: HTMLInputElement) => input.files?.[0]?.name)).toBe(
+          'next.torrent',
+        );
+      else expect(await field.inputValue()).toBe(draft);
+      await expect(dialog).toHaveJSProperty('open', true);
+      expect(save.count()).toBe(1);
+      expect((await app.api()).transfers.map((t) => t.id)).toEqual([id]);
+    } finally {
+      save.release();
+      await cleanup(root, ref, app);
+    }
+  });
+
+test('a late command error stays off the next magnet', async ({ page }) => {
+  const root = await temporary(),
+    sent = Promise.withResolvers<void>(),
+    ready = Promise.withResolvers<void>();
+  let app;
+  try {
+    app = await startApp(root);
+    await page.goto(app.url + '/#/library');
+    await page.locator('#open-button').click();
+    const field = page.locator('#magnet'),
+      submit = page.locator('#magnet-form button[type=submit]');
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type !== 'add_magnet') return route.continue();
+      sent.resolve();
+      await ready.promise;
+      await route.fulfill({ status: 400, json: { error: 'First magnet rejected' } });
+    });
+    await field.fill('1'.repeat(40));
+    await submit.click();
+    await sent.promise;
+    await field.fill('2'.repeat(40));
+    ready.resolve();
+    await expect(submit).toBeEnabled();
+    expect(await page.locator('#magnet-error').textContent()).toBe('');
+    await expect(field).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(field).toHaveValue('2'.repeat(40));
+  } finally {
+    ready.resolve();
+    await cleanup(root, app);
+  }
+});
+
+test('an accepted removal cannot dismiss the next review', async ({ page }) => {
+  const root = await temporary(),
+    save = await holdConfirmation(page, 'set_pin', true);
+  let app, ref;
+  try {
+    app = await startApp(root);
+    const first = '1'.repeat(40);
+    ref = await seed(join(root, 'other'), [13217]);
+    const next = ref.id;
+    await app.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + first });
+    await app.command({ type: 'add_torrent', data: Array.from(ref.bytes) });
+    await retainForRemoval(app, next, ref.bytes);
+    await page.goto(app.url + '/#/library/' + first);
+    const remove = page.locator('#torrent-remove'),
+      dialog = page.locator('#remove-dialog'),
+      submit = page.locator('#remove-form button[type=submit]');
+    await page.locator('#torrent-pin').click();
+    await submit.click();
+    await save.refreshing;
+    await dialog.locator('[data-close]').click();
+    await page.locator('#library-back').click();
+    await page.locator('[data-id="' + next + '"] .transfer-name').click();
+    await remove.click();
+    await page.locator('#delete-files').check();
+    await expect(page.locator('#remove-preview')).toContainText('Downloaded files will be deleted');
+    await expect(submit).toBeDisabled();
+    save.release();
+    await page.waitForFunction(
+      () =>
+        !document.querySelector<HTMLDialogElement>('#remove-dialog')?.open ||
+        !document.querySelector<HTMLButtonElement>('#remove-form button[type=submit]')?.disabled,
+    );
+    expect(await dialog.evaluate((el: HTMLDialogElement) => el.open)).toBe(true);
+    await expect(page.locator('#delete-files')).toBeChecked();
+    await expect(page.locator('#remove-error')).toBeEmpty();
+    await expect(page).toHaveURL(new RegExp('#/library/' + next + '$'));
+    expect(save.count()).toBe(1);
+    expect((await app.api()).transfers.map((t) => t.id)).toEqual([next]);
+  } finally {
+    save.release();
+    await cleanup(root, ref, app);
   }
 });

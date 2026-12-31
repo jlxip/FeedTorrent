@@ -33,7 +33,7 @@ impl Profile {
         let dir = self.dir();
         let stage = dir.join(STAGE);
         private_directory(&stage).unwrap();
-        publishing::save(&stage.join("owner"), b"FeedTorrent storage upgrade 1").unwrap();
+        platform_fs::atomic_write_from(&dir, &stage.join("owner"), OWNER).unwrap();
         stage
     }
 }
@@ -52,7 +52,7 @@ fn legacy_empty_profile_keeps_exactly_one_previous_generation_and_resumes_activa
             serde_json::to_vec(&serde_json::json!({"version":version,"feeds":{},"vault":null}))
                 .unwrap();
         let path = dir.join("publishing.json");
-        publishing::save(&path, &original).unwrap();
+        platform_fs::atomic_write(&path, &original).unwrap();
         let stage = p.prepare();
         let mut store = default_store();
         store.layout.current = p.0.join("torrents");
@@ -86,18 +86,36 @@ fn legacy_empty_profile_keeps_exactly_one_previous_generation_and_resumes_activa
 }
 
 #[test]
+fn interrupted_owner_install_leaves_an_empty_stage_and_preserves_unowned_files() {
+    let p = Profile::new();
+    let dir = p.dir();
+    let stage = dir.join(STAGE);
+    private_directory(&stage).unwrap();
+    let tmp = platform_fs::staging_path(&dir, &stage.join("owner"), "tmp-1");
+    fs::write(&tmp, b"partial").unwrap();
+    p.open().unwrap();
+    assert!(!stage.exists());
+    assert_eq!(fs::read(&tmp).unwrap(), b"partial");
+
+    private_directory(&stage).unwrap();
+    fs::write(stage.join("unknown"), b"unrelated").unwrap();
+    assert!(p.open().is_err());
+    assert_eq!(fs::read(stage.join("unknown")).unwrap(), b"unrelated");
+}
+
+#[test]
 fn abandoned_preparation_and_malformed_legacy_state_are_non_destructive() {
     let p = Profile::new();
     let dir = p.dir();
     let original = dir.join("creation.json");
-    publishing::save(&original, b"damaged").unwrap();
+    platform_fs::atomic_write(&original, b"damaged").unwrap();
     let stage = p.prepare();
     fs::create_dir(stage.join("next")).unwrap();
     assert!(p.open().is_err());
     assert_eq!(fs::read(&original).unwrap(), b"damaged");
     assert!(!dir.join(MARKER).exists());
     assert!(!dir.join("author.json").exists());
-    publishing::save(&original, br#"{"drafts":{}}"#).unwrap();
+    platform_fs::atomic_write(&original, br#"{"drafts":{}}"#).unwrap();
     p.open().unwrap();
     assert_eq!(
         fs::read(dir.join("previous/creation.json")).unwrap(),
@@ -160,15 +178,15 @@ fn two_confirmed_migrations_keep_only_the_preceding_format() {
     for interrupted in 0..=3 {
         let p = Profile::new();
         let dir = p.dir();
-        publishing::save(&dir.join("creation.json"), br#"{"drafts":{}}"#).unwrap();
+        platform_fs::atomic_write(&dir.join("creation.json"), br#"{"drafts":{}}"#).unwrap();
         p.open().unwrap();
         let stage = p.prepare();
         let prior = stage.join(PREVIOUS);
         let previous = dir.join(PREVIOUS);
         private_directory(&prior).unwrap();
         private_directory(&stage.join("next")).unwrap();
-        publishing::save(&prior.join(GENERATION), br#"{"from":1,"to":2}"#).unwrap();
-        publishing::save(&stage.join("next/format.json"), br#"{"version":2}"#).unwrap();
+        platform_fs::atomic_write(&prior.join(GENERATION), br#"{"from":1,"to":2}"#).unwrap();
+        platform_fs::atomic_write(&stage.join("next/format.json"), br#"{"version":2}"#).unwrap();
         assert_eq!(generation(&previous).unwrap().from, 0);
         assert!(previous.join("creation.json").is_file());
         rename(&dir.join(MARKER), &prior.join(MARKER)).unwrap();
@@ -196,7 +214,7 @@ fn full_disk_or_unrelated_previous_folder_never_displaces_the_originals() {
     let p = Profile::new();
     let dir = p.dir();
     let path = dir.join("creation.json");
-    publishing::save(&path, br#"{"drafts":{}}"#).unwrap();
+    platform_fs::atomic_write(&path, br#"{"drafts":{}}"#).unwrap();
     let stage = p.prepare();
     let err = prepare(&dir, &stage, default_store(), vec![], 0).unwrap_err();
     assert!(err.to_string().contains("free space"));
@@ -314,7 +332,7 @@ fn displaced_upgrade_resumes_only_in_its_original_location() {
     let p = Profile::new();
     let dir = p.dir();
     let original = br#"{"drafts":{}}"#;
-    publishing::save(&dir.join("creation.json"), original).unwrap();
+    platform_fs::atomic_write(&dir.join("creation.json"), original).unwrap();
     let stage = p.prepare();
     let mut store = default_store();
     store.layout.profile = dir.clone();
@@ -355,16 +373,16 @@ fn locked_manifest_survives_failed_replacement_and_can_be_retried() {
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     let p = Profile::new();
     let file = p.dir().join("metadata.json");
-    publishing::save(&file, b"old").unwrap();
+    platform_fs::atomic_write(&file, b"old").unwrap();
     let reader = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(&file)
         .unwrap();
-    assert!(publishing::save(&file, b"new").is_err());
+    assert!(platform_fs::atomic_write(&file, b"new").is_err());
     assert_eq!(fs::read(&file).unwrap(), b"old");
     assert_eq!(fs::read_dir(p.dir()).unwrap().count(), 1);
     drop(reader);
-    publishing::save(&file, b"new").unwrap();
+    platform_fs::atomic_write(&file, b"new").unwrap();
     assert_eq!(fs::read(file).unwrap(), b"new");
 }

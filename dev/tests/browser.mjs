@@ -1,3 +1,4 @@
+import { persistentContext } from './browser-profile.mjs';
 import assert from 'node:assert/strict';
 import { keysWithoutPosts, legacyKeys } from './ownership-fixture.mjs';
 import { createServer } from 'node:http';
@@ -6,12 +7,13 @@ import { localIceAddress } from './ice-address.mjs';
 import { readFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { chromium, firefox, webkit } from '@playwright/test';
+import { chromium, firefox } from '@playwright/test';
 import Tracker from 'bittorrent-tracker/server';
 import bencode from 'bencode';
 import { firefoxOptions } from './firefox.mjs';
 import { startApp, complete, stopAll } from './helpers.mjs';
 import { signaling } from './webtorrent-fixture.mjs';
+import { storageWorkerURL } from './browser-site.mjs';
 const root = resolve('dist/browser'),
   run = await mkdtemp(resolve('.runtime/browser-527-'));
 const records = new Map(),
@@ -233,6 +235,29 @@ async function call(page, path, command) {
     { path, command },
   );
 }
+async function importFile(page, { id, revision }, name, payload) {
+  await page.evaluate(
+    async ({ id, revision, name, payload }) => {
+      const service = window.feedtorrentServices;
+      const task = await service.execute({
+        kind: 'import_start',
+        owner: { kind: 'creation', id },
+        page: 1,
+        revision,
+        files: [{ path: [name], size: payload.length }],
+      });
+      await service.upload(
+        task.id,
+        0,
+        new File([new Uint8Array(payload)], name),
+        new AbortController().signal,
+        () => {},
+      );
+      await service.execute({ kind: 'import_commit', id: task.id });
+    },
+    { id, revision, name, payload },
+  );
+}
 async function snapshot(page) {
   return page.evaluate(async () => {
     const r = await window.browserTestRequest('./api/snapshot');
@@ -267,25 +292,7 @@ async function open(context) {
             kind: path === 'commands' ? 'command' : path,
             command: JSON.parse(init.body),
           });
-        else if (path.startsWith('file-imports')) {
-          const parts = path.split('/');
-          if (parts.length === 1)
-            result = await service.execute({ kind: 'import_start', ...JSON.parse(init.body) });
-          else if (init.method === 'DELETE')
-            result = await service.execute({ kind: 'import_cancel', id: parts[1] });
-          else if (parts[2] === 'commit')
-            result = await service.execute({ kind: 'import_commit', id: parts[1] });
-          else {
-            await service.upload(
-              parts[1],
-              Number(parts[2]),
-              new File([init.body], 'fixture'),
-              init.signal || new AbortController().signal,
-              () => {},
-            );
-            result = { ok: true };
-          }
-        } else if (path === 'publishing/backup') {
+        else if (path === 'publishing/backup') {
           const full = url.searchParams.get('full') === 'true',
             prepared = await service.execute({ kind: 'backup_prepare', full });
           return new Response(
@@ -571,7 +578,7 @@ async function migration(browser, name) {
         ),
       });
     };
-    await context.route('**/browser/worker.js', fault);
+    await context.route(storageWorkerURL, fault);
     await page.goto(base);
     await page.locator('#notice').waitFor({ state: 'visible' });
     assert.match(await page.locator('#notice').textContent(), /storage|space|quota/i);
@@ -605,7 +612,7 @@ async function migration(browser, name) {
     assert.equal(preserved.version, 1);
     assert.deepEqual(preserved.post.pending.record, old.library.posts[fixture.post].pending.record);
     assert.deepEqual(preserved.source, fixture.sources[0].data);
-    await context.unroute('**/browser/worker.js', fault);
+    await context.unroute(storageWorkerURL, fault);
     await page.close();
     page = await open(context);
     await configure(page);
@@ -681,10 +688,10 @@ try {
         name === 'webkit'
           ? {
               newContext: (options) =>
-                webkit.launchPersistentContext(join(run, 'webkit-profile-' + profile++), options),
+                persistentContext('webkit', join(run, 'webkit-profile-' + profile++), options),
               close: async () => {},
             }
-          : await { chromium, firefox, webkit }[name].launch(
+          : await { chromium, firefox }[name].launch(
               name === 'firefox'
                 ? firefoxOptions()
                 : name === 'chromium'
@@ -698,10 +705,7 @@ try {
           : receiverEngine === 'webkit'
             ? {
                 newContext: (options) =>
-                  webkit.launchPersistentContext(
-                    join(run, 'receiver-webkit-' + profile++),
-                    options,
-                  ),
+                  persistentContext('webkit', join(run, 'receiver-webkit-' + profile++), options),
                 close: async () => {},
               }
             : await { chromium, firefox }[receiverEngine].launch(
@@ -766,32 +770,7 @@ try {
       );
       const d = (await call(page, 'creation', { action: 'list' })).drafts[0];
       const payload = Array.from({ length: 896 * 1024 + 317 }, (_, i) => (i * 31 + 17) & 255);
-      await page.evaluate(
-        async ({ id, revision, payload }) => {
-          const req = (path, body, method = 'POST') =>
-            window
-              .browserTestRequest('./api/file-imports' + path, {
-                method,
-                headers: { 'Content-Type': 'application/json' },
-                body:
-                  typeof body === 'string' || body instanceof Blob ? body : JSON.stringify(body),
-              })
-              .then(async (r) => {
-                const v = await r.json();
-                if (!r.ok) throw Error(v.error);
-                return v;
-              });
-          const task = await req('', {
-            owner: { kind: 'creation', id },
-            page: 1,
-            revision,
-            files: [{ path: ['payload.bin'], size: payload.length }],
-          });
-          await req('/' + task.id + '/0', new Blob([new Uint8Array(payload)]), 'PUT');
-          await req('/' + task.id + '/commit');
-        },
-        { id: d.id, revision: d.revision, payload },
-      );
+      await importFile(page, d, 'payload.bin', payload);
       console.log(name, 'files imported');
       let fresh = await call(page, 'creation', { action: 'get_draft', id: d.id });
       const source = fresh.draft.pages[0].entries.find((e) => e.kind === 'files').files[0];
@@ -1063,8 +1042,11 @@ try {
         await call(receiver, 'commands', { type: 'refresh_post', id: post.id });
         const updated = await until(
           () => snapshot(receiver),
-          (v) => v.posts[0].sequence === '1' && v.posts[0].available === v.posts[0].head,
-          'post update',
+          (v) =>
+            v.posts[0].sequence === '1' &&
+            v.posts[0].available === v.posts[0].head &&
+            v.news_unread === 1,
+          'post update and unread news',
         );
         assert.notEqual(updated.posts[0].head, catalog);
         assert.equal(
@@ -1093,31 +1075,7 @@ try {
           copy_files: true,
           draft: regular.draft,
         });
-        await page.evaluate(
-          async ({ id, revision, payload }) => {
-            const req = (path, body, method = 'POST') =>
-              window
-                .browserTestRequest('./api/file-imports' + path, {
-                  method,
-                  headers: { 'Content-Type': 'application/json' },
-                  body: body instanceof Blob ? body : JSON.stringify(body),
-                })
-                .then(async (r) => {
-                  const v = await r.json();
-                  if (!r.ok) throw Error(v.error);
-                  return v;
-                });
-            const task = await req('', {
-              owner: { kind: 'creation', id },
-              page: 1,
-              revision,
-              files: [{ path: ['common.bin'], size: payload.length }],
-            });
-            await req('/' + task.id + '/0', new Blob([new Uint8Array(payload)]), 'PUT');
-            await req('/' + task.id + '/commit');
-          },
-          { id: mode.id, revision: mode.revision, payload },
-        );
+        await importFile(page, mode, 'common.bin', payload);
         const regularFresh = await call(page, 'creation', { action: 'get_draft', id: mode.id });
         await call(page, 'creation', {
           action: 'create_torrent',
@@ -1382,30 +1340,27 @@ try {
           await cdp.send('Storage.overrideQuotaForOrigin', { origin: base, quotaSize: 1 });
           try {
             const failure = await other.evaluate(async (d) => {
-              const api = (path, body, method = 'POST') =>
-                window.browserTestRequest('./api/file-imports' + path, {
-                  method,
-                  headers: { 'Content-Type': 'application/json' },
-                  body: body instanceof Blob ? body : JSON.stringify(body),
-                });
-              const r = await api('', {
+              const service = window.feedtorrentServices;
+              const file = new File([new Uint8Array(1024 * 1024)], 'quota.bin');
+              const { id } = await service.execute({
+                kind: 'import_start',
                 owner: { kind: 'creation', id: d.id },
                 page: 1,
                 revision: d.revision,
-                files: [{ path: ['quota.bin'], size: 1024 * 1024 }],
+                files: [{ path: [file.name], size: file.size }],
               });
-              const task = await r.json();
-              const upload = await api(
-                '/' + task.id + '/0',
-                new Blob([new Uint8Array(1024 * 1024)]),
-                'PUT',
-              );
-              const value = await upload.json();
-              await api('/' + task.id, undefined, 'DELETE');
-              return { status: upload.status, error: value.error };
+              try {
+                return await service
+                  .upload(id, 0, file, new AbortController().signal, () => {})
+                  .then(
+                    () => '',
+                    (error) => error.message,
+                  );
+              } finally {
+                await service.execute({ kind: 'import_cancel', id });
+              }
             }, quotaDraft);
-            assert.equal(failure.status, 400);
-            assert.match(failure.error, /storage|space|quota/i);
+            assert.match(failure, /storage|space|quota/i);
           } finally {
             await cdp.send('Storage.overrideQuotaForOrigin', { origin: base });
             await cdp.detach();

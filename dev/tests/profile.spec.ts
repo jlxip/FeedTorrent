@@ -51,7 +51,27 @@ test('native profile under a fixed key supports publication, recovery and local 
     await expect(page.locator('#own-preview')).toContainText('About the author');
     await expect(page.locator('#post-tree .post-row')).toHaveCount(0);
 
-    const reader = await startApp(join(root, 'reader'), args);
+    const hash = await wait(
+      async () => (await author.api()).posts.find((post: any) => post.id === id)?.head,
+      'published profile catalog',
+    );
+    // A previous manual transfer was paused, then removed from this installation.
+    const readerRoot = join(root, 'reader');
+    const previous = await startApp(readerRoot);
+    try {
+      await previous.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + hash });
+      await previous.command({ type: 'pause', id: hash });
+      const target = { kind: 'unpin', id: hash };
+      const { revision } = await previous.command({ type: 'preview_removal', target });
+      await previous.command({ type: 'set_pin', id: hash, pinned: false, revision });
+      await wait(async () => {
+        const state = await previous.api();
+        return !state.transfers.length && !state.cleanup.length;
+      }, 'removed profile catalog');
+    } finally {
+      await previous.stop();
+    }
+    const reader = await startApp(readerRoot, args);
     apps.push(reader);
     const backup = await fetch(author.url + '/api/publishing/backup?full=false', {
       headers: { Cookie: author.cookie },
@@ -77,6 +97,11 @@ test('native profile under a fixed key supports publication, recovery and local 
     expect(await (await lookup).json()).toEqual({ id });
     await expect(page).toHaveURL(new RegExp('#/own/' + id + '/read'));
     await expect(page.locator('#own-preview')).toContainText('About the author');
+    const catalog = await wait(async () => {
+      const post = (await reader.api()).posts.find((p: any) => p.id === id);
+      return post?.catalogs.find((c: any) => c.id === hash && c.ready && c.total > 0);
+    }, 'verified recovery indexed the previously removed profile catalog');
+    expect(catalog.name).toBe('Profile');
     const fullBackup = await fetch(reader.url + '/api/publishing/backup?full=true', {
       headers: { Cookie: reader.cookie },
     });

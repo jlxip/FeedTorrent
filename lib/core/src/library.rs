@@ -17,6 +17,24 @@ pub struct LibraryPost {
     pub error: String,
 }
 
+/// Prefer an owned draft even when the followed service is unavailable.
+pub fn edit_source(
+    id: &str,
+    owned: Option<(&str, &str)>,
+    manager: Option<&feedtorrent_posts::PostManager>,
+) -> Result<serde_json::Value> {
+    if let Some((magnet, title)) = owned {
+        return Ok(serde_json::json!({"magnet":magnet,"title":title,"record":null}));
+    }
+    let manager = manager.context("Post service unavailable")?;
+    let (magnet, title) = manager.subscription_label(id).context("Post unavailable")?;
+    let record = manager
+        .latest_record(id)?
+        .map(|record| serde_json::to_string(&record))
+        .transpose()?;
+    Ok(serde_json::json!({"magnet":magnet,"title":title,"record":record}))
+}
+
 pub fn project(view: &Snapshot) -> Vec<LibraryPost> {
     let local: BTreeSet<_> = view.transfers.iter().map(|t| t.id.as_str()).collect();
     let mut result = Vec::new();
@@ -107,11 +125,15 @@ impl Reader<'_> {
         } else {
             None
         };
-        match kind {
+        let magnet = match kind {
             "own" => {
-                if !self.view.publishing.posts.iter().any(|p| p.id == id) {
-                    bail!("Post unavailable")
-                }
+                let post = self
+                    .view
+                    .publishing
+                    .posts
+                    .iter()
+                    .find(|p| p.id == id)
+                    .context("Post unavailable")?;
                 allowed = self
                     .view
                     .publishing
@@ -129,6 +151,7 @@ impl Reader<'_> {
                 {
                     stack.push((root, false));
                 }
+                &post.magnet
             }
             "followed" => {
                 let p = followed.context("Post unavailable")?;
@@ -144,9 +167,11 @@ impl Reader<'_> {
                 if let Some(root) = &p.head {
                     stack.push((root.clone(), false));
                 }
+                &p.magnet
             }
             _ => bail!("Invalid post kind"),
-        }
+        };
+        let source = feedtorrent_bep::bep46::parse_magnet(magnet).ok();
         if kind == "own" {
             if let Some(post) = followed {
                 allowed.extend(
@@ -208,7 +233,20 @@ impl Reader<'_> {
                     let Some(entries) = page["entries"].as_array() else {
                         break;
                     };
-                    for entry in entries.iter().rev().filter(|e| e["kind"] == "catalog") {
+                    // An archive cannot embed its own source. A generic page
+                    // thus labels even a revision of this post as external.
+                    for entry in entries.iter().rev().filter(|e| {
+                        e["kind"] == "catalog"
+                            || (e["kind"] == "external_post"
+                                && e["error"] == ""
+                                && source.as_ref().is_some_and(|resolved| {
+                                    e["post_magnet"]
+                                        .as_str()
+                                        .and_then(|m| feedtorrent_bep::bep46::parse_magnet(m).ok())
+                                        .as_ref()
+                                        == Some(resolved)
+                                }))
+                    }) {
                         if let Some(h) = entry["infohash"].as_str() {
                             stack.push((h.to_owned(), false));
                         }
@@ -229,5 +267,43 @@ impl Reader<'_> {
             }
         }
         Ok(serde_json::json!({"post_kind":kind,"id":id,"versions":versions}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feedtorrent_posts::{Config, PostManager};
+    #[test]
+    fn edit_source_prefers_the_owner_and_keeps_service_errors_distinct() {
+        let mut m = PostManager::new();
+        let uri = crate::first_run::MAGNET;
+        let id = m
+            .follow(
+                uri,
+                Config {
+                    name: "local alias".into(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        let owned = Some((uri, "draft"));
+        let draft = serde_json::json!({"magnet":uri,"title":"draft","record":null});
+        assert_eq!(edit_source(&id, owned, None).unwrap(), draft);
+        assert_eq!(edit_source(&id, owned, Some(&m)).unwrap(), draft);
+        assert_eq!(
+            edit_source(&id, None, Some(&m)).unwrap(),
+            serde_json::json!({"magnet":uri,"title":"local alias","record":null})
+        );
+        assert_eq!(
+            edit_source(&id, None, None).unwrap_err().to_string(),
+            "Post service unavailable"
+        );
+        m.unfollow(&id).unwrap();
+        assert_eq!(
+            edit_source(&id, None, Some(&m)).unwrap_err().to_string(),
+            "Post unavailable"
+        );
     }
 }

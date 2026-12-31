@@ -1,6 +1,6 @@
 use crate::{
     api_error,
-    source_preview::{self, Probe, ProbeDirectory},
+    source_preview::{self, ProbeDirectory, Registration},
     App,
 };
 use anyhow::{bail, Context, Result};
@@ -23,10 +23,7 @@ use std::{
     fs,
     io::Read,
     path::{Path as FsPath, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -54,6 +51,15 @@ pub(super) struct Verified {
     pub record: Option<MutableRecord>,
 }
 impl Verified {
+    // The infohash identifies a catalog, but BEP 46 also signs extensions.
+    fn check_revision(&self, id: &str, record: &MutableRecord) -> Result<()> {
+        if self.record.as_ref().is_some_and(|old| {
+            old.sequence() == record.sequence() && (self.id != id || old.value() != record.value())
+        }) {
+            bail!("Conflicting post revision")
+        }
+        Ok(())
+    }
     fn approval(&self) -> Value {
         json!({"phase":"approval","id":self.id,"name":self.name,"total":self.total,"limit":post_read::AUTOMATIC_BYTES})
     }
@@ -98,6 +104,7 @@ impl Cache {
         let Some(previous) = self.source(&value.uri) else {
             return Ok(());
         };
+        previous.check_revision(&value.id, record)?;
         let Some(old) = previous.record else {
             return Ok(());
         };
@@ -107,8 +114,6 @@ impl Cache {
             }
             // Keep the latest signature if a refresh raced this download.
             value.record = Some(old);
-        } else if old.sequence() == record.sequence() && previous.id != value.id {
-            bail!("Conflicting post revision")
         }
         Ok(())
     }
@@ -151,6 +156,8 @@ pub(super) struct Catalog {
     total: u64,
     metainfo: Arc<[u8]>,
     files: Vec<TorrentFile>,
+    // Physical names by metainfo index. A padding entry owns no file.
+    disk_files: Vec<Option<feedtorrent_libtorrent::StorageFile>>,
     references: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -172,8 +179,14 @@ pub enum Request {
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
-    Post { uri: String },
-    Entry { parent: String, id: String },
+    Post {
+        uri: String,
+    },
+    Entry {
+        parent: String,
+        id: String,
+        index: Option<usize>,
+    },
 }
 
 impl Service {
@@ -260,6 +273,25 @@ impl Service {
         Ok(result)
     }
 
+    // Another tab can finish the download while this button is still visible.
+    // A consumed approval may only read a verified, local copy.
+    fn completed(&self, source: &Source, approved: &str) -> Option<Arc<Catalog>> {
+        let cache = self.cache.lock().ok()?;
+        let find = |id: &str| cache.entries.iter().find(|row| row.id == id);
+        let catalog = find(approved)?;
+        match source {
+            Source::Post { uri } => (cache.roots.get(uri)?.0 == approved).then(|| catalog.clone()),
+            Source::Entry { parent, id, index } if id == approved => {
+                let parent = find(parent)?.clone();
+                drop(cache);
+                parent.reference(id, *index).ok()?;
+                // This read can outlast the cached child.
+                self.get(id)
+            }
+            _ => None,
+        }
+    }
+
     fn set_progress(&self, token: &str, value: Value) {
         if let Ok(mut progress) = self.progress.lock() {
             progress.insert(token.into(), value);
@@ -272,9 +304,9 @@ impl Service {
         source: Source,
         approved: Option<String>,
         refresh: bool,
-        canceled: &AtomicBool,
-        token: &str,
+        job: &Registration,
     ) -> Result<Value> {
+        let token = job.token();
         let source = match source {
             Source::Post { uri } => {
                 if uri.len() > 16384 {
@@ -295,27 +327,33 @@ impl Service {
             .iter()
             .find(|(s, _)| s == &source)
             .map(|(_, v)| v.clone());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let check = || job.check(deadline);
         if let Some(id) = &approved {
+            if !refresh && pending.is_none() {
+                let catalog = self.completed(&source, id);
+                check()?;
+                if let Some(catalog) = catalog {
+                    return Ok(catalog.summary());
+                }
+            }
             if refresh || pending.as_ref().is_none_or(|p| p.id != *id) {
                 bail!("Approval expired. Refresh the post.")
             }
         } else if !refresh {
             if let Some(value) = &pending {
+                if let Some(catalog) = self.get(&value.id) {
+                    return self.remember(catalog, value.clone(), &source);
+                }
                 return Ok(value.approval());
             }
         }
         let settings = app.view.borrow().settings.clone();
         let create = || {
-            Probe::new(
-                &self.root,
-                app.source_preview.isolated,
-                &app.source_preview.bootstrap,
-                &settings,
-            )
+            check()?;
+            app.source_preview.open_probe(&self.root, &settings)
         };
         let mut probe = None;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let check = || source_preview::check_probe(canceled, deadline);
         let (uri, id, record, known) = match &source {
             _ if approved.is_some() => {
                 let p = pending.context("Approval expired. Refresh the post.")?;
@@ -335,31 +373,25 @@ impl Service {
                 } else {
                     self.set_progress(token, json!({"phase":"resolving"}));
                     let mut lookup = create()?;
-                    let record = source_preview::resolve_record(
-                        lookup.backend.as_mut().unwrap(),
-                        uri,
-                        &check,
-                        deadline,
-                    )?
-                    .context("Post unavailable")?;
+                    let record =
+                        source_preview::resolve_record(&mut lookup.backend, uri, &check, deadline)?
+                            .context("Post unavailable")?;
                     let target =
                         feedtorrent_core::source_preview::target(uri, Some(record.clone()))?;
                     probe = Some(lookup);
                     if let Some(mut v) = old {
                         let seq = v.record.as_ref().context("Post unavailable")?.sequence();
-                        if record.sequence() == seq && v.id != target.id {
-                            bail!("Conflicting post revision")
-                        }
+                        v.check_revision(&target.id, &record)?;
                         if record.sequence() < seq || v.id == target.id {
                             if record.sequence() >= seq {
                                 v.record = Some(record);
                             }
+                            if let Some(c) = self.get(&v.id) {
+                                return self.remember(c, v, &source);
+                            }
                             if pending.as_ref().is_some_and(|p| p.id == v.id) {
                                 self.cache.lock().unwrap().keep(v.clone(), Some(&source))?;
                                 return Ok(v.approval());
-                            }
-                            if let Some(c) = self.get(&v.id) {
-                                return self.remember(c, v, &source);
                             }
                             (v.id, v.record.context("Post unavailable")?)
                         } else {
@@ -372,17 +404,19 @@ impl Service {
                 let bytes = self.metainfo(&id);
                 (uri.clone(), id, Some(record), bytes)
             }
-            Source::Entry { parent, id } => {
+            Source::Entry { parent, id, index } => {
                 let parent = self
                     .get(parent)
                     .context("Parent catalog is no longer cached")?;
-                let index = parent.reference_index(id);
-                if index.is_some() {
+                // An indexed link names a particular file, even if another
+                // reference to this content has already been opened.
+                if index.is_none() && parent.reference_index(id).is_some() {
                     if let Some(catalog) = self.get(id) {
                         return Ok(catalog.summary());
                     }
                 }
-                let bytes = parent.reference(id, index)?;
+                let bytes = parent.reference(id, *index)?;
+                check()?;
                 if let Some(catalog) = self.get(id) {
                     return Ok(catalog.summary());
                 }
@@ -416,15 +450,17 @@ impl Service {
             record,
         };
         check()?;
+        // Inspection binds a cached child to the requested post. The size
+        // limit only applies if its payload still needs to be downloaded.
+        if let Some(catalog) = self.get(&id) {
+            return self.remember(catalog, verified, &source);
+        }
         if meta["allowed"] != true {
             self.cache
                 .lock()
                 .unwrap()
                 .keep(verified.clone(), Some(&source))?;
             return Ok(verified.approval());
-        }
-        if let Some(catalog) = self.get(&id) {
-            return self.remember(catalog, verified, &source);
         }
         if approved.is_none() && verified.record.is_some() {
             self.remember_title(verified.clone())?;
@@ -433,8 +469,9 @@ impl Service {
             Some(p) => p,
             None => create()?,
         };
-        let backend = probe.backend.as_mut().unwrap();
+        let backend = &mut probe.backend;
         if !staged {
+            check()?;
             backend.stage(AddTransfer {
                 id: &id,
                 source: TorrentSource::Torrent(&metainfo),
@@ -458,7 +495,7 @@ impl Service {
             json!({"phase":"downloading","name":name,"total":total,"verified":0}),
         );
         loop {
-            source_preview::check_probe(canceled, deadline)?;
+            job.check(deadline)?;
             let view = backend.snapshot()?;
             if let Some(row) = view.transfers.iter().find(|row| row.id == id) {
                 if !row.error.is_empty() {
@@ -475,9 +512,10 @@ impl Service {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        backend.remove(&id)?;
-        drop(probe.backend.take());
         let files = post_read::files(&meta)?;
+        let disk_files = backend.file_snapshot(&id)?;
+        backend.remove(&id)?;
+        drop(probe.backend);
         let catalog = Arc::new(Catalog {
             dir: probe.dir,
             references: Default::default(),
@@ -486,8 +524,9 @@ impl Service {
             total,
             metainfo,
             files,
+            disk_files,
         });
-        source_preview::check_probe(canceled, deadline)?;
+        job.check(deadline)?;
         self.remember(catalog, verified, &source)
     }
 }
@@ -507,13 +546,17 @@ impl Catalog {
     }
 
     pub(super) fn copy_payload(&self, root: &FsPath) {
-        for (index, file) in self.files.iter().enumerate() {
-            if file.name.split('/').any(|part| part == ".pad") {
+        let Ok(external) = crate::publishing::files::external(root) else {
+            return;
+        };
+        for (index, disk) in self.disk_files.iter().enumerate() {
+            let Some(disk) = disk else { continue };
+            if external.contains_key(&disk.name) {
                 continue;
             }
             let copy = || -> Result<()> {
                 let (mut source, _) = self.file(index)?;
-                let dest = root.join(&file.name);
+                let dest = root.join(disk.disk_name());
                 let parent = dest.parent().context("Catalog parent unavailable")?;
                 fs::create_dir_all(parent)?;
                 if !parent.canonicalize()?.starts_with(root.canonicalize()?) {
@@ -549,8 +592,15 @@ impl Catalog {
             .context("File unavailable")?;
         feedtorrent_core::images::relative(&file.name)?;
         crate::platform_fs::validate_member(FsPath::new(&file.name))?;
+        let name = self
+            .disk_files
+            .get(index)
+            .and_then(Option::as_ref)
+            .context("File unavailable")?
+            .disk_name();
+        crate::platform_fs::validate_member(FsPath::new(name))?;
         let root = self.dir.0.join("payload").canonicalize()?;
-        let path = root.join(&file.name).canonicalize()?;
+        let path = root.join(name).canonicalize()?;
         if !path.starts_with(&root) {
             bail!("Unsafe catalog file path");
         }
@@ -623,40 +673,25 @@ impl Catalog {
     }
 }
 
-struct CancelRead(Arc<AtomicBool>);
-impl Drop for CancelRead {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
 pub async fn execute(State(app): State<Arc<App>>, Json(request): Json<Request>) -> Response {
-    let result = match request {
+    match request {
         Request::Load {
             token,
             source,
             approved,
             refresh,
         } => {
-            let (registration, canceled) = match app.source_preview.register(&token) {
-                Ok(value) => value,
-                Err(error) => return api_error(StatusCode::TOO_MANY_REQUESTS, error.to_string()),
-            };
-            let _cancel_on_disconnect = CancelRead(canceled.clone());
-            tokio::task::spawn_blocking(move || {
-                let _registration = registration;
-                let result = app
-                    .post_read
-                    .load(&app, source, approved, refresh, &canceled, &token);
+            source_preview::run(app, token, move |app, job| {
+                let result = app.post_read.load(app, source, approved, refresh, job);
                 if let Ok(mut progress) = app.post_read.progress.lock() {
-                    progress.remove(&token);
+                    progress.remove(job.token());
                 }
                 result
             })
             .await
         }
         Request::Query { id, query } => {
-            tokio::task::spawn_blocking(move || {
+            source_preview::blocking(move || {
                 app.post_read
                     .get(&id)
                     .context("Catalog is no longer cached")?
@@ -664,11 +699,6 @@ pub async fn execute(State(app): State<Arc<App>>, Json(request): Json<Request>) 
             })
             .await
         }
-    };
-    match result {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => api_error(StatusCode::BAD_REQUEST, error.to_string()),
-        Err(error) => api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     }
 }
 
@@ -714,6 +744,7 @@ pub async fn asset(
             _ => bail!("Invalid post resource"),
         };
         if image_path.is_none()
+            && catalog.disk_files.get(index).is_some_and(Option::is_some)
             && catalog
                 .files
                 .get(index)
@@ -804,6 +835,23 @@ mod tests {
         let mut late = verified(3, 1);
         cache.check(&mut late).unwrap();
         assert_eq!(late.record.unwrap().sequence(), 2);
+        // A BEP 46 extension can change the signed value without changing ih.
+        let mut extension = latest.clone();
+        let value = [b"d2:ih20:".as_slice(), &[3; 20], b"1:xi1ee"].concat();
+        let record = signer
+            .sign(
+                feedtorrent_bep::bep44::BencodedValue::parse(&value).unwrap(),
+                2,
+                vec![2],
+            )
+            .unwrap();
+        let pointer =
+            TorrentPointer::from_record(latest.record.as_ref().unwrap().key(), record.clone())
+                .unwrap();
+        assert_eq!(feedtorrent_posts::hex(&pointer.infohash()), latest.id);
+        extension.record = Some(record);
+        assert!(cache.keep(extension, Some(&source)).is_err());
+        assert_eq!(cache.source(&latest.uri).unwrap().record, latest.record);
         assert!(cache.keep(verified(4, 2), Some(&source)).is_err());
         assert!(cache.keep(verified(4, 1), Some(&source)).is_err());
         assert_eq!(cache.source(&latest.uri).unwrap().id, latest.id);

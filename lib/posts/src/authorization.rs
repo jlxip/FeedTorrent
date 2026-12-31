@@ -2,6 +2,14 @@ use super::*;
 
 impl PostManager {
     pub fn download_authorization(&self, id: &str) -> DownloadAuthorization {
+        self.authorization(id, None)
+    }
+
+    pub(super) fn authorization(
+        &self,
+        id: &str,
+        current: Option<CatalogSelection<'_>>,
+    ) -> DownloadAuthorization {
         if self.state.suppressed.contains(id) {
             return DownloadAuthorization::NotRequested;
         }
@@ -18,7 +26,15 @@ impl PostManager {
                 continue;
             }
             if let Some(v) = self.visits.get(&(post.clone(), id.into())) {
-                if !v.trusted || v.foreign.is_some() || !self.desired(post, id) {
+                if !v.trusted || v.foreign.is_some() {
+                    continue;
+                }
+                // A view already selected this catalog for its owner. Other
+                // subscribers can request the same hash independently.
+                let selected = current
+                    .filter(|s| s.post == post)
+                    .unwrap_or_else(|| self.select_catalog(post, id, None));
+                if !selected.requested {
                     continue;
                 }
                 requested = true;
@@ -30,17 +46,13 @@ impl PostManager {
                     }
                     _ => pending = true,
                 }
-            } else if self.content_wanted(post, id) {
-                // Content is relevant only when this post actually references it.
-                let referenced = self.visits.iter().any(|((owner, _), v)| {
-                    owner == post
-                        && v.entries
-                            .values()
-                            .any(|e| e.infohash.as_deref() == Some(id))
-                });
-                if !referenced {
-                    continue;
-                }
+            } else if self.content_wanted(post, id)
+                && self.catalogs_for(post).any(|(_, v)| {
+                    v.entries
+                        .values()
+                        .any(|e| e.infohash.as_deref() == Some(id))
+                })
+            {
                 requested = true;
                 match self.content_totals.get(&(post.clone(), id.into())) {
                     Some(size)

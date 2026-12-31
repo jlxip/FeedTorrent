@@ -6,7 +6,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
 
-fn digest_name(name: &str) -> bool {
+pub(super) fn digest_name(name: &str) -> bool {
     name.len() == 64
         && name
             .bytes()
@@ -49,21 +49,49 @@ fn check(path: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn put(folder: &Path, bytes: &[u8]) -> Result<String> {
+pub(super) fn remove_added(target: &Path, identity: (u64, u64)) -> Result<()> {
+    let meta = fs::symlink_metadata(target)?;
+    if !meta.is_file() || platform_fs::path_identity(target, &meta)? != identity {
+        bail!("Draft asset replaced during rollback; file preserved")
+    }
+    let mut file = File::open(target)?;
+    if platform_fs::identity(&file)? != identity
+        || target.file_name().and_then(|f| f.to_str())
+            != Some(hash_reader(&mut file, None)?.as_str())
+    {
+        bail!("Draft asset changed during rollback; file preserved")
+    }
+    drop(file);
+    fs::remove_file(target)?;
+    Ok(())
+}
+
+pub(super) fn put(tx: &mut Transaction<'_>, folder: &Path, bytes: &[u8]) -> Result<String> {
     let digest = hex(&Sha256::digest(bytes));
-    let path = folder.join(&digest);
+    let path = tx.asset_path(folder.join(&digest));
     if path.try_exists()? {
         check(&path, bytes.len() as u64)?;
         if fs::read(&path)? != bytes {
             bail!("Existing draft asset differs; files preserved")
         }
     } else {
-        publishing::save(&path, bytes)?;
+        platform_fs::atomic_write(&tx.next_file()?, bytes)?;
+        tx.add_asset(path)?;
     }
     Ok(digest)
 }
 
+// Later entries may reference an asset prepared earlier in this save.
+// A background recovery worker owns its output until the manager adopts it.
+fn asset_path(tx: Option<&Transaction<'_>>, file: PathBuf) -> PathBuf {
+    match tx {
+        Some(tx) => tx.asset_path(file),
+        None => file,
+    }
+}
+
 fn copy(
+    mut tx: Option<&mut Transaction<'_>>,
     folder: &Path,
     source: &Path,
     length: u64,
@@ -72,9 +100,13 @@ fn copy(
 ) -> Result<String> {
     let path = creation::source_path(source)?;
     check(&path, length)?;
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|_| anyhow!("Cannot obtain asset entropy"))?;
-    let temp = folder.join(format!(".import-{}", hex(&nonce)));
+    let temp = if let Some(tx) = tx.as_deref_mut() {
+        tx.next_file()?
+    } else {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| anyhow!("Cannot obtain asset entropy"))?;
+        folder.join(format!(".import-{}", hex(&nonce)))
+    };
     let mut output = platform_fs::private_file(&temp)?;
     let result = (|| -> Result<String> {
         let digest = hash_reader(&mut File::open(path)?, Some((&mut output, cancel)))?;
@@ -84,19 +116,24 @@ fn copy(
         if expected.is_some_and(|s| s != digest) {
             bail!("Restored asset digest mismatch")
         }
-        let target = folder.join(&digest);
+        let target = asset_path(tx.as_deref(), folder.join(&digest));
         if target.try_exists()? {
             check(&target, length)?;
             if hash_reader(&mut File::open(&target)?, None)? != digest {
                 bail!("Draft file contents changed; original preserved")
             }
+            fs::remove_file(&temp)?;
+        } else if let Some(tx) = tx {
+            tx.add_asset(target)?;
         } else {
             platform_fs::move_new(&temp, &target)?;
             transaction::sync(folder)?;
         }
         Ok(digest)
     })();
-    let _ = fs::remove_file(temp);
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
     result
 }
 
@@ -111,9 +148,9 @@ impl Assets<'_> {
         transaction::folder(self.dir, &self.folder)
     }
 
-    fn ensure(&self, source: &str, length: u64) -> Result<()> {
+    fn ensure(&self, tx: Option<&mut Transaction<'_>>, source: &str, length: u64) -> Result<()> {
         let digest = key(source)?;
-        let file = self.folder.join(digest);
+        let file = asset_path(tx.as_deref(), self.folder.join(digest));
         if let Some(input) = self.staged.get(digest) {
             if file.try_exists()? {
                 check(&file, length)?;
@@ -122,7 +159,8 @@ impl Assets<'_> {
                 }
             } else {
                 self.prepare()?;
-                copy(&self.folder, input, length, Some(digest), &NEVER_CANCEL)?;
+                copy(tx, &self.folder, input, length, Some(digest), &NEVER_CANCEL)?;
+                return Ok(());
             }
         }
         check(&file, length)
@@ -130,6 +168,7 @@ impl Assets<'_> {
 
     fn normalize_file(
         &self,
+        tx: Option<&mut Transaction<'_>>,
         file: &mut SourceFile,
         managed: bool,
         cancel: &AtomicBool,
@@ -139,7 +178,7 @@ impl Assets<'_> {
             if key(&file.source)? != file.modified {
                 bail!("Invalid draft asset identity");
             }
-            return self.ensure(&file.source, file.length);
+            return self.ensure(tx, &file.source, file.length);
         }
         if !managed
             && !source.starts_with(self.dir.join("publishing-assets"))
@@ -149,19 +188,24 @@ impl Assets<'_> {
         }
         creation::verify_source(file)?;
         self.prepare()?;
-        let digest = copy(&self.folder, source, file.length, None, cancel)?;
+        let digest = copy(tx, &self.folder, source, file.length, None, cancel)?;
         creation::verify_source(file)?;
         file.source = format!("files/{digest}");
         file.modified = digest;
         Ok(())
     }
 
-    pub(super) fn entry(&self, entry: &mut Entry, managed: bool) -> Result<()> {
+    pub(super) fn entry(
+        &self,
+        tx: &mut Transaction<'_>,
+        entry: &mut Entry,
+        managed: bool,
+    ) -> Result<()> {
         match entry {
             Entry::Page { .. } => (),
             Entry::Files { files, copy, .. } => {
                 for file in files {
-                    self.normalize_file(file, managed || *copy, &NEVER_CANCEL)?;
+                    self.normalize_file(Some(tx), file, managed || *copy, &NEVER_CANCEL)?;
                 }
             }
             Entry::StoredTorrent { data, original, .. } => {
@@ -173,7 +217,7 @@ impl Assets<'_> {
                 {
                     bail!("Invalid draft torrent identity")
                 }
-                self.ensure(&data.source, data.length as u64)?;
+                self.ensure(Some(tx), &data.source, data.length as u64)?;
             }
             Entry::Torrent {
                 name,
@@ -187,7 +231,7 @@ impl Assets<'_> {
                     bail!("Invalid .torrent in draft")
                 };
                 self.prepare()?;
-                let sha256 = put(&self.folder, data)?;
+                let sha256 = put(tx, &self.folder, data)?;
                 let source = format!("sources/{sha256}");
                 let mut original = original.take();
                 if let Some(file) = &mut original {
@@ -209,9 +253,9 @@ impl Assets<'_> {
         Ok(())
     }
 
-    pub(super) fn draft(&self, draft: &mut Draft, managed: bool) -> Result<()> {
+    pub(super) fn draft(&self, tx: &mut Transaction<'_>, draft: &mut Draft) -> Result<()> {
         for entry in draft.pages.iter_mut().flat_map(|p| &mut p.entries) {
-            self.entry(entry, managed)?;
+            self.entry(tx, entry, false)?;
         }
         draft.validate()?;
         Ok(())
@@ -239,7 +283,7 @@ pub(crate) fn recover_files(
             bail!("Post recovery canceled")
         }
         creation::verify_source(file)?;
-        assets.normalize_file(file, true, cancel)?;
+        assets.normalize_file(None, file, true, cancel)?;
     }
     Ok(assets.folder)
 }
@@ -277,40 +321,55 @@ pub(crate) fn resolve(folder: &Path, file: &mut SourceFile) -> Result<()> {
 
 pub(crate) fn materialize(folder: &Path, draft: &mut Draft) -> Result<()> {
     for entry in draft.pages.iter_mut().flat_map(|p| &mut p.entries) {
-        match entry {
-            Entry::StoredTorrent {
-                name,
-                data,
-                original,
-            } => {
-                let bytes = torrent(folder, data)?;
-                if let Some(file) = original {
-                    let path = folder.join(key(&data.source)?);
-                    file.source = path.to_str().context("Non-UTF-8 author path")?.to_owned();
-                    file.modified = creation::stamp(&path)?;
-                }
-                *entry = Entry::Torrent {
-                    name: std::mem::take(name),
-                    data: bytes,
-                    original: original.take(),
-                };
+        materialize_entry(folder, entry)?;
+    }
+    Ok(())
+}
+
+pub(super) fn materialize_entry(folder: &Path, entry: &mut Entry) -> Result<()> {
+    match entry {
+        Entry::StoredTorrent {
+            name,
+            data,
+            original,
+        } => {
+            let bytes = torrent(folder, data)?;
+            if let Some(file) = original {
+                let path = folder.join(key(&data.source)?);
+                file.source = path.to_str().context("Non-UTF-8 author path")?.to_owned();
+                file.modified = creation::stamp(&path)?;
             }
-            Entry::Files { files, .. } => {
-                for file in files {
-                    resolve(folder, file)?
-                }
-            }
-            _ => (),
+            *entry = Entry::Torrent {
+                name: std::mem::take(name),
+                data: bytes,
+                original: original.take(),
+            };
         }
+        Entry::Files { files, .. } => {
+            for file in files {
+                resolve(folder, file)?
+            }
+        }
+        _ => (),
     }
     Ok(())
 }
 
 pub(super) fn collect(folder: &Path, drafts: &[&Draft]) -> Result<()> {
+    unused(folder, drafts, |path| Ok(fs::remove_file(path)?))
+}
+
+// Keep the caller's path spelling for the journal, even if the checked
+// directory has a different canonical name on this platform.
+pub(super) fn unused(
+    folder: &Path,
+    drafts: &[&Draft],
+    mut remove: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
     if !folder.try_exists()? {
         return Ok(());
     }
-    let folder = creation::source_path(folder)?;
+    let checked = creation::source_path(folder)?;
     let mut keep = BTreeSet::new();
     for entry in drafts
         .iter()
@@ -331,11 +390,11 @@ pub(super) fn collect(folder: &Path, drafts: &[&Draft]) -> Result<()> {
             _ => (),
         }
     }
-    for file in fs::read_dir(&folder)? {
+    for file in fs::read_dir(checked)? {
         let file = file?;
         if let Some(name) = file.file_name().to_str() {
             if digest_name(name) && !keep.contains(name) && file.file_type()?.is_file() {
-                fs::remove_file(file.path())?;
+                remove(folder.join(name))?;
             }
         }
     }

@@ -53,7 +53,11 @@ export function attachDhtBridge(wire, onReady) {
         const status = decoder.decode(bytes(response.status));
         const { op } = pending.get(id);
         if (status === 'stored' && op === 'put') {
-          if (!Number.isSafeInteger(response.acks) || response.acks < 1)
+          if (
+            !Number.isSafeInteger(response.acks) ||
+            response.acks < 1 ||
+            response.acks > 0xffffffff
+          )
             throw Error('Invalid DHT acknowledgement');
           const target = Array.from(bytes(response.target, 20), (n) =>
             n.toString(16).padStart(2, '0'),

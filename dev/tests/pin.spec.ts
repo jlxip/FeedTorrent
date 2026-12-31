@@ -45,6 +45,68 @@ test('Pin help, cancellation, shared Unpin and revised Delete post confirmation'
     await page.locator('#torrent-pin').click();
     await expect.poll(async () => (await app.api()).transfers[0].pinned).toBe(false);
     await expect(page.locator('#remove-dialog')).toBeHidden();
+    // A snapshot can change Pin into Unpin while the pointer is down.
+    const commands: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/commands')) commands.push(request.postDataJSON().type);
+    });
+    await expect(pin).toHaveAttribute('aria-pressed', 'false');
+    await pin.hover();
+    await page.mouse.down();
+    try {
+      await app.command({ type: 'set_pin', id: ref.id, pinned: true });
+      await expect(pin).toHaveAttribute('aria-pressed', 'true');
+    } finally {
+      await page.mouse.up();
+    }
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+    expect(commands).not.toContain('preview_removal');
+    expect(commands).not.toContain('set_pin');
+    const renewPin = async () => {
+      const { revision, deleting } = await app.command({
+        type: 'preview_removal',
+        target: { kind: 'unpin', id: ref.id },
+      });
+      expect(deleting).toEqual([]);
+      await app.command({ type: 'set_pin', id: ref.id, pinned: false, revision });
+      await expect(pin).toHaveAttribute('aria-pressed', 'false');
+      await app.command({ type: 'set_pin', id: ref.id, pinned: true });
+      await expect(pin).toHaveAttribute('aria-pressed', 'true');
+    };
+    // Another tab can remove and restore the same Pin during a single keypress.
+    await pin.focus();
+    await page.keyboard.down('Space');
+    try {
+      await renewPin();
+    } finally {
+      await page.keyboard.up('Space');
+    }
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+    expect(commands).not.toContain('preview_removal');
+    expect(commands).not.toContain('set_pin');
+    // A delayed request can receive a valid revision for the replacement Pin.
+    const checking = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type === 'preview_removal') {
+        checking.resolve();
+        await release.promise;
+      }
+      await route.continue();
+    });
+    try {
+      await pin.click();
+      await checking.promise;
+      await renewPin();
+    } finally {
+      release.resolve();
+    }
+    await expect(pin).toBeEnabled();
+    await page.unroute('**/api/commands');
+    expect(commands).not.toContain('set_pin');
+    expect((await app.api()).transfers[0].pinned).toBe(true);
+    await pin.click();
+    await expect.poll(async () => (await app.api()).transfers[0].pinned).toBe(false);
     const open = async () => {
       await page
         .locator(`.post-row[data-key="own:${a.id}"]`)

@@ -34,7 +34,7 @@ public:
   ~Session();
   void add(rust::Str id, rust::Slice<const std::uint8_t> source, bool magnet,
            rust::Str path, bool active, bool restore, bool held,
-           rust::Slice<const std::uint8_t> metainfo);
+           rust::Slice<const std::uint8_t> metainfo, bool original_names);
   NativeDescription description(rust::Str id) const;
   rust::Vec<NativeFile> file_snapshot(rust::Str id) const;
   NativeFile file_at(rust::Str id, std::uint32_t index) const;
@@ -72,4 +72,5 @@ std::unique_ptr<Session> new_session(rust::Str state, std::uint16_t port,
 rust::String inspect_magnet(rust::Str uri);
 rust::String inspect_torrent(rust::Slice<const std::uint8_t> data);
 NativeDescription describe_torrent(rust::Slice<const std::uint8_t> data);
+bool saved_original_names(rust::Slice<const std::uint8_t> resume, rust::Str id);
 } // namespace ft

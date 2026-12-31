@@ -1,6 +1,6 @@
 import { evidencePath } from './runtime.mjs';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { postFixture, magnet } from './post-fixtures.mjs';
@@ -91,6 +91,65 @@ try {
   const restored = await app.api();
   assert.deepEqual(restored.organization, before.organization);
   pass('restart preserves archive, order and version baselines without another bump');
+  await app.stop();
+  const full = join(root, 'capacity');
+  await mkdir(join(full, 'state'), { recursive: true });
+  // Start one entry below the limit, without issuing a thousand HTTP commands.
+  const posts = {};
+  for (let n = 1; n < 1024; n++) {
+    const salt = n.toString(16).padStart(4, '0');
+    const id = createHash('sha1')
+      .update(Buffer.from(other + salt, 'hex'))
+      .digest('hex');
+    posts[id] = {
+      magnet: 'magnet:?xs=urn:btpk:' + other + '&s=' + salt,
+      config,
+      records: [],
+      followed: true,
+      manual_catalogs: [],
+      manual_items: [],
+    };
+  }
+  await writeFile(
+    join(full, 'state', 'posts.json'),
+    JSON.stringify({
+      version: 1,
+      organization: { version: 1, revision: 0, nodes: [], stamps: {} },
+      checkpoint: { version: 3, posts, suppressed: [], approvals: [] },
+    }),
+    { flag: 'wx' },
+  );
+  app = await startApp(full);
+  const password = 'organization capacity fixture';
+  await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
+  const follow = (uri) => app.command({ type: 'follow_post', uri, config });
+  const result = await Promise.allSettled([
+    follow('magnet:?xs=urn:btpk:' + other),
+    app.api('/api/publishing', { action: 'create_post', title: 'Last slot' }),
+  ]);
+  assert.equal(result.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.match(
+    result.find((r) => r.status === 'rejected').reason.message,
+    /Post organization is full/,
+  );
+  const profile = await wait(async () => (await app.api()).publishing.profile_magnet, 'profile');
+  await follow(profile);
+  await follow(profile);
+  await app.stop();
+  app = await startApp(full);
+  const reopened = await app.api();
+  assert.equal(reopened.organization.error, '');
+  assert.equal(reopened.organization.nodes.length, 1024);
+  const expected = new Set(Object.keys(posts).map((id) => 'followed:' + id));
+  if (result[0].status === 'fulfilled') {
+    const id = createHash('sha1').update(Buffer.from(other, 'hex')).digest('hex');
+    expected.add('followed:' + id);
+  } else expected.add('own:' + result[1].value.id);
+  assert.deepEqual(new Set(reopened.organization.nodes.map((n) => n.key)), expected);
+  assert.equal(reopened.posts.length + reopened.publishing.posts.length, 1025);
+  assert.equal(reopened.posts.filter((p) => p.magnet === profile).length, 1);
+  pass('concurrent reader and author share the last slot and the profile stays outside the tree');
+
   await mkdir(evidencePath(), { recursive: true });
   await writeFile(
     evidencePath('organization.json'),

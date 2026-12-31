@@ -188,6 +188,22 @@ try {
     });
   await configure([tr.url, tr.url]);
   assert.deepEqual((await app.api()).settings.webtorrent_trackers, [tr.url]);
+  const saved = (await app.api()).settings;
+  for (const unsupported of [
+    { browser_dht_mode: 'manual' },
+    { browser_gateways: ['https://gateway.test'] },
+  ]) {
+    await assert.rejects(
+      () =>
+        app.command({
+          type: 'configure',
+          expected: saved,
+          settings: { ...saved, ...unsupported, seed_by_default: !saved.seed_by_default },
+        }),
+      /Remote DHT gateways/,
+    );
+    assert.deepEqual((await app.api()).settings, saved);
+  }
   for (const invalid of [
     'https://invalid.test',
     'wss://:443',

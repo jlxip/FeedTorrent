@@ -395,6 +395,30 @@ test('recognized followed post offers Edit and unifies navigation when its draft
     await expect(page.locator('#post-error')).toContainText('No verified published version yet');
     await expect(edit).toBeEnabled();
     await expect(page).toHaveURL(new RegExp('#/posts/' + f.id + '$'));
+    await f.publish();
+    await expect(page.locator('#post-error')).toBeVisible();
+    const started = Promise.withResolvers<void>(),
+      gate = Promise.withResolvers<void>();
+    try {
+      await page.route('**/api/commands', async (route) => {
+        if (route.request().postDataJSON().type !== 'prepare_post_edit') return route.fallback();
+        started.resolve();
+        await gate.promise;
+        return route.fulfill({ json: { id: f.id } });
+      });
+      const url = page.url();
+      await edit.click();
+      await started.promise;
+      await page.goto(f.app.url + '/#/library');
+      await expect(edit).toBeHidden();
+      await page.goto(url);
+      await expect(edit).toBeVisible();
+      gate.resolve();
+      await expect(edit).toBeEnabled();
+      await expect(page).toHaveURL(url);
+    } finally {
+      gate.resolve();
+    }
     await page.unroute('**/api/commands');
     await page.route('**/api/commands', async (route) => {
       const c = route.request().postDataJSON();

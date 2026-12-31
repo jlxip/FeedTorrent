@@ -1,6 +1,6 @@
 use crate::{
     platform_fs::{self, read_file},
-    publishing, valid_id,
+    valid_id,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ pub(crate) struct Plan {
     pub count: usize,
     pub conflicts: Vec<String>,
     pub cross_volume: bool,
+    pub revision: String,
     #[serde(skip)]
     pub transfers: Vec<Movement>,
 }
@@ -279,6 +280,11 @@ pub(crate) fn plan(sources: &[PathBuf], target: &Path) -> Result<Plan> {
         }
     }
     result.count = result.transfers.len();
+    // The ordered list names the torrents and their canonical source and destination.
+    // Download progress and resume data can change the byte estimate during review.
+    use sha2::{Digest, Sha256};
+    let reviewed = serde_json::to_vec(&(result.cross_volume, &result.transfers))?;
+    result.revision = feedtorrent_posts::hex(&Sha256::digest(reviewed));
     if required > 0 && required > available(&existing)? {
         result
             .conflicts
@@ -462,7 +468,8 @@ impl Journal {
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
-        publishing::save(&dir.join(JOURNAL), &serde_json::to_vec(self)?)
+        platform_fs::atomic_write(&dir.join(JOURNAL), &serde_json::to_vec(self)?)?;
+        Ok(())
     }
 
     fn run(&mut self, dir: &Path, mut progress: impl FnMut(&str)) -> Result<()> {
@@ -799,6 +806,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn move_revision_tracks_the_torrents_and_paths_even_when_counts_match() {
+        let f = Fixture::new();
+        let initial = f.plan();
+        fs::write(f.from.join(format!("{A}.resume")), b"new resume data").unwrap();
+        assert_ne!(initial.bytes, f.plan().bytes);
+        assert_eq!(initial.revision, f.plan().revision);
+        let other = f.dir.join("elsewhere");
+        assert_ne!(
+            initial.revision,
+            plan(std::slice::from_ref(&f.from), &other)
+                .unwrap()
+                .revision
+        );
+        fs::rename(&f.from, &other).unwrap();
+        let relocated = plan(std::slice::from_ref(&other), &f.to).unwrap();
+        assert_eq!(initial.count, relocated.count);
+        assert_ne!(initial.revision, relocated.revision);
+        fs::write(other.join(A).join("Ubuntu/test.iso"), vec![42; 175_000]).unwrap();
+        let same_torrent = plan(std::slice::from_ref(&other), &f.to).unwrap();
+        assert_ne!(relocated.bytes, same_torrent.bytes);
+        assert_eq!(relocated.revision, same_torrent.revision);
+        fs::create_dir(other.join(B)).unwrap();
+        assert_ne!(
+            relocated.revision,
+            plan(std::slice::from_ref(&other), &f.to).unwrap().revision
+        );
+        fs::remove_dir(other.join(B)).unwrap();
+        for suffix in PARTS {
+            let path = part(&other, A, suffix);
+            if path.exists() {
+                fs::rename(path, part(&other, B, suffix)).unwrap();
+            }
+        }
+        let replacement = plan(&[other], &f.to).unwrap();
+        assert_eq!(replacement.count, same_torrent.count);
+        assert_eq!(replacement.bytes, same_torrent.bytes);
+        assert_ne!(replacement.revision, same_torrent.revision);
     }
 
     #[test]

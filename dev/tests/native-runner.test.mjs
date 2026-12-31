@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -20,6 +20,34 @@ async function events(f) {
     .split('\n')
     .map((s) => JSON.parse(s));
 }
+test('a linked run directory gives native fixtures a physical source path', async () => {
+  const { root, directory } = await fixture([], script);
+  try {
+    await mkdir(directory);
+    const alias = join(root, 'alias');
+    await symlink(directory, alias, 'junction');
+    const helpers = new URL('./helpers.mjs', import.meta.url);
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        'import { temporary } from ' +
+          JSON.stringify(helpers.href) +
+          '; console.log(await temporary());',
+      ],
+      {
+        env: { ...process.env, FEEDTORRENT_TEST_RUN_DIR: alias },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(child.status, 0, child.stderr);
+    const path = child.stdout.trim();
+    assert.equal(path, await realpath(path));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 test('catalog and filters fail before execution; new unaudited suites require exclusivity', () => {
   for (const [all, suites, jobs] of [
     [['bep44'], [], 1],

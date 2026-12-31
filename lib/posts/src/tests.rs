@@ -25,6 +25,27 @@ fn acts(m: &mut PostManager) -> Vec<Action> {
     m.acknowledge_checkpoint();
     m.drain_actions()
 }
+fn read_request(m: &mut PostManager, catalog: &str, index: usize) -> WorkId {
+    let mut reads = acts(m).into_iter().filter_map(|action| match action {
+        Action::Read {
+            work,
+            catalog: source,
+            index: row,
+            ..
+        } if source == catalog && row == index => Some(work),
+        _ => None,
+    });
+    let work = reads
+        .next()
+        .unwrap_or_else(|| panic!("Missing read of {catalog} item {index}"));
+    assert_eq!(
+        reads.next(),
+        None,
+        "Duplicate read of {catalog} item {index}"
+    );
+    work
+}
+
 fn catalog(data: &[Vec<u8>], fields: FeedFields) -> BuiltFeed {
     let mut b = FeedBuilder::new("catalog");
     b.fields = fields;
@@ -152,6 +173,32 @@ fn replica_scopes_require_a_complete_authenticated_flat_manifest() {
     assert!(manager.replica_scopes().is_empty());
 }
 #[test]
+fn a_failed_catalog_read_cannot_advertise_a_partial_replica() {
+    let data = torrent();
+    let b = catalog(std::slice::from_ref(&data), Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    let work = stage(&mut m, &id, &b, 1);
+    metadata(&mut m, work, &b, true);
+    m.transfer(&hex(&b.feed.infohash()), "Seeding".into(), true);
+    m.tick(3);
+    let read = |m: &mut PostManager| {
+        acts(m)
+            .into_iter()
+            .find_map(|action| match action {
+                Action::Read { work, .. } => Some(work),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let work = read(&mut m);
+    m.fail(work, "File unavailable".into());
+    assert!(m.replica_scopes().is_empty());
+    m.refresh(&id, 4).unwrap();
+    let work = read(&mut m);
+    m.item(work, data, None).unwrap();
+    assert_eq!(m.replica_scopes()[0].1.len(), 2);
+}
+#[test]
 fn checkpoint_barrier_and_limit_include_padding() {
     let b = catalog(&[b"a".to_vec()], Default::default());
     assert!(b.feed.total_length() > 1);
@@ -201,6 +248,46 @@ fn download_once_does_not_change_limit_and_suppression_is_durable() {
         .any(|a| matches!(a, Action::Stage { .. } | Action::Approve { .. })));
 }
 #[test]
+fn resuming_metadata_clears_only_the_selected_pause_and_keeps_the_limit() {
+    let b = catalog(&[b"a".to_vec()], Default::default());
+    let (mut m, post) = setup(Mode::CurrentCatalog, Some(1));
+    let hash = hex(&b.feed.infohash());
+    let other = hex(&[8; 20]);
+    let attempt = stage(&mut m, &post, &b, 1);
+    m.fail(attempt, "Metadata interrupted".into());
+    m.suppress(&hash).unwrap();
+    m.suppress(&other).unwrap();
+    acts(&mut m);
+    let proposed = m.resume_checkpoint(&hash, false).unwrap();
+    assert!(m.suppressed(&hash));
+    assert!(!m.dirty());
+    m.resume_metadata(&hash).unwrap();
+    assert_eq!(m.checkpoint().unwrap(), proposed);
+    assert!(m.dirty());
+    assert!(m.drain_actions().is_empty());
+    let work = acts(&mut m)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Stage { work, id, .. } if id == hash => Some(work),
+            _ => None,
+        })
+        .expect("Resuming should request metadata");
+    metadata(&mut m, work, &b, false);
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Approve { .. })));
+    assert_eq!(m.views()[0].catalogs[0].state, "Awaiting approval");
+    let restored = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
+    assert!(!restored.suppressed(&hash));
+    assert!(restored.suppressed(&other));
+    let approved = m.resume_checkpoint(&hash, true).unwrap();
+    assert_ne!(proposed, approved);
+    assert_eq!(m.checkpoint().unwrap(), proposed);
+    m.approve_once(&hash).unwrap();
+    assert_eq!(m.checkpoint().unwrap(), approved);
+}
+
+#[test]
 fn refollow_restores_head_without_restoring_removed_content_or_bypassing_limit() {
     let b = catalog(&[b"a".to_vec()], Default::default());
     let (mut m, id) = setup(Mode::CurrentCatalog, Some(1));
@@ -242,6 +329,45 @@ fn refollow_restores_head_without_restoring_removed_content_or_bypassing_limit()
         .expect("following again must request the removed head metadata");
     assert!(!m.suppressed(&h));
     assert!(m.suppressed(&other));
+    metadata(&mut m, w, &b, false);
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Approve { .. })));
+    assert_eq!(m.views()[0].catalogs[0].state, "Awaiting approval");
+}
+
+#[test]
+fn refollow_reclaims_an_indexed_head_before_previous_cleanup_finishes() {
+    let b = catalog(&[b"a".to_vec()], Default::default());
+    let (mut m, id) = setup(Mode::CurrentCatalog, Some(1));
+    let w = stage(&mut m, &id, &b, 1);
+    metadata(&mut m, w, &b, false);
+    acts(&mut m);
+    let h = hex(&b.feed.infohash());
+    let unrelated = hex(&[8; 20]);
+    m.suppress(&unrelated).unwrap();
+    m.unfollow(&id).unwrap();
+    acts(&mut m);
+    // Cleanup failed before removed(), so the old visit still has metadata.
+    m.follow(
+        &format_magnet(&key()),
+        Config {
+            automatic_limit: Some(1),
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    let w = acts(&mut m)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Stage {
+                work, id: target, ..
+            } if target == h => Some(work),
+            _ => None,
+        })
+        .expect("a new subscription must reclaim its existing head");
+    assert!(m.suppressed(&unrelated));
     metadata(&mut m, w, &b, false);
     assert!(!acts(&mut m)
         .iter()
@@ -293,11 +419,18 @@ fn highwater_survives_incompatible_update_and_restore() {
     m.receive_record(&id, bad, 10).unwrap();
     assert_eq!(m.views()[0].sequence.as_deref(), Some("9"));
     assert_eq!(m.views()[0].available, Some(hex(&b.feed.infohash())));
+    assert_eq!(m.views()[0].head_sequence.as_deref(), Some("1"));
     assert!(m.receive_record(&id, record([3; 20], 8), 11).is_err());
     let mut r = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
     r.start(0);
     assert!(r.receive_record(&id, record([3; 20], 8), 1).is_err());
     assert!(r.views()[0].error.contains("Unsupported"));
+    assert_eq!(r.views()[0].sequence.as_deref(), Some("9"));
+    assert_eq!(r.views()[0].head_sequence.as_deref(), Some("1"));
+    r.receive_record(&id, record(b.feed.infohash(), 10), 12)
+        .unwrap();
+    assert_eq!(r.views()[0].sequence.as_deref(), Some("10"));
+    assert!(r.views()[0].head_sequence.is_none());
 }
 #[test]
 fn same_hash_update_has_no_new_stage_and_conflicts_are_rejected() {
@@ -313,6 +446,115 @@ fn same_hash_update_has_no_new_stage_and_conflicts_are_rejected() {
         .any(|a| matches!(a, Action::Stage { .. })));
     assert!(m.receive_record(&id, record([9; 20], 2), 5).is_err());
 }
+#[test]
+fn generation_tracks_the_committed_follow_and_stays_out_of_checkpoints() {
+    let (mut original, id) = setup(Mode::CurrentCatalog, Some(DEFAULT_LIMIT));
+    let before = original.checkpoint().unwrap();
+    let uri = format_magnet(&key());
+    let first = original.subscription_generation(&id).unwrap();
+    original.follow(&uri, Config::default(), 1).unwrap();
+    original.configure(&id, Config::default()).unwrap();
+    assert_eq!(original.subscription_generation(&id), Some(first));
+
+    let mut candidate = original.clone();
+    candidate.unfollow(&id).unwrap();
+    assert_eq!(candidate.subscription_generation(&id), None);
+    assert!(candidate.configure(&id, Config::default()).is_err());
+    candidate
+        .follow_with_record(&uri, Config::default(), 2, None)
+        .unwrap();
+    assert_ne!(candidate.subscription_generation(&id).unwrap(), first);
+    assert_eq!(original.subscription_generation(&id), Some(first));
+    let after = candidate.checkpoint().unwrap();
+    assert_eq!(after, before);
+    assert!(!String::from_utf8(after.clone())
+        .unwrap()
+        .contains("generation"));
+    assert_eq!(
+        PostManager::restore(&after)
+            .unwrap()
+            .subscription_generation(&id),
+        Some(first)
+    );
+}
+
+#[test]
+fn removing_a_catalog_retires_queued_and_in_flight_reads() {
+    for delivered in [true, false] {
+        let b = catalog(&[torrent()], Default::default());
+        let hash = hex(&b.feed.infohash());
+        let (mut m, id) = setup(Mode::CurrentCatalog, None);
+        let work = stage(&mut m, &id, &b, 1);
+        metadata(&mut m, work, &b, true);
+        m.transfer(&hash, "Completed".into(), true);
+        m.tick(2);
+        let read = |m: &mut PostManager| {
+            let mut reads = acts(m).into_iter().filter_map(|a| match a {
+                Action::Read { work, catalog, .. } if catalog == hash => Some(work),
+                _ => None,
+            });
+            let work = reads.next();
+            assert!(reads.next().is_none());
+            work
+        };
+        let old = delivered.then(|| read(&mut m).unwrap());
+        m.suppress(&hash).unwrap();
+        m.removed(&hash);
+        assert!(read(&mut m).is_none());
+        if let Some(old) = old {
+            assert!(!m.work_is_current(old));
+            m.fail(old, "Stale read".into());
+        }
+        m.open_catalog(&id, &hash).unwrap();
+        let work = acts(&mut m)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Stage { work, id, .. } if id == hash => Some(work),
+                _ => None,
+            })
+            .unwrap();
+        metadata(&mut m, work, &b, true);
+        m.transfer(&hash, "Completed".into(), true);
+        m.tick(3);
+        let current = read(&mut m).expect("verify the catalog again after removal");
+        m.item(current, torrent(), None).unwrap();
+        assert_eq!(m.replica_scopes()[0].1.len(), 2);
+    }
+}
+
+#[test]
+fn refollow_reissues_an_unfinished_read_in_a_retained_catalog() {
+    // Keep an older catalog available while a new head supersedes it.
+    let previous = catalog(&[torrent()], Default::default());
+    let current = catalog(&[vec![1]], Default::default());
+    let hash = hex(&previous.feed.infohash());
+    let (mut manager, id) = setup(Mode::MirrorAll, None);
+    let work = stage(&mut manager, &id, &previous, 1);
+    metadata(&mut manager, work, &previous, true);
+    manager.transfer(&hash, "Seeding".into(), true);
+    manager.tick(3);
+    let read = |manager: &mut PostManager| {
+        acts(manager).into_iter().find_map(|action| match action {
+            Action::Read { work, catalog, .. } if catalog == hash => Some(work),
+            _ => None,
+        })
+    };
+    let pending = read(&mut manager).expect("initial read");
+    let work = stage(&mut manager, &id, &current, 2);
+    metadata(&mut manager, work, &current, true);
+    assert!(manager.work_is_current(pending));
+    let config = manager.config(&id).unwrap().clone();
+    manager.unfollow(&id).unwrap();
+    assert!(!manager.work_is_current(pending));
+    manager.follow(&format_magnet(&key()), config, 4).unwrap();
+    let replacement = read(&mut manager).expect("read from the retained catalog");
+    assert_ne!(replacement, pending);
+    manager.item(pending, vec![], None).unwrap();
+    assert!(manager.work_is_current(replacement));
+    manager.item(replacement, torrent(), None).unwrap();
+    assert!(!manager.work_is_current(replacement));
+}
+
 #[test]
 fn foreign_nested_catalog_is_visible_but_not_downloaded() {
     let nested = catalog(
@@ -615,45 +857,85 @@ fn root_signed_identity_overrides_embedded_source() {
         .any(|a| matches!(a, Action::Approve { .. })));
 }
 #[test]
+fn subscription_labels_use_the_head_even_when_an_older_catalog_is_available() {
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    let initial = catalog(&[b"first".to_vec()], Default::default());
+    let work = stage(&mut m, &id, &initial, 1);
+    metadata(&mut m, work, &initial, true);
+    ready(&mut m, &id, &initial);
+    let check = |m: &PostManager, name: &str| {
+        let view = &m.views()[0];
+        let reference = m.subscriptions().next().unwrap();
+        assert_eq!(reference.id, view.id);
+        assert_eq!(reference.head, view.head.as_deref());
+        assert_eq!(reference.config.name, view.local_name);
+        assert_eq!(
+            m.subscription_label(&id),
+            Some((reference.magnet, view.name.clone()))
+        );
+        assert_eq!(view.name, name);
+    };
+    check(&m, "catalog");
+    m.receive_record(&id, record([82u8; 20], 2), 4).unwrap();
+    assert_eq!(m.views()[0].available, Some(hex(&initial.feed.infohash())));
+    check(&m, &format!("{}…", &id[..12]));
+    m.configure(
+        &id,
+        Config {
+            name: "alias".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    check(&m, "alias");
+    m.unfollow(&id).unwrap();
+    assert!(m.subscriptions().next().is_none());
+    assert!(m.subscription_label(&id).is_none());
+}
+
+#[test]
 fn nested_manual_open_in_current_mode_retains_source_and_identity() {
     let nested = catalog(&[vec![7]], Default::default());
     let head = catalog(std::slice::from_ref(&nested.metainfo), Default::default());
     let (mut m, id) = setup(Mode::CurrentCatalog, None);
     let w = stage(&mut m, &id, &head, 1);
     metadata(&mut m, w, &head, true);
-    m.transfer(&hex(&head.feed.infohash()), "Seeding".into(), true);
+    let parent = hex(&head.feed.infohash());
+    m.transfer(&parent, "Seeding".into(), true);
     m.tick(2);
-    let w = acts(&mut m)
-        .into_iter()
-        .find_map(|a| {
-            if let Action::Read { work, .. } = a {
-                Some(work)
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    let w = read_request(&mut m, &parent, 0);
     m.item(w, nested.metainfo.clone(), None).unwrap();
     assert!(!acts(&mut m)
         .iter()
         .any(|a| matches!(a, Action::Stage { .. })));
     assert_eq!(
-        m.download_item(&id, &hex(&head.feed.infohash()), 0)
-            .unwrap(),
+        m.download_item(&id, &parent, 0).unwrap(),
         hex(&nested.feed.infohash())
     );
-    acts(&mut m);
+    let w = read_request(&mut m, &parent, 0);
     m.tick(3);
-    let w = acts(&mut m)
-        .into_iter()
-        .find_map(|a| {
-            if let Action::Read { work, .. } = a {
-                Some(work)
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Read { .. })));
+    m.fail(w, "Read failed".into());
+    m.tick(4);
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Read { .. })));
+    m.open_catalog(&id, &hex(&nested.feed.infohash())).unwrap();
+    let retry = read_request(&mut m, &parent, 0);
+    m.refresh(&id, 5).unwrap();
+    m.download_item(&id, &parent, 0).unwrap();
+    assert!(m.work_is_current(retry));
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::Read { .. })));
+    m.cancel(retry);
+    m.tick(6);
+    let w = read_request(&mut m, &parent, 0);
+    assert_ne!(retry, w);
+    m.item(retry, vec![], None).unwrap();
+    assert!(m.work_is_current(w));
     m.item(w, nested.metainfo.clone(), None).unwrap();
     let w = acts(&mut m)
         .into_iter()
@@ -951,15 +1233,26 @@ fn explicit_download_retries_a_failed_content_stage() {
             }
         })
         .unwrap();
+    // A transfer failure leaves the successfully read manifest intact.
+    let scope = m.replica_scopes();
+    assert_eq!(scope[0].1.len(), 2);
     m.fail(w, "Temporary storage error".into());
+    assert_eq!(m.replica_scopes(), scope);
     m.tick(4);
     assert!(!acts(&mut m)
         .iter()
         .any(|a| matches!(a, Action::Read { .. })));
     m.download_item(&id, &parent, 0).unwrap();
-    assert!(acts(&mut m)
-        .iter()
-        .any(|a| matches!(a, Action::Read { .. })));
+    let work = acts(&mut m)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Read { work, .. } => Some(work),
+            _ => None,
+        })
+        .unwrap();
+    assert!(m.replica_scopes().is_empty());
+    assert!(m.item(work, vec![], None).is_err());
+    assert!(m.replica_scopes().is_empty());
 }
 
 #[test]
@@ -1004,6 +1297,69 @@ fn news_observation_is_idle_until_a_record_changes_and_restores_unobserved_updat
     restored.acknowledge_checkpoint();
     restored.observe_news(40).unwrap();
     assert!(!restored.dirty());
+}
+
+#[test]
+fn reading_a_new_signature_marks_only_its_catalog_occurrence() {
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    let first = [1; 20];
+    let repeated = [2; 20];
+    let hash = hex(&repeated);
+    for (seq, root) in [(1, first), (2, repeated), (3, repeated)] {
+        m.receive_record(&id, record(root, seq), seq as u64)
+            .unwrap();
+    }
+    m.observe_news(10).unwrap();
+    assert_eq!(m.news_unread(), 1);
+    let read = m.news_for_catalog(&id, &hash, Some("3")).unwrap();
+    assert_eq!(read, "2");
+    let undo = m.mark_news_read(&id, &read).unwrap().unwrap();
+    assert_eq!(m.news_unread(), 0);
+    m.rollback_news_read(undo);
+    assert_eq!(m.news_unread(), 1);
+
+    // Skip an unreadable record, but never cross a later change of catalog.
+    let bad = signer()
+        .sign(
+            BencodedValue::bytestring(b"not pointer").unwrap(),
+            4,
+            vec![2],
+        )
+        .unwrap();
+    m.receive_record(&id, bad, 4).unwrap();
+    m.receive_record(&id, record(repeated, 5), 5).unwrap();
+    m.receive_record(&id, record(first, 6), 6).unwrap();
+    m.receive_record(&id, record(repeated, 9_007_199_254_740_993), 7)
+        .unwrap();
+    m.receive_record(&id, record(repeated, i64::MAX), 8)
+        .unwrap();
+    let mut m = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
+    m.observe_news(20).unwrap();
+    for invalid in ["1", "03", "4", "6", "7", "9223372036854775808"] {
+        assert_eq!(m.news_for_catalog(&id, &hash, Some(invalid)), None);
+    }
+    let old = m.news_for_catalog(&id, &hash, Some("5")).unwrap();
+    assert_eq!(old, "2");
+    m.mark_news_read(&id, &old).unwrap();
+    assert_eq!(m.news_unread(), 1);
+    let current = m
+        .news_for_catalog(&id, &hash, Some("9223372036854775807"))
+        .unwrap();
+    assert_eq!(current, "9007199254740993");
+    assert_eq!(m.news_for_catalog(&id, &hash, None), Some(current.clone()));
+    let at = |through| m.news_for_catalog_at(&id, &hash, None, Some(through));
+    assert_eq!(at("1"), None);
+    assert_eq!(at("2"), Some(old.clone()));
+    assert_eq!(at("6"), Some(old.clone()));
+    assert_eq!(at("9007199254740992"), Some(old));
+    assert_eq!(at("9007199254740993"), Some(current.clone()));
+    assert_eq!(at("9223372036854775808"), None);
+    assert_eq!(
+        m.news_for_catalog_at(&id, &hash, Some("5"), Some("3")),
+        None
+    );
+    m.mark_news_read(&id, &current).unwrap();
+    assert_eq!(m.news_unread(), 0);
 }
 
 #[test]
@@ -1438,4 +1794,51 @@ fn unrequested_history_is_not_a_pending_download_even_without_metadata() {
             .state,
         "Not downloaded"
     );
+}
+
+#[test]
+fn refollow_after_restart_keeps_the_last_readable_catalog_below_an_unsupported_update() {
+    let (mut m, id) = setup(Mode::CurrentCatalog, None);
+    let hash = [7; 20];
+    let earlier = hex(&[8; 20]);
+    m.receive_record(&id, record([8; 20], 0), 0).unwrap();
+    m.suppress(&earlier).unwrap();
+    m.receive_record(&id, record(hash, 1), 1).unwrap();
+    let bad = signer()
+        .sign(
+            BencodedValue::bytestring(b"not pointer").unwrap(),
+            9,
+            vec![2],
+        )
+        .unwrap();
+    m.receive_record(&id, bad, 2).unwrap();
+    m.unfollow(&id).unwrap();
+    let mut m = PostManager::restore(&m.checkpoint().unwrap()).unwrap();
+    m.start(3);
+    assert!(acts(&mut m).is_empty());
+    m.follow(&format_magnet(&key()), Config::default(), 4)
+        .unwrap();
+    assert!(m.suppressed(&earlier));
+    let view = &m.views()[0];
+    assert_eq!(view.sequence.as_deref(), Some("9"));
+    assert_eq!(view.head.as_ref(), Some(&hex(&hash)));
+    assert_eq!(view.head_sequence.as_deref(), Some("1"));
+    let actions = acts(&mut m);
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a,Action::Stage{id,..} if id==&hex(&hash))));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a,Action::Stage{id,..} if id==&earlier)));
+    let mut checked = false;
+    for action in actions {
+        if let Action::RenewalLookup { work, .. } = action {
+            checked = true;
+            m.renewal_lookup_result(work, Ok(None), 5);
+        }
+    }
+    assert!(checked);
+    assert!(!acts(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::RenewalPut { .. })));
 }

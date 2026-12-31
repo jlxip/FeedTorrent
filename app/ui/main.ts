@@ -5,15 +5,16 @@ import { renderCapabilities } from './capabilities.js';
 import { SourcePreview } from './source-preview.js';
 import { isMagnetURL, magnetFromURL, navigateFromMagnet, dismissMagnetURL } from './magnet-url.js';
 import { UpdatesUI } from './updates.js';
-import { StorageUI } from './storage.js';
+import { initSettings } from './settings.js';
 import { setupActions } from './actions.js';
 import {
   initReaderSettings,
+  pendingImagePolicy,
   readerSettingsState,
-  readerSettingsRemoved,
+  removeReaderPost,
   flushReaderSettings,
-} from './reader.js';
-import { imageState } from './images.js';
+} from './reader-settings.js';
+import { imageState, refreshImages } from './images.js';
 import { CreationUI } from './creation.js';
 import { size } from './reader.js';
 import { OrganizationUI } from './organization.js';
@@ -21,14 +22,7 @@ import { LibraryUI } from './library.js';
 import { NewsUI } from './news.js';
 import { PublishingUI } from './publishing.js';
 import { PostsUI } from './posts.js';
-import type {
-  Snapshot,
-  Command,
-  InspectedSource,
-  Settings,
-  RemovalTarget,
-  RemovalPreview,
-} from './types.js';
+import type { Snapshot, Command, InspectedSource, RemovalTarget, RemovalPreview } from './types.js';
 const $ = <T extends Element = HTMLElement>(s: string) => document.querySelector<T>(s)!;
 const initial = await execute<Snapshot>({ kind: 'snapshot' })
   .catch(() => execute<Snapshot>({ kind: 'snapshot' }))
@@ -37,8 +31,7 @@ const initial = await execute<Snapshot>({ kind: 'snapshot' })
     (error) => ({ snapshot: null, error }),
   );
 let state: Snapshot | null = initial.snapshot,
-  connected = state !== null,
-  removing: string | null = null;
+  connected = state !== null;
 // Legacy bookmarks share the Library entry rather than adding a redirect to Back.
 function normalizeRoute() {
   if (history.state?.feedReader && !history.state?.postReader)
@@ -203,8 +196,47 @@ function notice(value: string) {
   if (content.textContent !== value) content.textContent = value;
   $('#notice').hidden = !value;
 }
+// A successful write can be followed by a failed read or an older notification.
+// Only Settings and the global image choice are confirmed by the short reply.
+type SettingsReceipt = Pick<Snapshot, 'snapshot_epoch' | 'settings'> & {
+  snapshot_serial: number;
+  automatic: boolean;
+};
+let receipt: SettingsReceipt | undefined;
+let automaticPaused = false;
+// A receipt can stop automatic loading. Only a full view contains the post-specific
+// permissions and the readers that can still use them.
+function updateImagePermissions() {
+  if (state?.image_preferences?.automatic && automaticPaused)
+    imageState(
+      { ...state, image_preferences: { ...state.image_preferences, automatic: false } },
+      pendingImagePolicy,
+    );
+  else imageState(state, pendingImagePolicy);
+}
 async function send(c: Command) {
   if (!connected) throw Error('Server disconnected. Restart FeedTorrent to reconnect.');
+  if (c.type === 'configure' || c.type === 'set_image_preferences') {
+    const { signal } = pageLifetime;
+    const saved = await execute<SettingsReceipt>({
+      kind: 'command',
+      command: { ...c, include_settings: true },
+    });
+    if (
+      !signal.aborted &&
+      state &&
+      saved?.settings &&
+      saved.snapshot_epoch === state.snapshot_epoch &&
+      saved.snapshot_serial > (receipt?.snapshot_serial ?? state.snapshot_serial ?? 0)
+    ) {
+      receipt = saved;
+      if (!saved.automatic) {
+        automaticPaused = true;
+        updateImagePermissions();
+      }
+    }
+    return saved;
+  }
   return execute({ kind: 'command', command: c });
 }
 let pageLifetime = new AbortController();
@@ -212,21 +244,32 @@ window.addEventListener('pagehide', () => pageLifetime.abort());
 window.addEventListener('pageshow', () => {
   if (pageLifetime.signal.aborted) pageLifetime = new AbortController();
 });
+let refreshWarning = '';
+function renderWarning() {
+  const warning = [state?.warning, refreshWarning].filter(Boolean).join(' · ');
+  const content = $('#network-warning > section');
+  if (content.textContent !== warning) content.textContent = warning;
+  $('#network-warning').hidden = !warning;
+}
+function refreshAfterWrite(signal = pageLifetime.signal) {
+  return signal.aborted ? Promise.resolve() : sync(signal, true);
+}
 async function command(c: Command) {
   const { signal } = pageLifetime;
   const result = await send(c);
-  if (!signal.aborted) {
-    try {
-      await sync(signal);
-    } catch (error) {
-      if (!signal.aborted) throw error;
-    }
-  }
+  await refreshAfterWrite(signal);
   return result;
 }
-let removalTarget: RemovalTarget | null = null,
-  removalPreview: RemovalPreview | null = null,
-  removalRequest = 0,
+type TorrentRemoval = Extract<RemovalTarget, { kind: 'torrent' | 'unpin' }>;
+type RemovalRequest = { target: TorrentRemoval; preview?: RemovalPreview };
+const removalDialog = $<HTMLDialogElement>('#remove-dialog');
+const removalSubmit = $<HTMLButtonElement>('#remove-form button[type=submit]');
+const deleteFiles = $<HTMLInputElement>('#delete-files');
+// Checks for different torrents can overlap as the user navigates.
+const unpinChecks = new Map<string, Extract<RemovalTarget, { kind: 'unpin' }>>();
+// Changing the checkbox replaces the request within the same dialog session.
+let removal: RemovalRequest | undefined;
+let removalSession = 0,
   removalBusy = false;
 function rootName(root: string) {
   const [kind, id] = root.split(':');
@@ -234,75 +277,108 @@ function rootName(root: string) {
     ? state?.publishing.posts.find((p) => p.id === id)?.title || 'Post'
     : state?.posts.find((p) => p.id === id)?.name || 'Post';
 }
-async function refreshRemoval() {
-  if (!removalTarget) return;
-  const request = ++removalRequest;
-  removalPreview = null;
-  const submit = $<HTMLButtonElement>('#remove-form button[type=submit]');
-  submit.disabled = true;
+function updateRemovalSubmit() {
+  removalSubmit.disabled = removalBusy || !removal?.preview || !connected;
+}
+async function refreshRemoval(target: TorrentRemoval) {
+  const request: RemovalRequest = { target };
+  removal = request;
+  updateRemovalSubmit();
   try {
-    const preview = (await send({
-      type: 'preview_removal',
-      target: removalTarget,
-    })) as RemovalPreview;
-    if (request !== removalRequest) return;
-    removalPreview = preview;
+    const preview = (await send({ type: 'preview_removal', target })) as RemovalPreview;
+    if (removal !== request) return;
+    request.preview = preview;
     const used = (preview.used_by || []).map(rootName);
     $('#remove-preview').textContent =
-      removalTarget.kind === 'unpin'
+      target.kind === 'unpin'
         ? `Unpin and delete ${preview.deleting.length} unreferenced torrents (${size(preview.bytes)}).`
-        : `${used.length ? 'Used by ' + used.join(', ') + '. This removes the downloaded copy for all of them. ' : ''}${removalTarget.kind === 'torrent' && removalTarget.delete_files ? 'Downloaded files will be deleted.' : 'Downloaded files will be kept.'}`;
+        : `${used.length ? 'Used by ' + used.join(', ') + '. This removes the downloaded copy for all of them. ' : ''}${target.delete_files ? 'Downloaded files will be deleted.' : 'Downloaded files will be kept.'}`;
   } catch (e) {
-    if (request === removalRequest) $('#remove-error').textContent = String(e);
+    if (removal === request) $('#remove-error').textContent = String(e);
   } finally {
-    if (request === removalRequest) submit.disabled = removalBusy || !removalPreview || !connected;
+    if (removal === request) updateRemovalSubmit();
   }
 }
-function showRemoval(id: string, target: RemovalTarget) {
-  removing = id;
-  removalTarget = target;
+function showRemoval(target: TorrentRemoval) {
+  const { id } = target;
+  ++removalSession;
   $('#remove-error').textContent = '';
   $('#remove-preview').textContent = 'Checking references…';
   $('#remove-name').textContent = state?.transfers.find((t) => t.id === id)?.name || id;
   $('#remove-title').textContent = target.kind === 'unpin' ? 'Unpin and delete?' : 'Remove torrent';
-  $('#remove-form button[type=submit]').textContent =
-    target.kind === 'unpin' ? 'Unpin and delete' : 'Remove';
-  $<HTMLInputElement>('#delete-files').checked = target.kind === 'torrent' && target.delete_files;
-  $('#delete-files').closest<HTMLElement>('.field')!.hidden = target.kind !== 'torrent';
-  $<HTMLDialogElement>('#remove-dialog').showModal();
+  removalSubmit.textContent = target.kind === 'unpin' ? 'Unpin and delete' : 'Remove';
+  deleteFiles.checked = target.kind === 'torrent' && target.delete_files;
+  deleteFiles.closest<HTMLElement>('.field')!.hidden = target.kind !== 'torrent';
+  removalDialog.showModal();
   $('#remove-dialog [data-close]').focus();
-  void refreshRemoval();
+  void refreshRemoval(target);
 }
 function removeTorrent(id: string) {
-  showRemoval(id, { kind: 'torrent', id, delete_files: false });
+  showRemoval({ kind: 'torrent', id, delete_files: false });
 }
-async function pinTorrent(id: string, pinned: boolean) {
+async function pinTorrent(id: string, pinned: boolean, current: () => boolean) {
   if (!connected) return;
+  const target = { kind: 'unpin', id } as const;
   try {
     if (pinned) {
       await command({ type: 'set_pin', id, pinned: true });
       return;
     }
-    const preview = (await send({
-      type: 'preview_removal',
-      target: { kind: 'unpin', id },
-    })) as RemovalPreview;
+    const { signal } = pageLifetime,
+      session = removalSession;
+    unpinChecks.set(id, target);
+    const preview = (await send({ type: 'preview_removal', target })) as RemovalPreview;
+    if (signal.aborted || unpinChecks.get(id) !== target) return;
     if (preview.deleting.length) {
-      showRemoval(id, { kind: 'unpin', id });
+      // Only a new confirmation needs the original visit. An unpin without
+      // deletions was already authorized by the click.
+      if (session !== removalSession || !current() || document.querySelector('dialog[open]'))
+        return;
+      showRemoval(target);
     } else await command({ type: 'set_pin', id, pinned: false, revision: preview.revision });
   } catch (e) {
     notice(String(e));
+  } finally {
+    if (unpinChecks.get(id) === target) unpinChecks.delete(id);
   }
 }
-$('#delete-files').addEventListener('change', () => {
-  if (removalTarget?.kind === 'torrent') {
-    removalTarget = {
-      ...removalTarget,
-      delete_files: $<HTMLInputElement>('#delete-files').checked,
-    };
-    void refreshRemoval();
-  }
+deleteFiles.addEventListener('change', () => {
+  if (removal?.target.kind === 'torrent')
+    void refreshRemoval({ ...removal.target, delete_files: deleteFiles.checked });
 });
+$('#remove-form').onsubmit = async (e) => {
+  e.preventDefault();
+  if (!removal?.preview || removalBusy || !connected) return;
+  const { target, preview } = removal,
+    id = target.id,
+    session = removalSession;
+  removalBusy = true;
+  updateRemovalSubmit();
+  try {
+    if (target.kind === 'unpin')
+      await command({ type: 'set_pin', id, pinned: false, revision: preview.revision });
+    else
+      await command({
+        type: 'remove',
+        id,
+        delete_files: target.delete_files,
+        revision: preview.revision,
+      });
+    if (session === removalSession) {
+      removalDialog.close();
+      removal = undefined;
+      notice('');
+    }
+    libraryUI.removed(id);
+  } catch (error) {
+    if (session !== removalSession || !removalDialog.open) return;
+    $('#remove-error').textContent = String(error);
+    if (removal && /References changed/.test(String(error))) await refreshRemoval(removal.target);
+  } finally {
+    removalBusy = false;
+    updateRemovalSubmit();
+  }
+};
 async function downloadContent(id: string, c: Command) {
   try {
     return await command(c);
@@ -316,7 +392,7 @@ const contentHost = {
   download: downloadContent,
   call: (c: Command, refresh = true) => (refresh ? command(c) : send(c)),
   remove: removeTorrent,
-  pin: (id: string, pinned: boolean) => pinTorrent(id, pinned),
+  pin: pinTorrent,
 };
 const libraryUI = new LibraryUI({ ...contentHost, action: (c) => void action(c) });
 function showLibrary(id?: string) {
@@ -341,9 +417,9 @@ const readingUI = new PostReading({
 });
 const publishingUI = new PublishingUI(
   (uri) => void openMagnetLink(uri),
-  async (data, id, post) => {
+  async (data, id, post, instance) => {
     try {
-      await command({ type: 'add_torrent', data, origin: { kind: 'own', id: post } });
+      await command({ type: 'add_torrent', data, origin: { kind: 'own', id: post, instance } });
     } catch (e) {
       await sync();
       if (!state?.transfers.some((t) => t.id === id)) throw e;
@@ -355,6 +431,8 @@ const publishingUI = new PublishingUI(
 );
 const organizationUI = new OrganizationUI(
   async (c) => {
+    // Even a dismissed post review supersedes a pending Unpin confirmation.
+    if (c.type === 'preview_removal') ++removalSession;
     try {
       return await command(c);
     } catch (error) {
@@ -362,23 +440,68 @@ const organizationUI = new OrganizationUI(
       throw error;
     }
   },
-  async (id, revision) => {
-    await publishingUI.removePost(id, () =>
-      command({ type: 'delete_post', post_kind: 'own', id, revision }),
-    );
-    await sync();
+  async (post_kind, id, revision, origin) => {
+    const { signal } = pageLifetime;
+    const remove = async () => {
+      const reply = await send({ type: 'delete_post', post_kind, id, revision, ...origin });
+      // A notification collected before deletion can still be on its way,
+      // including when both subsequent GETs fail.
+      if (signal.aborted) return;
+      deletedThrough = snapshotSequence;
+      if (
+        reply?.snapshot_serial !== undefined &&
+        (reply.snapshot_epoch !== deletion?.epoch ||
+          reply.snapshot_serial > (deletion?.serial ?? 0))
+      )
+        deletion = { epoch: reply.snapshot_epoch, serial: reply.snapshot_serial };
+    };
+    await removeReaderPost(id, post_kind, async () => {
+      const refreshed = () =>
+        appliedSequence > deletedThrough &&
+        !!(connected && state?.ready && !state.post_error && !state.publishing.error);
+      try {
+        if (post_kind === 'own') await publishingUI.removePost(id, remove);
+        else await remove();
+      } finally {
+        // A refresh error cannot undo a deletion already acknowledged.
+        for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+          try {
+            await sync(signal);
+          } catch (error) {
+            if (attempt === 1 && !signal.aborted && !refreshed()) notice(String(error));
+          }
+          if (refreshed()) break;
+        }
+      }
+      return refreshed();
+    });
   },
-  (id) => readerSettingsRemoved(id),
 );
+async function confirmSettings() {
+  const after = snapshotSequence;
+  await sync(pageLifetime.signal);
+  // A disconnect can discard the GET even if a notification has since
+  // reopened the connection. Only an applied read can resolve a lost reply.
+  return connected && !!state?.ready && lastRead > Math.max(after, disconnectedThrough);
+}
 initReaderSettings({
-  call: (c) => command(c),
+  send: async (c) => {
+    const reply = await send(c);
+    return {
+      after: snapshotSequence,
+      snapshot_epoch: reply?.snapshot_epoch,
+      snapshot_serial: reply?.snapshot_serial,
+    };
+  },
+  sync: confirmSettings,
   remove: (id, trigger) => organizationUI.openRemove('followed:' + id, trigger),
 });
 initPublisherDialog(
   async (command) => {
+    const { signal } = pageLifetime;
     await send(command);
     setPublisherView(command.key, null);
-    await sync();
+    await refreshAfterWrite(signal);
   },
   (key) => void openMagnetLink(profileMagnet(key)),
 );
@@ -526,29 +649,18 @@ function renderCleanup() {
     retry.disabled = !connected || retrying.has(job.id);
   }
 }
-function renderGateway() {
-  const gateway = state?.dht_gateway;
-  $('#dht-gateway-status').textContent =
-    gateway?.error || (gateway?.running ? `Listening on ${gateway.listen}` : 'Off');
-  $('#dht-gateway-status').classList.toggle('transfer-error', !!gateway?.error);
-  $('#dht-gateway-retry').hidden = !gateway?.error;
-  $<HTMLButtonElement>('#dht-gateway-retry').disabled = !connected;
-}
 function render() {
   if (state?.application_version)
     $('#application-version-header').textContent = `v${state.application_version}`;
   renderCapabilities(state?.capabilities);
-  storageUI.render(state, connected);
-  renderGateway();
-  imageState(state);
-  if (
-    $<HTMLDialogElement>('#settings-dialog').open &&
-    imageSettingsVersion === savedImageSettingsVersion
-  )
-    $<HTMLInputElement>('#external-images-automatic').checked =
-      !!state?.image_preferences?.automatic;
+  settingsUI.render(state, connected);
+  updateImagePermissions();
   const transfers = state?.transfers || [];
+  // The same pinned ID can reappear while its reader is hidden or reconnecting.
+  for (const id of unpinChecks.keys())
+    if (!connected || !transfers.some((t) => t.id === id && t.pinned)) unpinChecks.delete(id);
   libraryUI.render(state, connected);
+  updateRemovalSubmit();
   for (const b of document.querySelectorAll<HTMLButtonElement>(
     'body > header button:not(#sections-button)',
   ))
@@ -563,10 +675,7 @@ function render() {
       ? 'WebRTC'
       : `DHT · ${state.dht_nodes} nodes · Port ${state.listen_port || '…'}`
     : 'Connecting…';
-  const warning = state?.warning || '';
-  if ($('#network-warning > section').textContent !== warning)
-    $('#network-warning > section').textContent = warning;
-  $('#network-warning').hidden = !state?.warning;
+  renderWarning();
   updateOpenButtons();
   postUI.render(state, connected);
   readingUI.render(state, connected);
@@ -584,22 +693,90 @@ function render() {
   organizationUI.render(state, connected);
   renderCleanup();
   creationUI.render(state, connected);
-  readerSettingsState(state, connected);
+  readerSettingsState(state, connected, appliedSequence, lastRead);
+  refreshImages();
 }
 let snapshotSequence = 0,
-  appliedSequence = 0;
-function applySnapshot(snapshot: Snapshot | null, sequence = ++snapshotSequence) {
-  if (sequence < appliedSequence) return;
-  appliedSequence = sequence;
-  if (snapshot) state = snapshot;
+  appliedSequence = 0,
+  lastRead = 0,
+  disconnectedThrough = 0,
+  deletedThrough = 0;
+let deletion: { epoch?: string; serial: number } | undefined;
+// Serials order the observations at the source. Local sequence numbers still
+// identify reads requested after a specific write, and support older servers.
+function applySnapshot(snapshot: Snapshot | null, request?: number) {
+  const sequence = request ?? ++snapshotSequence;
+  const before =
+    (connected || snapshot?.snapshot_epoch !== undefined) &&
+    state?.snapshot_epoch === snapshot?.snapshot_epoch
+      ? state?.snapshot_serial
+      : undefined;
+  const serial = snapshot?.snapshot_serial;
+  const ordered = serial !== undefined && before !== undefined;
+  if (
+    deletion &&
+    snapshot?.snapshot_epoch === deletion.epoch &&
+    serial !== undefined &&
+    serial <= deletion.serial
+  )
+    return;
+  if (!ordered && sequence < appliedSequence) return;
+  if (request !== undefined) {
+    lastRead = Math.max(lastRead, request);
+    appliedSequence = Math.max(appliedSequence, request);
+  }
+  if (ordered && serial < before) {
+    // The displayed state is even newer than this GET. It can confirm the
+    // write without rolling back edits or rendering a stale subscription.
+    if (request !== undefined) readerSettingsState(state, connected, appliedSequence, lastRead);
+    return;
+  }
+  if (request === undefined) appliedSequence = sequence;
+  if (snapshot) {
+    state = snapshot;
+    if (
+      receipt &&
+      (snapshot.snapshot_epoch !== receipt.snapshot_epoch ||
+        (snapshot.snapshot_serial ?? 0) >= receipt.snapshot_serial)
+    )
+      receipt = undefined;
+    if (!receipt) {
+      automaticPaused = false;
+      refreshWarning = '';
+    }
+    // The first usable view may arrive by notification after both initial reads failed.
+    services().capabilities ??= snapshot.capabilities;
+  } else {
+    disconnectedThrough = sequence;
+    if (deletion?.epoch === undefined) deletion = undefined;
+  }
   connected = snapshot !== null;
   render();
 }
-async function sync(signal?: AbortSignal) {
-  // Order refreshes when requested, so a late reply cannot undo a live update.
+async function sync(signal?: AbortSignal, afterWrite = false): Promise<void> {
   const sequence = ++snapshotSequence;
-  const snapshot = await execute<Snapshot>({ kind: 'snapshot' }, signal);
-  if (!signal?.aborted) applySnapshot(snapshot, sequence);
+  const pending = receipt;
+  let snapshot: Snapshot;
+  try {
+    snapshot = await execute<Snapshot>({ kind: 'snapshot' }, signal);
+  } catch (error) {
+    if (!afterWrite) throw error;
+    if (
+      !signal?.aborted &&
+      sequence > disconnectedThrough &&
+      (sequence > appliedSequence || (pending && pending === receipt))
+    ) {
+      refreshWarning = 'Could not refresh the view. ' + String(error);
+      renderWarning();
+    }
+    return;
+  }
+  if (signal?.aborted || sequence <= disconnectedThrough) return;
+  if (sequence <= deletedThrough) {
+    if (sequence >= appliedSequence) return sync(signal, afterWrite);
+    return;
+  }
+  applySnapshot(snapshot, sequence);
 }
 let magnetRequest = 0;
 let linkedOpen: number | null = null;
@@ -666,12 +843,14 @@ $('#open-button').onclick = () => {
   showOpenDialog();
 };
 $('#magnet').oninput = () => {
+  ++magnetRequest;
   linkedOpen = null;
   $('#magnet-error').textContent = '';
   updateOpenButtons();
 };
 $('#choose-torrent').onclick = () => $<HTMLInputElement>('#torrent-file').click();
 $('#torrent-file').onchange = () => {
+  ++magnetRequest;
   const file = $<HTMLInputElement>('#torrent-file').files?.[0];
   $('#torrent-name').textContent = file?.name || 'No file selected';
   $('#open-torrent-error').textContent =
@@ -679,18 +858,26 @@ $('#torrent-file').onchange = () => {
   $('#torrent-file').setAttribute('aria-invalid', String(!!file && file.size > 8 * 1024 * 1024));
   updateOpenButtons();
 };
+function openSubmission() {
+  const request = magnetRequest,
+    { signal } = pageLifetime;
+  return () =>
+    !signal.aborted && request === magnetRequest && $<HTMLDialogElement>('#open-dialog').open;
+}
 $('#magnet-form').onsubmit = async (event) => {
   event.preventDefault();
   if (opening || $<HTMLButtonElement>('#magnet-form button[type=submit]').disabled) return;
+  const current = openSubmission();
   opening = true;
   updateOpenButtons();
   try {
     const uri = $<HTMLInputElement>('#magnet').value.trim();
     const link = linkedOpen;
     const source = (await send({ type: 'inspect_source', uri })) as InspectedSource;
+    if (!current()) return;
     if (link !== null) {
       const route = await refreshMagnetRoute(source);
-      if (link !== linkedOpen || !$<HTMLDialogElement>('#open-dialog').open) return;
+      if (!current()) return;
       if (route) {
         navigateFromMagnet(route);
         opened();
@@ -703,6 +890,7 @@ $('#magnet-form').onsubmit = async (event) => {
       opened();
     } else {
       await command({ type: 'add_magnet', uri });
+      if (!current()) return;
       if (isMagnetURL()) {
         navigateFromMagnet(`#/library/${source.id}`);
         opened();
@@ -712,6 +900,7 @@ $('#magnet-form').onsubmit = async (event) => {
       }
     }
   } catch (error) {
+    if (!current()) return;
     $('#magnet-error').textContent = String(error);
     if (/magnet|infohash/i.test(String(error))) $('#magnet').setAttribute('aria-invalid', 'true');
   } finally {
@@ -724,16 +913,18 @@ $('#torrent-form').onsubmit = async (event) => {
   const file = $<HTMLInputElement>('#torrent-file').files?.[0];
   if (opening || !file || $<HTMLButtonElement>('#torrent-form button[type=submit]').disabled)
     return;
+  const current = openSubmission();
   opening = true;
   updateOpenButtons();
   try {
-    await command({
-      type: 'add_torrent',
-      data: Array.from(new Uint8Array(await file.arrayBuffer())),
-    });
+    const data = await file.arrayBuffer();
+    if (!current()) return;
+    await command({ type: 'add_torrent', data: Array.from(new Uint8Array(data)) });
+    if (!current()) return;
     opened();
     showLibrary();
   } catch (error) {
+    if (!current()) return;
     $('#open-torrent-error').textContent = String(error);
     if (/torrent|metadata|bencode|decode/i.test(String(error)))
       $('#torrent-file').setAttribute('aria-invalid', 'true');
@@ -742,206 +933,17 @@ $('#torrent-form').onsubmit = async (event) => {
     updateOpenButtons();
   }
 };
-const storageUI = new StorageUI(send, sync, () => void saveSettings(false, true));
-let settingsSave: Promise<boolean> = Promise.resolve(true);
-let settingsEditVersion = 0;
-let imageSettingsVersion = 0,
-  savedImageSettingsVersion = 0;
-function settingsStatus(value: string) {
-  $('#settings-save-status').textContent = value;
-  $('#settings-save-status').hidden = !value;
-}
-function saveSettings(forceGateway = false, reviewMove = false): Promise<boolean> {
-  const folder = $<HTMLInputElement>('#download-dir');
-  const port = $<HTMLInputElement>('#peer-port');
-  const trackerField = $<HTMLTextAreaElement>('#webtorrent-trackers');
-  const stunField = $<HTMLInputElement>('#webtorrent-stun-server');
-  const trackers = [
-    ...new Set(
-      trackerField.value
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ];
-  const stun = stunField.value.trim();
-  const trackersValid =
-    trackers.length <= 32 &&
-    trackers.every((value) => {
-      try {
-        const u = new URL(value);
-        return (
-          value.length <= 2048 &&
-          (u.protocol === 'wss:' ||
-            (capabilities()?.gateway_client &&
-              u.protocol === 'ws:' &&
-              ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname))) &&
-          !!u.hostname &&
-          !u.username &&
-          !u.password &&
-          !u.hash &&
-          !/\s/.test(value)
-        );
-      } catch {
-        return false;
-      }
-    });
-  const stunValid =
-    !stun ||
-    (() => {
-      try {
-        const u = new URL('http://' + stun);
-        return (
-          stun.length <= 253 &&
-          !!u.hostname &&
-          !!stun.match(/:\d+$/) &&
-          Number(stun.match(/:(\d+)$/)![1]) > 0 &&
-          !u.username &&
-          !u.password &&
-          u.pathname === '/' &&
-          !u.search &&
-          !u.hash &&
-          !stun.includes('/') &&
-          !/\s/.test(stun)
-        );
-      } catch {
-        return false;
-      }
-    })();
-  trackerField.setAttribute('aria-invalid', String(!trackersValid));
-  stunField.setAttribute('aria-invalid', String(!stunValid));
-  $('#webtorrent-trackers-error').textContent = trackersValid
-    ? ''
-    : 'Enter up to 32 valid wss:// tracker URLs, one per line.';
-  $('#webtorrent-stun-server-error').textContent = stunValid
-    ? ''
-    : 'Enter a STUN server as host:port, or leave empty.';
-  if (!trackersValid || !stunValid) {
-    settingsStatus('');
-    return Promise.resolve(false);
-  }
-  const folderInvalid = !folder.value.trim();
-  const portInvalid = !port.value || !port.validity.valid;
-  folder.setAttribute('aria-invalid', String(folderInvalid));
-  port.setAttribute('aria-invalid', String(portInvalid));
-  if (folderInvalid || portInvalid) {
-    $('#settings-error').textContent = !folder.value.trim()
-      ? 'Torrent folder cannot be empty.'
-      : 'Enter a listening port between 0 and 65535.';
-    settingsStatus('');
-    return Promise.resolve(false);
-  }
-  const gatewayListen = $<HTMLInputElement>('#dht-gateway-listen');
-  const listen = gatewayListen.value.trim();
-  // URL checks IP syntax; the backend also validates the exact SocketAddr.
-  const gatewayValid = (() => {
-    try {
-      const u = new URL('http://' + listen),
-        m = listen.match(/:(\d+)$/);
-      const host = u.hostname;
-      const ip =
-        host.startsWith('[') ||
-        (/^\d+\.\d+\.\d+\.\d+$/.test(host) && host === listen.slice(0, listen.lastIndexOf(':')));
-      return (
-        ip &&
-        !!m &&
-        Number(m[1]) > 0 &&
-        Number(m[1]) <= 65535 &&
-        u.pathname === '/' &&
-        !u.search &&
-        !u.hash &&
-        !u.username &&
-        !u.password &&
-        !/\s/.test(listen)
-      );
-    } catch {
-      return false;
-    }
-  })();
-  gatewayListen.setAttribute('aria-invalid', String(!gatewayValid));
-  $('#dht-gateway-listen-error').textContent = gatewayValid
-    ? ''
-    : 'Enter an IP address and port between 1 and 65535.';
-  if (!gatewayValid) {
-    settingsStatus('');
-    return Promise.resolve(false);
-  }
-  const version = settingsEditVersion;
-  const automatic = $<HTMLInputElement>('#external-images-automatic').checked,
-    imageVersion = imageSettingsVersion;
-  const bridgeMode = $<HTMLSelectElement>('#dht-bridge').value;
-  const settings: Settings = {
-    ...(capabilities()?.gateway_server &&
-    (bridgeMode === 'read_only' || bridgeMode === 'read_write')
-      ? { dht_bridge: bridgeMode }
-      : {}),
-    ...(capabilities()?.gateway_client
-      ? {
-          browser_dht_mode:
-            $<HTMLSelectElement>('#browser-dht-mode').value === 'manual' ? 'manual' : 'automatic',
-          browser_gateways: $<HTMLTextAreaElement>('#browser-gateways')
-            .value.split(/\r?\n/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        }
-      : {}),
-    dht_gateway: {
-      enabled: $<HTMLInputElement>('#dht-gateway-enabled').checked,
-      listen,
-      allow_publish: $<HTMLInputElement>('#dht-gateway-publish').checked,
-    },
-    download_dir: folder.value,
-    peer_port: Number(port.value),
-    seed_by_default: $<HTMLInputElement>('#seed-by-default').checked,
-    webtorrent_trackers: trackers,
-    webtorrent_stun_server: stun,
-  };
-  // Serialize writes so a slower response cannot overwrite a newer edit.
-  settingsSave = settingsSave.then(async () => {
-    if (
-      !forceGateway &&
-      !reviewMove &&
-      JSON.stringify(settings) === JSON.stringify(state?.settings) &&
-      imageVersion <= savedImageSettingsVersion
-    )
-      return true;
-    if (version === settingsEditVersion) {
-      settingsStatus('Saving…');
-      $('#settings-error').textContent = '';
-    }
-    try {
-      const changedPort = settings.peer_port !== state?.settings.peer_port;
-      if (
-        capabilities()?.download_directory &&
-        (reviewMove || settings.download_dir !== state?.settings.download_dir)
-      ) {
-        if (!(await storageUI.configure(settings))) {
-          if (folder.value === settings.download_dir && state)
-            folder.value = state.settings.download_dir;
-          if (version === settingsEditVersion) settingsStatus('');
-          return false;
-        }
-        if (state) folder.value = state.settings.download_dir;
-      } else if (forceGateway || JSON.stringify(settings) !== JSON.stringify(state?.settings))
-        await command({ type: 'configure', settings });
-      if (imageVersion > savedImageSettingsVersion) {
-        if (automatic !== !!state?.image_preferences?.automatic)
-          await command({ type: 'set_image_preferences', update: { scope: 'global', automatic } });
-        savedImageSettingsVersion = imageVersion;
-      }
-      if (version === settingsEditVersion) settingsStatus('Saved');
-      if (changedPort) notice('Restart FeedTorrent to apply the listening port.');
-      return true;
-    } catch (error) {
-      if (version === settingsEditVersion) {
-        settingsStatus('');
-        $('#settings-error').textContent = String(error);
-      }
-      return false;
-    }
-  });
-  return settingsSave;
-}
+const settingsUI = initSettings({
+  confirmSettings,
+  accepted: () =>
+    receipt ??
+    (state && { settings: state.settings, automatic: !!state.image_preferences?.automatic }),
+  send,
+  command,
+  sync,
+  refreshAfterWrite,
+  notice,
+});
 async function flushDrafts() {
   await publishingUI.flushPending();
   await creationUI.flushPending();
@@ -949,121 +951,8 @@ async function flushDrafts() {
 const updatesUI = new UpdatesUI(async () => {
   await flushDrafts();
   await flushReaderSettings();
-  if ($<HTMLDialogElement>('#settings-dialog').open) {
-    if (!(await saveSettings())) throw Error('Fix Settings before updating.');
-  } else if (!(await settingsSave)) throw Error('Settings could not be saved.');
+  await settingsUI.flush();
 });
-async function closeSettings() {
-  if (await saveSettings()) $<HTMLDialogElement>('#settings-dialog').close();
-}
-$('#dht-gateway-retry').onclick = () => {
-  void saveSettings(true);
-};
-function renderDhtMode() {
-  $('#browser-gateway-field').hidden =
-    !capabilities()?.gateway_client || $<HTMLSelectElement>('#browser-dht-mode').value !== 'manual';
-}
-$<HTMLSelectElement>('#browser-dht-mode').addEventListener('change', renderDhtMode);
-$('#settings-open').onclick = () => {
-  if (!state) return;
-  $<HTMLTextAreaElement>('#browser-gateways').value = (state.settings.browser_gateways || []).join(
-    '\n',
-  );
-  $<HTMLSelectElement>('#browser-dht-mode').value = state.settings.browser_dht_mode ?? 'automatic';
-  renderDhtMode();
-  void services()
-    .storage()
-    .then((info) => {
-      if (info)
-        $('#browser-storage').textContent =
-          `Browser storage · ${Math.round((info.usage || 0) / 1024 / 1024)} MiB used · ${Math.round((info.quota || 0) / 1024 / 1024)} MiB quota`;
-    });
-  savedImageSettingsVersion = imageSettingsVersion;
-  $<HTMLSelectElement>('#dht-bridge').value = state.settings.dht_bridge ?? 'disabled';
-  const gateway = state.settings.dht_gateway || { enabled: false, listen: '127.0.0.1:8793' };
-  $<HTMLInputElement>('#dht-gateway-enabled').checked = gateway.enabled;
-  $<HTMLInputElement>('#dht-gateway-publish').checked = !!gateway.allow_publish;
-  $<HTMLInputElement>('#dht-gateway-listen').value = gateway.listen;
-  $('#dht-gateway-listen-error').textContent = '';
-  renderGateway();
-  $<HTMLInputElement>('#download-dir').value = state.settings.download_dir;
-  $<HTMLInputElement>('#peer-port').value = String(state.settings.peer_port);
-  $<HTMLInputElement>('#seed-by-default').checked = state.settings.seed_by_default;
-  $<HTMLTextAreaElement>('#webtorrent-trackers').value = (
-    state.settings.webtorrent_trackers || []
-  ).join('\n');
-  $<HTMLInputElement>('#webtorrent-stun-server').value =
-    state.settings.webtorrent_stun_server ?? '';
-  $('#webtorrent-trackers-error').textContent = '';
-  $('#webtorrent-stun-server-error').textContent = '';
-  $<HTMLInputElement>('#external-images-automatic').checked = !!state.image_preferences?.automatic;
-  $('#settings-error').textContent = '';
-  for (const input of document.querySelectorAll<
-    HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
-  >('#settings-form input, #settings-form select, #settings-form textarea'))
-    input.removeAttribute('aria-invalid');
-  settingsStatus('');
-  $<HTMLDialogElement>('#settings-dialog').showModal();
-  void storageUI.refresh();
-};
-for (const input of document.querySelectorAll<
-  HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
->('#settings-form input, #settings-form select, #settings-form textarea')) {
-  input.addEventListener('input', () => {
-    settingsEditVersion++;
-    if (input.id === 'external-images-automatic') ++imageSettingsVersion;
-    input.removeAttribute('aria-invalid');
-    const fieldError = document.getElementById(input.id + '-error');
-    if (fieldError) fieldError.textContent = '';
-    settingsStatus('');
-    $('#settings-error').textContent = '';
-  });
-  input.addEventListener('change', () => {
-    void saveSettings();
-  });
-}
-$('#settings-form').onsubmit = (event) => {
-  event.preventDefault();
-  void saveSettings();
-};
-$('#settings-form').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
-    event.preventDefault();
-    void saveSettings();
-  }
-});
-$('#remove-form').onsubmit = async (e) => {
-  e.preventDefault();
-  if (!removing || !removalTarget || !removalPreview || removalBusy || !connected) return;
-  const target = removalTarget,
-    id = removing;
-  removalBusy = true;
-  $<HTMLButtonElement>('#remove-form button[type=submit]').disabled = true;
-  try {
-    if (target.kind === 'unpin')
-      await command({ type: 'set_pin', id, pinned: false, revision: removalPreview.revision });
-    else if (target.kind === 'torrent')
-      await command({
-        type: 'remove',
-        id,
-        delete_files: target.delete_files,
-        revision: removalPreview.revision,
-      });
-    $<HTMLDialogElement>('#remove-dialog').close();
-    libraryUI.removed(id);
-    removing = null;
-    removalTarget = null;
-    removalPreview = null;
-    notice('');
-  } catch (error) {
-    $('#remove-error').textContent = String(error);
-    if (/References changed/.test(String(error))) await refreshRemoval();
-  } finally {
-    removalBusy = false;
-    $<HTMLButtonElement>('#remove-form button[type=submit]').disabled =
-      !removalPreview || !connected;
-  }
-};
 document.addEventListener(
   'invalid',
   (event) => {
@@ -1095,7 +984,7 @@ document.addEventListener(
   true,
 );
 function dismissDialog(dialog: HTMLDialogElement) {
-  if (dialog.id === 'settings-dialog') void closeSettings();
+  if (dialog.id === 'settings-dialog') void settingsUI.close();
   else {
     dialog.close();
     if (['open-dialog', 'post-dialog'].includes(dialog.id)) dismissMagnetURL();

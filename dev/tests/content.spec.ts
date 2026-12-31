@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import bencode from 'bencode';
 import { cleanup, startApp, temporary, wait } from './helpers.mjs';
@@ -46,6 +47,214 @@ async function preload(root: string, app, t) {
     return t0?.progress === 1 && t0.files.every((f) => f.ready);
   }, 'preloaded pieces verified');
 }
+
+test('an item and a history pointer to the same torrent remain distinct on reload', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const child = torrent('Old catalog', [{ path: ['a.txt'], data: Buffer.from('content') }], true);
+    const files = torrent('Files', [{ path: ['data.txt'], data: Buffer.from('data') }]),
+      other = Buffer.from(bencode.encode({ ...bencode.decode(files.bytes), comment: 'second' }));
+    const uri = 'magnet:?xt=urn:btih:' + child.id;
+    const parent = torrent(
+      'Current catalog',
+      [
+        { path: ['metadata', 'body.md'], data: Buffer.from('See below') },
+        { path: ['old.torrent'], data: child.bytes },
+        { path: ['a.torrent'], data: files.bytes },
+        { path: ['b.torrent'], data: other },
+      ],
+      true,
+      { prev: uri },
+    );
+    await preload(root, app, parent);
+    const preview = async (open: () => Promise<unknown>) => {
+      const response = page.waitForResponse((r) => {
+        if (!r.url().endsWith('/api/commands')) return false;
+        const c = r.request().postDataJSON();
+        return c.type === 'read_content' && c.parent === parent.id;
+      });
+      await open();
+      return (await response).json();
+    };
+    await page.goto(app.url + '/#/library/' + parent.id);
+    const row = page.getByRole('link', { name: 'Old catalog', exact: true });
+    await expect(
+      app.command({
+        type: 'read_content',
+        parent: parent.id,
+        id: files.id,
+        pointer: 'previous',
+        offset: 0,
+      }),
+    ).rejects.toThrow('not available from this catalog');
+    expect(await preview(() => row.click())).toMatchObject({
+      source_index: 1,
+      name: 'Old catalog',
+    });
+    expect(await preview(() => page.reload())).toMatchObject({
+      source_index: 1,
+      name: 'Old catalog',
+    });
+    await page.goBack();
+    await expect(row).toBeVisible();
+    await page.locator('#library-reader summary').click();
+    const previous = page.getByRole('link', { name: 'Previous version', exact: true });
+    expect(await preview(() => previous.click())).toMatchObject({ source_uri: uri });
+    expect(await preview(() => page.reload())).toMatchObject({ source_uri: uri });
+    const rows = page.getByRole('link', { name: 'Files', exact: true });
+    for (const [i, source] of [files.bytes, other].entries()) {
+      await page.goBack();
+      await expect(rows).toHaveCount(2);
+      const expected = { source_index: i + 2, source: Array.from(source) };
+      expect(await preview(() => rows.nth(i).click())).toMatchObject(expected);
+      expect(await preview(() => page.reload())).toMatchObject(expected);
+    }
+    expect((await app.api()).transfers).toHaveLength(1);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+for (const area of ['library', 'own', 'followed'])
+  test(
+    'Archive and Previous version keep separate magnets on reload in ' + area,
+    async ({ page }) => {
+      const root = await temporary();
+      let app;
+      try {
+        app = await startApp(join(root, 'app'));
+        const child = torrent(
+          'Ordinary asset',
+          [{ path: ['child.txt'], data: Buffer.from('content') }],
+          true,
+        );
+        const previous = 'magnet:?xt=urn:btih:' + child.id + '&dn=Previous',
+          archive = 'magnet:?xt=urn:btih:' + child.id + '&dn=Archive';
+        const parent = torrent(
+          'Catalog',
+          [
+            { path: ['metadata', 'body.md'], data: Buffer.from('Opening') },
+            { path: ['child.torrent'], data: child.bytes },
+          ],
+          true,
+          { 'archive next': archive, prev: previous },
+        );
+        await preload(root, app, parent);
+        let initial = app.url + '/#/library/' + parent.id;
+        if (area === 'followed') initial += '?post=' + 'ab'.repeat(20);
+        if (area === 'own') {
+          const password = 'reader test password';
+          await app.api('/api/publishing', {
+            action: 'create_key',
+            password,
+            confirmation: password,
+          });
+          const { id } = await app.api('/api/publishing', { action: 'create_post', title: 'Own' });
+          await app.api('/api/publishing', {
+            action: 'save_draft',
+            id,
+            revision: 1,
+            draft: {
+              root: 1,
+              pages: [
+                {
+                  id: 1,
+                  title: 'Own',
+                  body: '',
+                  entries: [
+                    { kind: 'torrent', name: 'page.torrent', data: Array.from(parent.bytes) },
+                  ],
+                },
+              ],
+            },
+          });
+          initial = app.url + '/#/own/' + id + '/read/1/torrent/' + parent.id;
+        }
+        const reader = page.locator(area === 'own' ? '#own-preview' : '#library-reader');
+        const openHistory = async () => {
+          await expect(reader.locator('.reader-body')).toContainText('Opening');
+          await expect(
+            reader.getByRole('link', { name: 'Ordinary asset', exact: true }),
+          ).toBeVisible();
+          await reader.locator('summary:visible').click();
+        };
+        const preview = async (navigate: () => Promise<unknown>) => {
+          const response = page.waitForResponse((response) => {
+            if (!response.url().endsWith('/api/commands')) return false;
+            const c = response.request().postDataJSON();
+            return c.type === 'read_content' && c.id === child.id;
+          });
+          await navigate();
+          return (await response).json();
+        };
+        await page.goto(initial);
+        await openHistory();
+        const history = (name: string) => reader.getByRole('link', { name, exact: true });
+        expect(await preview(() => history('Archive').click())).toMatchObject({
+          source_uri: archive,
+        });
+        expect(await preview(() => page.reload())).toMatchObject({ source_uri: archive });
+        if (area === 'followed') {
+          const sent = page.waitForRequest(
+            (r) => r.url().endsWith('/api/commands') && r.postDataJSON().type === 'add_magnet',
+          );
+          await page.route('**/api/commands', async (route) => {
+            const c = route.request().postDataJSON();
+            if (c.type !== 'add_magnet') return route.continue();
+            await route.fulfill({ status: 400, json: { error: 'No network in this test' } });
+          });
+          await page.locator('#torrent-toggle').click();
+          expect((await sent).postDataJSON()).toMatchObject({
+            uri: archive,
+            origin: { kind: 'catalog', parent: parent.id },
+          });
+        }
+        await page.goBack();
+        await openHistory();
+        expect(await preview(() => history('Previous version').click())).toMatchObject({
+          source_uri: previous,
+        });
+        expect(await preview(() => page.reload())).toMatchObject({ source_uri: previous });
+        expect((await app.api()).transfers).toHaveLength(1);
+      } finally {
+        await cleanup(root, app);
+      }
+    },
+  );
+
+test('registering a magnet preserves the kind established by the parent catalog', async () => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const files = [{ path: ['a.txt'], data: Buffer.from('test') }];
+    const catalog = torrent('Nested', files, true),
+      ordinary = torrent('Ordinary', files);
+    const parent = torrent(
+      'Parent',
+      [
+        { path: ['nested.torrent'], data: catalog.bytes },
+        { path: ['file.torrent'], data: ordinary.bytes },
+      ],
+      true,
+    );
+    await preload(root, app, parent);
+    for (const [id, kind] of [
+      [catalog.id, 'catalog'],
+      [ordinary.id, 'torrent'],
+    ]) {
+      await app.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + id });
+      const data = await app.command({ type: 'read_content', id, parent: parent.id, offset: 0 });
+      expect(data).toMatchObject({ kind, body_state: 'metadata' });
+    }
+  } finally {
+    await cleanup(root, app);
+  }
+});
 
 test('Library reads verified Markdown and ordinary files through the common view', async ({
   page,
@@ -108,13 +317,56 @@ test('Library reads verified Markdown and ordinary files through the common view
     await page.locator('body > header h1').click();
     await page.locator('#torrent-toggle').click();
     await expect(page.locator('#torrent-toggle')).toHaveAttribute('aria-label', 'Resume');
+    const path = join(root, 'app', 'downloads', withBody.id, withBody.name, 'metadata', 'body.md');
+    await rename(path, path + '.offline');
+    try {
+      const missing = await app.command({ type: 'read_content', id: withBody.id, offset: 0 });
+      expect(missing.body_state).toBe('error');
+      expect(missing.body_error).toBeTruthy();
+      expect(missing.body).toBeNull();
+      expect(missing).not.toHaveProperty('body_path');
+      expect(missing.files).toEqual(data.files);
+      await page.reload();
+      const remaining = page.locator('#library-reader .reader-row');
+      await expect(remaining).toBeVisible();
+      await expect(remaining).toContainText('notes.txt');
+      await expect(page.locator('#library-reader .reader-body')).toBeHidden();
+      const warning = page.locator('#library-reader .content-sharing .alert[role=status]');
+      await expect(warning).toBeVisible();
+      await expect(warning).toContainText(missing.body_error);
+    } finally {
+      await rename(path + '.offline', path);
+    }
     await page.reload();
     await expect(page.locator('#library-reader .reader-body')).toContainText('A verified page.');
     await expect(page.locator('#torrent-toggle')).toHaveAttribute('aria-label', 'Resume');
-    await page.locator('#library-back').click();
-    await page.locator('#library-open-' + plain.id).click();
-    await expect(page.locator('#library-reader .reader-body')).toBeHidden();
-    await expect(page.locator('#library-reader .reader-row')).toHaveCount(1);
+    const sent = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    await page.route('**/api/commands', async (route) => {
+      if (route.request().postDataJSON().type !== 'reveal') return route.continue();
+      sent.resolve();
+      await release.promise;
+      await route.fulfill({ status: 400, json: { error: 'Could not reveal notes' } });
+    });
+    const row = page.locator('#library-reader .reader-row'),
+      reveal = row.getByRole('button', { name: 'Show in Folder', exact: true });
+    const rejected = page.waitForResponse(
+      (response) => response.url().endsWith('/api/commands') && response.status() === 400,
+    );
+    try {
+      await reveal.click();
+      await sent.promise;
+      await page.locator('#library-back').click();
+      await page.locator('#library-open-' + plain.id).click();
+      await expect(page.locator('#library-reader .reader-body')).toBeHidden();
+      await expect(row).toHaveCount(1);
+      await expect(reveal).toBeEnabled();
+    } finally {
+      release.resolve();
+    }
+    await (await rejected).finished();
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+    await expect(page.locator('#torrent-error')).toBeHidden();
     for (const width of [1280, 320])
       for (const theme of ['light', 'dark'] as const) {
         await page.setViewportSize({ width, height: 740 });
@@ -130,8 +382,73 @@ test('Library reads verified Markdown and ordinary files through the common view
           animations: 'disabled',
         });
       }
+    await reveal.click();
+    await expect(page.locator('#torrent-error')).toContainText('Could not reveal notes');
     expect((await app.api()).transfers).toHaveLength(2);
     expect(errors).toEqual([]);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('Markdown rejects ambiguous catalog names even when only one match is on the page', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const first = torrent('First catalog', [{ path: ['a'], data: Buffer.from('one') }], true);
+    const second = torrent('Second catalog', [{ path: ['b'], data: Buffer.from('two') }], true);
+    const parent = torrent(
+      'Same names',
+      [
+        {
+          path: ['metadata', 'body.md'],
+          data: Buffer.from('[Inline](one.torrent) [Split](two.torrent) [Unique](unique.torrent)'),
+        },
+        { path: ['one.torrent'], data: first.bytes },
+        { path: ['one.torrent'], data: second.bytes },
+        { path: ['two.torrent'], data: first.bytes },
+        ...Array.from({ length: 97 }, (_, i) => ({
+          path: [`file-${i}.txt`],
+          data: Buffer.from('text'),
+        })),
+        { path: ['two.torrent'], data: second.bytes },
+        { path: ['unique.torrent'], data: second.bytes },
+      ],
+      true,
+    );
+    // libtorrent disambiguates the second file in each pair on disk.
+    await preload(root, app, {
+      ...parent,
+      files: parent.files.map((file, i) =>
+        i === 2 || i === 101
+          ? { ...file, path: [file.path[0].replace('.torrent', '.1.torrent')] }
+          : file,
+      ),
+    });
+    const url = app.url + '/#/library/' + parent.id;
+    const reader = page.locator('#library-reader');
+    const link = (name: string) => reader.getByRole('link', { name, exact: true });
+    for (const [label, path] of [
+      ['Inline', 'one.torrent'],
+      ['Split', 'two.torrent'],
+    ]) {
+      await assert.rejects(
+        app.command({ type: 'read_catalog_entry', id: parent.id, path }),
+        /Ambiguous catalog link/,
+      );
+      await page.goto(url);
+      await page.reload();
+      await link(label).click();
+      await expect(reader.getByRole('alert')).toContainText('Ambiguous catalog link', {
+        timeout: 3000,
+      });
+      await expect(page).toHaveURL(url);
+    }
+    await link('Unique').click();
+    await expect(page).toHaveURL(new RegExp(second.id));
   } finally {
     await cleanup(root, app);
   }
@@ -357,6 +674,16 @@ test('catalog History previews exact pointers and bodies distinguish pending and
       offset: 0,
     });
     expect(preview.source_uri).toBe(uri);
+    const command = { type: 'read_content', id: previous.id, parent: parent.id, offset: 0 };
+    await expect(app.command({ ...command, pointer: 'archive' })).rejects.toThrow(
+      'not available from this catalog',
+    );
+    await expect(app.command({ ...command, pointer: 'previous', index: 0 })).rejects.toThrow(
+      'Invalid catalog pointer',
+    );
+    await expect(app.command({ ...command, pointer: 'previous', parent: null })).rejects.toThrow(
+      'Invalid catalog pointer',
+    );
     expect((await app.api()).transfers).toHaveLength(1);
     await page.goto(app.url + '/#/library/' + parent.id);
     await page.locator('#library-reader summary').click();
@@ -631,6 +958,91 @@ test('private torrent information works directly and through a catalog reference
     await page.goto(app.url + '/#/library/' + parent.id);
     await control.hover();
     await expect(help).not.toContainText('Private torrent');
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('a saved link to a local followed version survives removal of its parent', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const local = torrent(
+      'Older post',
+      [{ path: ['metadata', 'body.md'], data: Buffer.from('Saved page') }],
+      true,
+    );
+    await preload(root, app, local);
+    const query = new URLSearchParams({
+      post: 'aa'.repeat(20),
+      pointer: 'archive',
+      parent: 'bb'.repeat(20),
+    });
+    const url = app.url + '/#/library/' + local.id + '?' + query;
+    const read = async (navigate: () => Promise<unknown>) => {
+      const response = page.waitForResponse(
+        (r) =>
+          r.url().endsWith('/api/commands') && r.request().postDataJSON().type === 'read_content',
+      );
+      await navigate();
+      const actual = await response;
+      const value = await actual.json();
+      expect(value.id).toBe(local.id);
+      expect(value.source_uri).toBeUndefined();
+      await expect(page.locator('#library-reader .reader-body')).toContainText('Saved page');
+    };
+    await read(() => page.goto(url));
+    await read(() => page.reload());
+    expect((await app.api()).transfers).toHaveLength(1);
+  } finally {
+    await cleanup(root, app);
+  }
+});
+
+test('an open history preview loses Download when another client removes the parent', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const id = 'bc'.repeat(20),
+      base = 'magnet:?xt=urn:btih:' + id;
+    const parent = torrent(
+      'Main',
+      [{ path: ['metadata', 'body.md'], data: Buffer.from('New page') }],
+      true,
+      { prev: base + '&dn=Prev', 'archive next': base + '&dn=Archive' },
+    );
+    await preload(root, app, parent);
+    await page.goto(app.url + '/#/library/' + parent.id + '?post=' + 'ab'.repeat(20));
+    await page.locator('#library-reader .reader-history:not([hidden]) summary').click();
+    await page.getByRole('link', { name: 'Archive', exact: true }).click();
+    const download = page.locator('#torrent-toggle');
+    await expect(download).toBeVisible();
+    await expect(download).toHaveAccessibleName('Download');
+    const again = page.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/commands') &&
+        r.request().postDataJSON().type === 'read_content' &&
+        r.request().postDataJSON().id === id &&
+        !r.ok(),
+    );
+    const { revision } = await app.command({
+      type: 'preview_removal',
+      target: { kind: 'unpin', id: parent.id },
+    });
+    await app.command({ type: 'set_pin', id: parent.id, pinned: false, revision });
+    await expect
+      .poll(async () => (await app!.api()).transfers.some((t: any) => t.id === parent.id))
+      .toBe(false);
+    const error = (await (await again).json()).error;
+    expect(error).toBeTruthy();
+    await expect(page.locator('#torrent-error')).toContainText(error);
+    await expect(download).toBeHidden();
   } finally {
     await cleanup(root, app);
   }

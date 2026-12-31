@@ -205,6 +205,18 @@ test('Publish navigation waits for queue acceptance and respects cancellation, f
     await expect(page.locator('#own-editor')).toBeVisible();
     await expect(page).toHaveURL(new RegExp('#/own/' + id + '$'));
     await page.locator('#own-publish').click();
+    await page.locator('#own-publish-password').fill('discarded');
+    // Reopen before the previous dialog's queued close event gets delivered.
+    await page.locator('#own-publish-dialog').evaluate(async (dialog: HTMLDialogElement) => {
+      const closed = new Promise<void>((done) =>
+        dialog.addEventListener('close', () => done(), { once: true }),
+      );
+      dialog.close();
+      document.querySelector<HTMLButtonElement>('#own-publish')!.click();
+      await closed;
+    });
+    await expect(page.locator('#own-publish-dialog')).toBeVisible();
+    await expect(page.locator('#own-publish-password')).toHaveValue('');
     await page.locator('#own-publish-password').fill(password);
     await page.locator('#own-publish-submit').click();
     await expect(page.locator('#own-publish-error')).toContainText('Queue unavailable');
@@ -242,6 +254,7 @@ test('Publish navigation waits for queue acceptance and respects cancellation, f
     await expect.poll(() => !!held).toBe(true);
     await page.locator('#own-publish-dialog [data-close]').click();
     await expect(page.locator('#own-publish-dialog')).toBeHidden();
+    await expect(page.locator('#own-publish-password')).toHaveValue('');
     await held.fulfill({ json: { operation: 732 } });
     held = null;
     await expect(page.locator('#own-publish-submit')).toBeEnabled();
@@ -279,6 +292,84 @@ test('Publish navigation waits for queue acceptance and respects cancellation, f
     await expect(page).toHaveURL(/#\/library$/);
   } finally {
     if (held) await held.abort();
+    await cleanup(root, app);
+  }
+});
+
+test('a failed save before Publish belongs to the original draft and can retry', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app: any;
+  const saving = Promise.withResolvers<void>(),
+    reject = Promise.withResolvers<void>(),
+    resume = Promise.withResolvers<void>();
+  try {
+    app = await startApp(join(root, 'app'));
+    const { id } = await post(app);
+    const other = await app.api('/api/publishing', { action: 'create_post', title: 'Other draft' });
+    const readDraft = async (id: string) =>
+      (await app.api('/api/publishing', { action: 'get_post', id })).draft;
+    const original = await readDraft(other.id);
+    // Deliver a snapshot between the URL change and the hashchange event.
+    await wait(async () => {
+      const { posts } = (await app.api()).publishing;
+      return [id, other.id].every((key) => posts.some((p) => p.id === key));
+    }, 'both drafts');
+    await page.addInitScript(() => {
+      (window as any).EventSource = class extends EventTarget {
+        constructor() {
+          super();
+          (window as any).stream = this;
+        }
+        close() {}
+      };
+    });
+    let attempts = 0;
+    await page.route('**/api/publishing', async (route) => {
+      const command = route.request().postDataJSON();
+      if (command.action === 'save_draft' && command.id === id) {
+        if (++attempts === 1) {
+          saving.resolve();
+          await reject.promise;
+          return route.fulfill({ status: 503, json: { error: 'Original draft unavailable' } });
+        }
+        await resume.promise;
+      }
+      await route.continue();
+    });
+    await page.goto(app.url + '/#/own/' + id);
+    await expect(page.locator('#own-body')).toHaveValue('Root page');
+    // Start Publish in the same task as the edit, before autosave can run.
+    await page.locator('#own-body').evaluate((body: HTMLTextAreaElement) => {
+      body.value = 'Retried edit';
+      body.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector<HTMLButtonElement>('#own-publish')!.click();
+    });
+    await saving.promise;
+    await page.evaluate(
+      ({ id, view }) => {
+        location.hash = '#/own/' + id;
+        (window as any).stream.dispatchEvent(
+          new MessageEvent('snapshot', { data: JSON.stringify(view) }),
+        );
+      },
+      { id: other.id, view: await app.api() },
+    );
+    await expect(page.locator('#own-title')).toHaveValue('Other draft');
+    await expect(page.locator('#own-error')).toBeHidden();
+    reject.resolve();
+    // Hold the retry so it cannot hide a misplaced error.
+    await expect.poll(() => attempts).toBe(2);
+    expect(await page.locator('#own-error').isVisible()).toBe(false);
+    await expect(page.locator('#own-publish-dialog')).toBeHidden();
+    resume.resolve();
+    await expect.poll(async () => (await readDraft(id)).pages[0].body).toBe('Retried edit');
+    expect(await readDraft(other.id)).toEqual(original);
+    await expect(page.locator('#own-error')).toBeHidden();
+  } finally {
+    reject.resolve();
+    resume.resolve();
     await cleanup(root, app);
   }
 });

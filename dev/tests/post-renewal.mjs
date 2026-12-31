@@ -77,6 +77,13 @@ try {
   await app.command({ type: 'pause', id: fx.head.id });
   await app.stop();
   clear();
+  // After restart the DHT can still list only the offline peers. Track
+  // this catalog on the new port before the independent reader looks it up.
+  const announced = new Set();
+  const observe = (peer, hash) => {
+    if (hash.toString('hex') === fx.head.id) announced.add(peer.port);
+  };
+  for (const node of fx.nodes) node.on('announce', observe);
   app = await startApp(join(root, 'follower'), args);
   await wait(
     () => restored(),
@@ -93,13 +100,14 @@ try {
     'restart uses only persisted public state; Archive/Pause and no Mirror/Pin do not inhibit DHT renewal or resume downloads',
   );
   await app.command({ type: 'resume', id: fx.head.id });
-  await wait(
-    async () =>
-      (await app.api()).transfers.find(
-        (t) => t.id === fx.head.id && t.progress === 1 && t.state !== 'Paused',
-      ),
-    'follower seeding',
-  );
+  await wait(async () => {
+    const { listen_port, transfers } = await app.api();
+    return (
+      announced.has(listen_port) &&
+      transfers.some((t) => t.id === fx.head.id && t.progress === 1 && t.state === 'Seeding')
+    );
+  }, 'follower seeding and announced on its current port');
+  for (const node of fx.nodes) node.off('announce', observe);
   reader = await reference({
     dht: { bootstrap: fx.nodes.map((n) => ({ host: '127.0.0.1', port: n.address().port })) },
   });

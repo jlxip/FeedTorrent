@@ -1,6 +1,8 @@
 export class Storage {
   constructor() {
-    this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    this.worker = new Worker(new URL(import.meta.storageWorker ?? './worker.js', import.meta.url), {
+      type: 'module',
+    });
     this.pending = new Map();
     this.next = 0;
     this.closed = false;
@@ -8,7 +10,11 @@ export class Storage {
       const p = this.pending.get(data.id);
       if (!p) return;
       this.pending.delete(data.id);
-      data.error ? p.reject(Error(data.error)) : p.resolve(data.value);
+      if (!data.error) return p.resolve(data.value);
+      const error = Error(data.error);
+      if (data.external) error.external = data.external;
+      if (data.settings_conflict) error.settings_conflict = data.settings_conflict;
+      p.reject(error);
     };
     this.worker.onerror = () => this.fail(Error('Browser storage worker failed'));
     this.worker.onmessageerror = () => this.fail(Error('Browser storage message failed'));
@@ -68,13 +74,13 @@ export class Storage {
   wasm(value) {
     return this.call({ op: 'wasm', value });
   }
-  close() {
+  close(drain) {
     if (this.closing) return this.closing;
     const failed = this.closed;
     this.closed = true;
     this.closing = (async () => {
       try {
-        if (!failed) await this.sendClose();
+        if (!failed) await this.sendClose(await drain?.());
       } finally {
         this.fail(Error('Browser storage is closed'));
         this.worker.terminate();
@@ -82,12 +88,12 @@ export class Storage {
     })();
     return this.closing;
   }
-  sendClose() {
+  sendClose(entries) {
     return new Promise((resolve, reject) => {
       const id = ++this.next;
       this.pending.set(id, { resolve, reject });
       try {
-        this.worker.postMessage({ id, value: { op: 'close' } });
+        this.worker.postMessage({ id, value: { op: 'close', entries } });
       } catch (error) {
         this.pending.delete(id);
         reject(error);

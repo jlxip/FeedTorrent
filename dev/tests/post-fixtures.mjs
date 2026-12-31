@@ -198,6 +198,20 @@ export async function postFixture(root) {
       postId,
       catalog,
       publish,
+      // One lost outgoing handshake can defer reconnection beyond the
+      // test deadline. Answer the follower's own announcement for this head.
+      offerHeadOnAnnounce(port) {
+        const stopOffering = () => {
+          for (const node of nodes) node.off('announce', offer);
+        };
+        const offer = (peer, hash) => {
+          if (peer.port !== port || Buffer.from(hash).toString('hex') !== head.id) return;
+          stopOffering();
+          head.torrent.addPeer(`127.0.0.1:${port}`);
+        };
+        for (const node of nodes) node.on('announce', offer);
+        return stopOffering;
+      },
       get contentRequests() {
         return contentRequests;
       },

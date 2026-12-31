@@ -10,15 +10,9 @@ const metadata = (name) =>
 function setup() {
   const events = [],
     transports = [];
-  const host = new WindowTorrentPort({ start() {}, close() {} }, () => {
+  const host = new WindowTorrentPort({ start() {}, close() {}, postMessage() {} }, () => {
     const id = transports.length,
       t = {
-        trackPublication() {},
-        replicas: {
-          close() {
-            events.push(['tracker-close', id]);
-          },
-        },
         async seedPrepared({ metadata: m }) {
           events.push(['seed', id]);
           return { infoHash: await metadataInfoHash(m) };
@@ -84,6 +78,146 @@ test('identical prepared seeds share a handle and candidate cancellation cannot 
   assert.equal(events.filter((e) => e[0] === 'close').length, 3);
 });
 
+test('a shared seed remains live while its previous owner closes during handover', async () => {
+  const { host, events, call } = setup(),
+    a = 'publication:1',
+    b = 'publication:2',
+    m = metadata('shared.bin'),
+    hash = await metadataInfoHash(m),
+    entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  await call(a, 'create', { root: 'ab'.repeat(20) });
+  await call(b, 'create', { root: 'cd'.repeat(20) });
+  await call(a, 'seed', { metadata: m });
+  host.sessions.get(b).referencePublication = async () => {
+    entered.resolve();
+    await resume.promise;
+  };
+  const tracker = host.sessions.get(a).replicas;
+  const pending = call(b, 'seed', { metadata: m });
+  await entered.promise;
+  await call(a, 'close');
+  resume.resolve();
+  await pending;
+  assert.deepEqual(events, [['seed', 0]]);
+  assert(tracker.closed);
+  assert(!host.sessions.get(b).replicas.closed);
+  await call(b, 'close');
+  assert.deepEqual(
+    events.filter(([op]) => op === 'release'),
+    [['release', 0, hash]],
+  );
+  await host.close();
+});
+
+test('simultaneous publications acquire a single seed and keep both owners', async (t) => {
+  const { host, events, call } = setup(),
+    a = 'publication:1',
+    b = 'publication:2',
+    m = metadata('shared.bin'),
+    hash = await metadataInfoHash(m);
+  await call(a, 'create', { root: 'ab'.repeat(20) });
+  await call(b, 'create', { root: 'cd'.repeat(20) });
+  // Complete both infohash lookups in the same turn, before either seed can finish.
+  t.mock.method(crypto.subtle, 'digest', async () => Buffer.from(hash, 'hex'));
+  await Promise.all([a, b].map((id) => call(id, 'seed', { metadata: m })));
+  assert.equal(events.filter(([op]) => op === 'seed').length, 1);
+  assert.deepEqual(host.publicationSeeds.get(hash).owners, new Set([a, b]));
+  await call(b, 'close');
+  assert(!events.some(([op]) => op === 'release'));
+  await call(a, 'close');
+  assert.equal(events.filter(([op]) => op === 'release').length, 1);
+  await host.close();
+});
+
+test('a failed last handover releases the retired transport without closing the candidate', async () => {
+  const { host, events, call } = setup(),
+    a = 'publication:1',
+    b = 'publication:2',
+    m = metadata('shared.bin'),
+    hash = await metadataInfoHash(m),
+    entered = Promise.withResolvers(),
+    resume = Promise.withResolvers();
+  await call(a, 'create', { root: 'ab'.repeat(20) });
+  await call(b, 'create', { root: 'cd'.repeat(20) });
+  await call(a, 'seed', { metadata: m });
+  host.sessions.get(b).referencePublication = async () => {
+    entered.resolve();
+    await resume.promise;
+    throw Error('reference rejected');
+  };
+  const failed = call(b, 'seed', { metadata: m });
+  await entered.promise;
+  await call(a, 'close');
+  resume.resolve();
+  await assert.rejects(failed, /reference rejected/);
+  assert(!host.publicationSeeds.has(hash));
+  assert.deepEqual(
+    events.filter(([op]) => op === 'release'),
+    [['release', 0, hash]],
+  );
+  assert.deepEqual(
+    events.filter(([op]) => op === 'close'),
+    [['close', 0]],
+  );
+  await call(b, 'seed', { metadata: m });
+  assert.deepEqual(host.publicationSeeds.get(hash).owners, new Set([b]));
+  await host.close();
+});
+
+test('a failed seed starter does not poison another publication of the same blob', async (t) => {
+  const { host, call } = setup(),
+    a = 'publication:1',
+    b = 'publication:2',
+    m = metadata('shared.bin'),
+    hash = await metadataInfoHash(m);
+  await call(a, 'create', { root: 'ab'.repeat(20) });
+  await call(b, 'create', { root: 'cd'.repeat(20) });
+  t.mock.method(crypto.subtle, 'digest', async () => Buffer.from(hash, 'hex'));
+  host.sessions.get(a).seedPrepared = async () => {
+    throw Error('seed failed');
+  };
+  await Promise.all([
+    assert.rejects(call(a, 'seed', { metadata: m }), /seed failed/),
+    call(b, 'seed', { metadata: m }),
+  ]);
+  assert.deepEqual(host.publicationSeeds.get(hash).owners, new Set([b]));
+  await host.close();
+});
+
+test('cancelling a waiting publisher leaves the seed starter running', async (t) => {
+  const { host, events, call } = setup(),
+    a = 'publication:1',
+    b = 'publication:2',
+    m = metadata('shared.bin'),
+    hash = await metadataInfoHash(m),
+    started = Promise.withResolvers(),
+    resume = Promise.withResolvers(),
+    controller = new AbortController();
+  await call(a, 'create', { root: 'ab'.repeat(20) });
+  await call(b, 'create', { root: 'cd'.repeat(20) });
+  host.sessions.get(a).seedPrepared = async () => {
+    started.resolve();
+    await resume.promise;
+    return { infoHash: hash };
+  };
+  const first = call(a, 'seed', { metadata: m });
+  await started.promise;
+  t.mock.method(crypto.subtle, 'digest', async () => Buffer.from(hash, 'hex'));
+  const waiting = host.execute('seed', { session: b, metadata: m }, controller.signal);
+  await new Promise(setImmediate);
+  controller.abort(Error('candidate stopped'));
+  await assert.rejects(waiting, /candidate stopped/);
+  await call(b, 'close');
+  resume.resolve();
+  await first;
+  assert.deepEqual(host.publicationSeeds.get(hash).owners, new Set([a]));
+  assert(!events.some(([op]) => op === 'release'));
+  await call(a, 'close');
+  assert.equal(events.filter(([op]) => op === 'release').length, 1);
+  await host.close();
+});
+
 test('a late reference after candidate closure cannot retain an orphaned seed owner', async () => {
   const { host, call } = setup(),
     m = metadata('arbitrary.bin'),
@@ -107,8 +241,7 @@ test('a late reference after candidate closure cannot retain an orphaned seed ow
 test('same immutable root retains live replica reports for the new owner', async () => {
   const root = 'ab'.repeat(20),
     messages = [],
-    transports = [],
-    closed = [];
+    transports = [];
   const host = new WindowTorrentPort(
     {
       start() {},
@@ -117,25 +250,15 @@ test('same immutable root retains live replica reports for the new owner', async
         messages.push(v);
       },
     },
-    (_sources, progress) => {
-      const id = transports.length,
-        t = {
-          progress,
-          trackPublication() {},
-          replicas: {
-            close() {
-              closed.push(id);
-            },
-          },
-          async seedPrepared({ metadata }) {
-            return { infoHash: await metadataInfoHash(metadata) };
-          },
-          async referencePublication() {},
-          async releaseSeed() {},
-          async close() {
-            this.replicas.close();
-          },
-        };
+    () => {
+      const t = {
+        async seedPrepared({ metadata }) {
+          return { infoHash: await metadataInfoHash(metadata) };
+        },
+        async referencePublication() {},
+        async releaseSeed() {},
+        async close() {},
+      };
       transports.push(t);
       return t;
     },
@@ -148,15 +271,17 @@ test('same immutable root retains live replica reports for the new owner', async
   await call('publication:2', 'create', { root });
   await call('publication:2', 'seed', { metadata: m });
   await call('publication:1', 'close');
-  assert(!closed.includes(0));
-  transports[0].progress({ replicas: { complete: 1 } });
+  const tracker = transports[0].replicas;
+  assert(!tracker.closed);
+  assert.equal(transports[1].replicas, tracker);
+  tracker.onChange({ complete: 1 });
   assert.deepEqual(messages.at(-1), {
     type: 'progress',
     session: 'publication:2',
     value: { replicas: { complete: 1 } },
   });
   await call('publication:2', 'close');
-  assert(closed.includes(0));
+  assert(tracker.closed);
   await host.close();
 });
 
@@ -174,8 +299,6 @@ test('a retained payload reports seeding failure to its new catalog owner', asyn
     (_sources, progress) => {
       const t = {
         progress,
-        trackPublication() {},
-        replicas: { close() {} },
         async seedPrepared({ metadata }) {
           return { infoHash: await metadataInfoHash(metadata) };
         },

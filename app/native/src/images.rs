@@ -26,12 +26,12 @@ pub(crate) fn draft_source(folder: &Path, draft: &Draft, page: u64, path: &str) 
 }
 impl Engine {
     pub(super) fn image_source(&self, id: &str, path: &str) -> Result<Value> {
-        let Some((_, name, length)) =
-            feedtorrent_core::images::torrent_source(&self.view.transfers, id, path)?
+        let Some((index, _, length)) =
+            feedtorrent_core::images::torrent_source(&self.view.transfers, id, path, &[])?
         else {
             return Ok(json!({"state":"pending"}));
         };
-        let resolved = self.verified_path(id, &name)?;
+        let resolved = self.verified_visible_path(id, index)?;
         let value = source(&resolved, length, None)?;
         let info = self.native.info_bytes(id)?;
         feedtorrent_core::images::verify_attachment(info.as_deref(), path, File::open(&resolved)?)?;
@@ -42,6 +42,7 @@ impl Engine {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImageQuery {
     context: String,
+    instance: Option<String>,
     id: String,
     path: String,
     #[serde(default)]
@@ -55,7 +56,9 @@ pub(crate) async fn resource(
 ) -> Response {
     let inspect = query.inspect;
     let resolved = match query.context.as_str() {
-        "torrent" if query.page.is_none() && query.revision.is_none() => {
+        "torrent"
+            if query.instance.is_none() && query.page.is_none() && query.revision.is_none() =>
+        {
             engine_call(
                 &app,
                 Command::ReadImage {
@@ -70,12 +73,15 @@ pub(crate) async fn resource(
                 return api_error(StatusCode::BAD_REQUEST, "Image context required");
             };
             app.publishing
-                .call(publishing::Command::ReadImage {
-                    id: query.id,
-                    page,
-                    revision,
-                    path: query.path,
-                })
+                .call_for(
+                    publishing::Command::ReadImage {
+                        id: query.id,
+                        page,
+                        revision,
+                        path: query.path,
+                    },
+                    query.instance,
+                )
                 .await
         }
         _ => return api_error(StatusCode::BAD_REQUEST, "Invalid image context"),

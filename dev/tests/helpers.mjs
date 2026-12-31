@@ -1,7 +1,7 @@
 import { runRoot, testedBinary } from './runtime.mjs';
 import { stopWindows } from './windows-stop.mjs';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
@@ -28,8 +28,10 @@ export async function wait(fn, label = 'condition', timeout = 60000) {
   throw Error('Timed out: ' + label);
 }
 export async function temporary() {
-  await mkdir(join(runRoot, 'data'), { recursive: true });
-  return mkdtemp(join(runRoot, 'data/native-'));
+  const data = join(runRoot, 'data');
+  await mkdir(data, { recursive: true });
+  // Source checks reject symlinks, including system aliases such as /tmp on macOS.
+  return mkdtemp(join(await realpath(data), 'native-'));
 }
 export async function startApp(root, extra = [], options = {}) {
   const binary = resolve(options.binary || testedBinary);
@@ -102,6 +104,7 @@ export async function startApp(root, extra = [], options = {}) {
           : options.env,
     },
   );
+  await once(child, 'spawn');
   let logs = '';
   child.stdout.on('data', (b) => {
     logs += b;
@@ -109,17 +112,30 @@ export async function startApp(root, extra = [], options = {}) {
   child.stderr.on('data', (b) => {
     logs += b;
   });
-  const url = await wait(
-    () => {
-      if (child.exitCode !== null || child.signalCode !== null)
-        throw Error(`App exited ${child.signalCode ?? child.exitCode}: ${logs}`);
-      return logs.match(/FeedTorrent (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
-    },
-    'app startup',
-    15000,
-  );
-  const r = await fetch(url + '/');
-  const cookie = r.headers.get('set-cookie').split(';')[0];
+  let url, cookie;
+  try {
+    url = await wait(
+      () => {
+        if (child.exitCode !== null || child.signalCode !== null)
+          throw Error(`App exited ${child.signalCode ?? child.exitCode}: ${logs}`);
+        return logs.match(/FeedTorrent (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+      },
+      'app startup',
+      15000,
+    );
+    const response = await fetch(url + '/');
+    cookie = response.headers.get('set-cookie')?.split(';')[0];
+    if (!cookie) throw Error('Missing app session cookie');
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        await stopApp(child, logs);
+      } catch (stop) {
+        throw new AggregateError([error, stop], error.message, { cause: error });
+      }
+    }
+    throw error;
+  }
   const api = async (path = '/api/snapshot', body) => {
     const response = await fetch(url + path, {
       method: body ? 'POST' : 'GET',

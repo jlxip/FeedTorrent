@@ -1,6 +1,6 @@
 import { migrateStorage } from './storage-state.js';
 import { Storage } from './rpc.js';
-import { Transfers } from './transfers.js';
+import { retentionRecords, Transfers } from './transfers.js';
 import { Restorations } from './restoration.js';
 import { Following } from './following.js';
 import { Network } from './network.js';
@@ -14,19 +14,56 @@ export class BrowserOwnerBusyError extends Error {
     super('FeedTorrent is already active in another tab. Close it and retry.');
   }
 }
+// Keep the submitted values through both queues, including removal targets
+// and upload manifests. Copy torrent bytes directly into their compact form.
+function queuedOperation(operation) {
+  if (operation.kind === 'command' && operation.command.type === 'add_torrent') {
+    const { data, ...command } = operation.command;
+    return {
+      kind: 'command',
+      command: { ...structuredClone(command), data: new Uint8Array(data) },
+    };
+  }
+  return structuredClone(operation);
+}
+
+class CommandQueue {
+  #settled = Promise.resolve();
+
+  run(work) {
+    const result = this.drain().then(work);
+    // Keep neither a large reply nor a rejection on the queue.
+    this.#settled = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  }
+
+  async drain() {
+    // Let the caller handle the previous result (including closing the app)
+    // before the next command checks whether it can start.
+    await this.#settled;
+  }
+}
+
 // This adapter owns browser I/O. All application state is an opaque Rust checkpoint.
 export class BrowserApp {
   constructor() {
     this.storage = new Storage();
     this.streams = new Set();
+    this.snapshotSerial = 0;
+    this.domainSerial = 0;
     this.imports = new Map();
     this.jobs = new Map();
     this.creating = new Map();
     this.generation = 0;
     this.closed = false;
+    // Commands can wait for the core, which can wait for storage. Background
+    // jobs can enter either inner queue. Never wait for the queue you're in.
+    this.commands = new CommandQueue();
+    this.coreCommands = new CommandQueue();
     this.saving = Promise.resolve();
-    this.commands = Promise.resolve();
-    this.coreCommands = Promise.resolve();
     this.lastWarning = '';
   }
   start({ deferBackground = false } = {}) {
@@ -73,6 +110,8 @@ export class BrowserApp {
       );
     await this.acquireOwner();
     if (this.closed) throw Error('FeedTorrent is closed');
+    // The epoch belongs to this serial counter. WebKit's time origin can drift.
+    this.snapshotEpoch = uuid();
     await this.storage.call({ op: 'init' });
     const saved = await this.storage.call({ op: 'load' });
     const compact =
@@ -94,15 +133,26 @@ export class BrowserApp {
       checkpoint: this.data.checkpoint,
       now: Math.floor(performance.now()),
     });
-    const transfers = Object.values(this.data.transfers).map(({ id, kind }) => ({ id, kind }));
     const loaded = await this.storage.wasm({
       op: 'app_load',
+      domain: true,
       checkpoint: this.data.application || null,
       legacy: saved?.version === 1 ? saved : null,
-      transfers,
+      transfers: retentionRecords(this.data.transfers),
       now: Date.now(),
       elapsed: Math.floor(performance.now()),
     });
+    this.compactReconciliation = loaded.compact_reconciliation;
+    // A reader opening the same catalog can clear its suppression later.
+    // Preserve pauses from checkpoints predating the transfer marker.
+    let marked = false;
+    for (const id of loaded.suppressed) {
+      const record = this.data.transfers[id];
+      if (!record.active && !record.user_paused) {
+        record.user_paused = true;
+        marked = true;
+      }
+    }
     const dirty = !this.data.checkpoint || (await this.storage.wasm({ op: 'dirty' }));
     const checkpoint = dirty ? await this.storage.wasm({ op: 'checkpoint' }) : this.data.checkpoint;
     const next = {
@@ -116,6 +166,7 @@ export class BrowserApp {
       initial_post: this.data.initial_post || null,
     };
     if (
+      marked ||
       compact ||
       saved?.version !== 4 ||
       !saved.storage_namespace ||
@@ -125,23 +176,33 @@ export class BrowserApp {
     )
       await this.storage.call({ op: 'save', state: next });
     this.data = next;
-    await this.refreshDomain();
+    this.domain = loaded.domain;
     this.network = new Network(this.storage, () => this.domain.settings);
     this.verification = new PublicationVerification(this);
     this.reading = new PostReading(this.storage, this.network, () => this.domain.settings);
     this.previews = new SourcePreviews(this.storage, () => this.domain.settings, this.reading);
-    this.transfers = new Transfers(
-      this.storage,
-      this.data.transfers,
-      () => this.domain.settings,
-      () => this.save(),
-      (catalogDone) => this.transferChanged(catalogDone),
-      this.data.retained,
-      (options) => this.reserveSource(options),
-      (id) => this.reading.metainfo(id),
-    );
+    this.transfers = new Transfers({
+      storage: this.storage,
+      records: this.data.transfers,
+      retained: this.data.retained,
+      settings: () => this.domain.settings,
+      save: () => this.save(),
+      // A verified recovery can replace a paused transfer that was removed.
+      // Let the post index this catalog without granting Download once.
+      saveSelection: (record) =>
+        this.updateTransfer(
+          record,
+          { payload_enabled: true },
+          record.permission === 'recovery' && record.meta?.catalog ? 'resume_metadata' : undefined,
+        ),
+      changed: (catalogDone) => this.transferChanged(catalogDone),
+      claim: (options, addition) => this.reserveSource(options, addition),
+      beforeRescan: () => this.coreCommands.drain(),
+      metadata: (id) => this.reading.metainfo(id),
+    });
     this.following = new Following(this);
     this.restorations = new Restorations(this);
+    await this.verification.flushObservations();
     await this.pruneSources();
     this.transfers.restore();
     if (!deferBackground) this.startBackground();
@@ -171,48 +232,81 @@ export class BrowserApp {
       ? Object.values(this.data.transfers).map((r) => this.transfers.view(r))
       : [];
   }
-  async refreshDomain() {
-    this.domain = await this.storage.wasm({ op: 'app_view', transfers: this.transferViews() });
-    return this.domain;
+  reconciliationTransfers() {
+    // Older workers require full views even for the retention graph.
+    if (!this.compactReconciliation || !this.transfers) return this.transferViews();
+    return retentionRecords(this.data.transfers, this.transfers.live);
   }
   serializeCore(work) {
-    const result = this.coreCommands.catch(() => {}).then(work);
-    this.coreCommands = result.then(
-      () => {},
-      () => {},
-    );
-    return result;
+    return this.coreCommands.run(work);
   }
-  async persistCandidate(candidate, accept) {
-    let committed;
-    this.saving = this.saving
-      .catch(() => {})
-      .then(async () => {
-        const previous = accept ? structuredClone(this.data.publication_checks) : null;
-        accept?.();
-        try {
-          await this.storage.call({
-            op: 'save',
-            state: { ...this.data, application: candidate.checkpoint },
-          });
-        } catch (error) {
-          if (previous) this.data.publication_checks = previous;
-          throw error;
-        }
-        this.data.application = candidate.checkpoint;
-        committed = await this.storage.wasm({ op: 'app_commit', token: candidate.token });
-      });
+  async writeApplication(application, { accept, addition, unfollow }) {
+    if (unfollow) {
+      // A detached post can have no files and thus no remaining cleanup job.
+      // Its subscription must disappear in the same IndexedDB transaction.
+      const checkpoint = await this.following.call({ op: 'unfollow_checkpoint', id: unfollow });
+      if (checkpoint) {
+        await this.writeState({ application, checkpoint });
+        await this.following.call({ op: 'unfollow', id: unfollow });
+        return;
+      }
+    }
+    if (addition) {
+      const transfer = this.transfers.prepareAddition(addition);
+      transfer.state.application = application;
+      return this.writeTransfer(transfer.id, transfer.reactivate && 'resume_metadata', transfer);
+    }
+    const rollback = accept?.();
     try {
-      await this.saving;
+      await this.writeState({ application });
     } catch (error) {
-      await this.storage.wasm({ op: 'app_rollback', token: candidate.token });
-      this.warning(error);
+      rollback?.();
       throw error;
     }
-    await this.refreshDomain();
+  }
+  // A read can recover a lost commit reply. Order both kinds of updates
+  // when queued on the Worker so a late reply cannot undo a newer one.
+  installDomain(domain, serial) {
+    if (serial > this.domainSerial) {
+      this.domainSerial = serial;
+      this.domain = domain;
+    }
+  }
+  async persistCandidate({ token, checkpoint: application, unfollow }, options = {}) {
+    let committed;
+    try {
+      committed = await this.queueSave(async () => {
+        const write =
+          !options.onlyIfChanged || !this.data.checkpoint || application !== this.data.application;
+        if (write) {
+          // Until both replies arrive, IndexedDB may be ahead of the live domain.
+          this.unconfirmedApplication ??= this.data.application;
+          await this.writeApplication(application, { ...options, unfollow });
+          this.data.application = application;
+        }
+        const serial = ++this.snapshotSerial;
+        const reply = await this.storage.wasm({ op: 'app_commit', token, domain: true });
+        this.installDomain(reply.domain, serial);
+        if (write) this.unconfirmedApplication = undefined;
+        return reply;
+      });
+    } catch (error) {
+      // A failed Worker cannot roll back. Preserve the error that closed it.
+      if (!this.storage.closed) await this.storage.wasm({ op: 'app_rollback', token });
+      throw error;
+    }
+    // A subscription or a verification can supersede an operation without
+    // an explicit Cancel command. Only stop a worker after the write commits.
+    for (const [id, job] of this.jobs) {
+      const post = this.domain.publishing.posts.find((p) => p.id === id);
+      if (!post?.active && post?.operation !== job.operation) {
+        job.controller.abort();
+        if (job.unsaved) this.jobs.delete(id);
+      }
+    }
     return committed.effects;
   }
-  async transition(request, { accept, ...extra } = {}) {
+  async transition(request, { accept, onlyIfChanged, ...extra } = {}) {
     const previous = this.domain?.settings;
     const candidate = await this.storage.wasm({
       op: 'app_prepare',
@@ -222,40 +316,59 @@ export class BrowserApp {
       running: [...this.jobs.keys()],
       creating: this.creating.size,
     });
-    if (candidate.read_only) return candidate.reply;
-    const effects = await this.persistCandidate(candidate, accept);
+    if (candidate.read_only) return { reply: candidate.reply, committed: false };
+    const effects = await this.persistCandidate(candidate, { accept, onlyIfChanged });
     for (const effect of effects) {
       switch (effect.type) {
         case 'create_torrent': {
           const d = effect.draft,
-            task = { operation: d.operation, canceled: false };
+            task = { operation: d.operation, controller: new AbortController() };
           this.creating.set(d.id, task);
           task.promise = this.createTorrent(d, task);
           break;
         }
-        case 'cancel_creation': {
-          const task = this.creating.get(effect.id);
-          if (task) task.canceled = true;
+        case 'cancel_publication': {
+          this.verification.interrupt(effect.id);
           break;
         }
-        case 'unfollow': {
-          const state = await this.storage.wasm({ op: 'state' });
-          if (state.posts.some((p) => p.id === effect.id))
-            await this.following.call({ op: 'unfollow', id: effect.id });
-          await this.following.flush();
+        case 'cancel_creation': {
+          const task = this.creating.get(effect.id);
+          const error = 'Creation canceled; draft preserved';
+          if (task) task.controller.abort(Error(error));
+          // The worker can be gone if it could not save its final error.
+          else await this.failCreation(effect, error);
           break;
         }
         case 'configure':
-          this.network.configure(previous);
+          if (this.network.configure(previous))
+            await this.following.call({ op: 'cancel_renewals' });
           await this.transfers.configure(previous);
           break;
       }
     }
     this.changed();
-    return candidate.reply;
+    return { reply: candidate.reply, committed: true };
   }
-  core(request, extra) {
-    return this.serializeCore(() => this.transition(request, extra));
+  async core(request, extra) {
+    const { reply } = await this.serializeCore(() => this.transition(request, extra));
+    return reply;
+  }
+  renewalBlocked(id) {
+    const post = this.domain.publishing.posts.find((p) => p.id === id);
+    const outcome = this.jobs.get(id)?.result;
+    return (
+      this.closed ||
+      outcome?.external ||
+      outcome?.receipt ||
+      this.verification.pending(id, post?.operation)
+    );
+  }
+  // Check unsaved author results after earlier commands settle. WASM
+  // checks both committed records at the point of admission.
+  currentRenewal({ post: id, work }) {
+    return this.serializeCore(
+      () => !this.renewalBlocked(id) && this.following.currentWork('current_renewal', work),
+    );
   }
   reconcile() {
     return this.serializeCore(async () => {
@@ -267,7 +380,7 @@ export class BrowserApp {
       await this.following.flush();
       const candidate = await this.storage.wasm({
         op: 'app_reconcile',
-        transfers: this.transferViews(),
+        transfers: this.reconciliationTransfers(),
         now: Date.now(),
         skip_unchanged: true,
       });
@@ -275,7 +388,7 @@ export class BrowserApp {
       await this.persistCandidate(candidate);
     });
   }
-  async reserveSource(options) {
+  async reserveSource(options, addition) {
     let catalog_reference = false,
       catalog_available = false;
     if (options.origin?.kind === 'catalog') {
@@ -289,20 +402,78 @@ export class BrowserApp {
       catalog_available = !!this.data.transfers[options.origin.parent];
     }
     return this.serializeCore(async () => {
+      // A pause, Remove, unfollow or newer head can supersede a stage while parsing metadata.
+      if (addition?.stage && !(await this.following.currentStage(addition.stage))) return false;
+      addition?.signal?.throwIfAborted();
+      const current = this.data.transfers[options.id];
+      // Creating a torrent can wait on another owner's download. Reuse
+      // its handle without claiming a personal Pin before creation finishes.
+      if (current && addition && !addition.pinned && !options.owner && !options.origin) {
+        // Supply missing metadata without changing an existing approval.
+        const { metainfo } = addition.source;
+        if (metainfo && !current.metainfo && !this.transfers.live.has(options.id))
+          await this.updateTransfer(current, { metainfo });
+        return true;
+      }
       const candidate = await this.storage.wasm({
         op: 'app_source_prepare',
         ...options,
+        // A duplicate or a claim on an existing transfer cannot cancel a Remove.
+        new_transfer: !!addition && !current,
         catalog_reference,
         catalog_available,
       });
-      await this.persistCandidate(candidate);
+      await this.persistCandidate(candidate, { addition });
+      return true;
     });
   }
-  async scanCatalogs() {
+  async catalogScan() {
     // A deletion preview must see embedded references from verified paused catalogs.
     await this.transfers.verifyPaused();
-    const { edges } = await this.resources({ type: 'retention' });
-    await this.core({ kind: 'catalog_edges', edges });
+    const transfers = this.transferViews();
+    const checked = new Map(
+      transfers.map((view) => {
+        const record = this.data.transfers[view.id];
+        return [record, { metainfo: record.metainfo, view }];
+      }),
+    );
+    // A transfer can arrive or finish checking while the worker is reading
+    // other files. Leave deletion to the next tick if the scan missed it.
+    const current = () =>
+      Object.values(this.data.transfers).every((record) => {
+        const prior = checked.get(record);
+        if (!prior || prior.metainfo !== record.metainfo) return false;
+        const view = this.transfers.view(record);
+        return (
+          view.state === prior.view.state &&
+          view.verification_pending === prior.view.verification_pending &&
+          view.error === prior.view.error &&
+          view.files.length === prior.view.files.length &&
+          view.files.every((file, i) => file.ready === prior.view.files[i].ready)
+        );
+      });
+    const { edges, unavailable } = await this.resources({ type: 'retention' }, transfers);
+    return { edges, unavailable, current };
+  }
+  async scanCatalogs(target) {
+    const { edges, unavailable } = await this.catalogScan();
+    await this.core({ kind: 'catalog_edges', edges, unavailable, target });
+  }
+  async discardSources(candidates) {
+    if (this.storage.closed) return;
+    const keep = new Set(this.domain.sources);
+    const names = candidates.filter((name) => name && !keep.has(name));
+    if (!names.length) return;
+    try {
+      // After a lost reply only the previous confirmed checkpoint proves
+      // these names are unused. Otherwise leave them for startup to resolve.
+      const prior = this.unconfirmedApplication;
+      if (prior !== undefined && (await this.storage.call({ op: 'load' }))?.application !== prior)
+        return;
+      await this.storage.call({ op: 'discard_sources', names });
+    } catch (error) {
+      this.warning(error);
+    }
   }
   async pruneSources() {
     const keep = new Set(this.domain.sources);
@@ -310,12 +481,75 @@ export class BrowserApp {
       for (const source of task.sources) if (source) keep.add(source);
     await this.storage.call({ op: 'prune_sources', keep: [...keep] });
   }
-  async save() {
-    this.saving = this.saving
-      .catch(() => {})
-      .then(() => this.storage.call({ op: 'save', state: this.data }));
+  async commitPause(record) {
+    record.active = false;
+    // A reader may retry metadata while the user still wants this transfer
+    // paused. Its suppression alone cannot identify a pause inherited from v1.
+    record.user_paused = true;
+    await this.following.call({ op: 'suppress', id: record.id });
+    const checkpoint = await this.nextCheckpoint();
+    const paused = { ...record };
+    await this.writeState({ checkpoint });
+    return paused;
+  }
+  async writeTransfer(id, decision, transfer) {
+    const state = transfer?.state ?? {};
+    // The post permission, transfer and any new retention claim must survive
+    // restart together. Only expose the new record after IndexedDB accepts it.
+    if (decision)
+      state.checkpoint = await this.following.call({
+        op: 'resume_checkpoint',
+        id,
+        approve: decision === 'approve',
+      });
+    // A repeat can unblock a post without changing the saved permission.
+    if (transfer || state.checkpoint !== this.data.checkpoint) await this.writeState(state);
+    transfer?.install();
+    if (decision) await this.following.call({ op: decision, id });
+  }
+  updateTransfer(record, changes, decision) {
+    return this.queueSave(() => {
+      const { id } = record;
+      if (this.transfers.record(id) !== record) throw Error('Transfer replaced');
+      if (!changes) return this.writeTransfer(id, decision);
+      if (!record.active && !changes.active) throw Error('Torrent is paused or stopped');
+      const transfers = { ...this.data.transfers, [id]: { ...record, ...changes } };
+      return this.writeTransfer(id, decision, {
+        state: { transfers },
+        install: () => Object.assign(record, changes),
+      });
+    });
+  }
+  async writeState(changes) {
+    const state = { ...this.data, ...changes };
+    if (!state.checkpoint) state.checkpoint = await this.following.call({ op: 'checkpoint' });
+    await this.storage.call({ op: 'save', state });
+    this.data.checkpoint = state.checkpoint;
+  }
+  nextCheckpoint() {
+    // Until the write succeeds even an unrelated settings save must retry
+    // this checkpoint.
+    this.data.checkpoint = null;
+    return this.following.call({ op: 'checkpoint' });
+  }
+  async writeFollowing({ onlyIfChanged = false } = {}) {
+    const saved = this.data.checkpoint;
+    const checkpoint = await this.nextCheckpoint();
+    if (onlyIfChanged && checkpoint === saved) {
+      this.data.checkpoint = saved;
+      return;
+    }
+    await this.writeState({ checkpoint });
+  }
+  save() {
+    return this.queueSave(() => this.writeState());
+  }
+  // Serialize checkpoint reads with their writes so a concurrent flush can
+  // never publish an older permission alongside newer transfer flags.
+  async queueSave(write) {
+    this.saving = this.saving.catch(() => {}).then(write);
     try {
-      await this.saving;
+      return await this.saving;
     } catch (error) {
       this.warning(error);
       throw error;
@@ -376,13 +610,24 @@ export class BrowserApp {
       if (this.catalogPending) void this.tick();
     }
   }
+  snapshotStamp() {
+    return {
+      snapshot_epoch: this.snapshotEpoch,
+      snapshot_serial: ++this.snapshotSerial,
+    };
+  }
   async snapshot() {
     await this.following.refreshAuthorizations();
-    const posts = await this.storage.wasm({ op: 'state' }),
-      domain = await this.refreshDomain();
+    const observation = this.snapshotStamp();
+    const { domain, ...posts } = await this.storage.wasm({
+      op: 'app_snapshot',
+      transfers: this.transferViews(),
+    });
+    this.installDomain(domain, observation.snapshot_serial);
     return {
       ...posts,
       ...domain,
+      ...observation,
       publishing: {
         ...domain.publishing,
         posts: domain.publishing.posts.map((post) => this.publicationStatus(post)),
@@ -398,12 +643,17 @@ export class BrowserApp {
       post_time_ms: Math.floor(performance.now()),
     };
   }
-  async resources(query) {
-    const data = {},
-      transfers = this.transferViews();
+  async resources({ post_only, ...query }, transfers = this.transferViews()) {
+    const data = {};
     let candidate;
     for (;;) {
-      const result = await this.storage.wasm({ op: 'app_query', query, data, transfers });
+      const result = await this.storage.wasm({
+        op: 'app_query',
+        query,
+        data,
+        transfers,
+        post_only,
+      });
       if (!result.needs.length) return result.value;
       for (const need of result.needs) {
         const key = need.kind === 'metainfo' ? `meta/${need.id}` : `file/${need.id}/${need.index}`;
@@ -442,25 +692,42 @@ export class BrowserApp {
     if (operation.kind === 'command' && operation.command.type === 'recover_profile') {
       return this.recoverProfile(signal);
     }
+    operation = queuedOperation(operation);
     const work = async () => {
       if (this.closed) throw Error('FeedTorrent is closed');
       switch (operation.kind) {
         case 'snapshot':
           return this.snapshot();
-        case 'command':
-          return this.command(operation.command);
+        case 'command': {
+          const c = operation.command;
+          const result = await this.command(c);
+          if (
+            c.include_settings &&
+            (c.type === 'configure' || c.type === 'set_image_preferences')
+          ) {
+            return {
+              ...result,
+              ...this.snapshotStamp(),
+              settings: this.domain.settings,
+              automatic: this.domain.image_preferences.automatic,
+            };
+          }
+          return result;
+        }
         case 'publishing':
           return this.publishing(operation.command);
         case 'creation':
           return this.creation(operation.command);
-        case 'import_start': {
-          const { kind, ...manifest } = operation;
-          return this.fileImport([], { method: 'POST', manifest });
-        }
+        case 'import_start':
+          return this.startImport(operation);
         case 'import_commit':
-          return this.fileImport([operation.id, 'commit'], { method: 'POST' });
-        case 'import_cancel':
-          return this.fileImport([operation.id], { method: 'DELETE' });
+          return this.commitImport(operation.id);
+        case 'import_cancel': {
+          const task = this.importTask(operation.id);
+          this.imports.delete(operation.id);
+          await this.discardSources(task.sources);
+          return { ok: true };
+        }
         case 'backup_prepare': {
           const archive = await this.storage.wasm({ op: 'app_backup', full: operation.full });
           this.exports ||= new Map();
@@ -476,17 +743,37 @@ export class BrowserApp {
           throw Error('Unsupported application operation');
       }
     };
-    const result = this.commands.catch(() => {}).then(work);
-    this.commands = result.then(
-      () => {},
-      () => {},
-    );
-    return result;
+    if (operation.kind === 'command' && operation.command.type === 'pause' && this.transfers)
+      return this.transfers.whilePausing(operation.command.id, () => this.commands.run(work));
+    return this.commands.run(work);
   }
   async upload(id, index, file, signal, progress) {
     if (this.closed) throw Error('FeedTorrent is closed');
     if (signal.aborted) throw signal.reason;
-    await this.fileImport([id, String(index)], { method: 'PUT', body: file, signal });
+    const task = this.importTask(id);
+    if (
+      !Number.isInteger(index) ||
+      !task.files[index] ||
+      !(file instanceof Blob) ||
+      file.size !== task.files[index].size
+    )
+      throw Error('Import size mismatch');
+    const source = 'sources/' + uuid();
+    try {
+      await this.storage.call({ op: 'source', name: source, file, signal });
+      // Serialize only the handoff. A commit can be saving the previous
+      // contents of this slot while the new file is still being copied.
+      await this.commands.run(async () => {
+        if (signal.aborted) throw signal.reason;
+        if (this.imports.get(id) !== task) throw Error('Import unavailable');
+        const prior = task.sources[index];
+        task.sources[index] = source;
+        if (prior) await this.discardSources([prior]);
+      });
+    } catch (error) {
+      await this.discardSources([source]);
+      throw error;
+    }
     progress(file.size);
   }
   async resource(resource) {
@@ -518,75 +805,105 @@ export class BrowserApp {
   async asset(resource) {
     return URL.createObjectURL(await this.resource(resource));
   }
+  // A Library refresh can itself require another transaction. Keep the
+  // committed command's reply, including the revision for the next edit.
+  // The next tick retries reconciliation before starting more work.
+  async reconcileAfterCommit() {
+    try {
+      await this.reconcile();
+      return true;
+    } catch (error) {
+      this.warning(error);
+      return false;
+    }
+  }
+  async updateSubscription(decision) {
+    const id = await this.following.decide(decision);
+    await this.reconcileAfterCommit();
+    await this.following.pump();
+    return id ? { id } : { ok: true };
+  }
   async command(c) {
     const f = this.following;
     switch (c.type) {
-      case 'take_initial_post': {
-        const id = this.data.initial_post || null;
-        if (!id) return { id: null };
-        const state = await f.call({ op: 'state' });
-        this.data.initial_post = null;
-        try {
-          await this.save();
-        } catch (error) {
-          this.data.initial_post = id;
-          throw error;
-        }
-        return { id: state.posts.some((p) => p.id === id) ? id : null };
-      }
+      case 'take_initial_post':
+        return this.queueSave(async () => {
+          const id = this.data.initial_post;
+          if (!id) return { id: null };
+          const state = await f.call({ op: 'state' });
+          // A concurrent save must never see a take that may still fail.
+          await this.writeState({ initial_post: null });
+          this.data.initial_post = null;
+          return { id: state.posts.some((p) => p.id === id) ? id : null };
+        });
       case 'prepare_post_edit': {
         const source = await this.storage.wasm({ op: 'app_edit_source', id: c.id });
         const result = await this.core({
           kind: 'publishing',
           command: { action: 'prepare_edit', ...source },
         });
-        await this.reconcile();
-        this.restorations.pump();
+        if (await this.reconcileAfterCommit()) this.restorations.pump();
         return result;
       }
       case 'inspect_source':
         return this.storage.wasm({ op: 'inspect', uri: c.uri });
       case 'add_magnet':
         return { id: (await this.transfers.add(c.uri, { origin: c.origin })).id };
-      case 'add_torrent':
-        return { id: (await this.transfers.add(new Uint8Array(c.data), { origin: c.origin })).id };
+      case 'add_torrent': {
+        const bytes = c.data instanceof Uint8Array ? c.data : new Uint8Array(c.data);
+        return { id: (await this.transfers.add(bytes, { origin: c.origin })).id };
+      }
       case 'pause':
-        await f.call({ op: 'suppress', id: c.id });
-        await this.transfers.pause(c.id);
+        await this.transfers.pause(c.id, (record) =>
+          this.queueSave(() => this.commitPause(record)),
+        );
         break;
       case 'resume':
-      case 'approve_transfer':
-        await f.call({ op: 'approve', id: c.id });
-        await this.transfers.resume(c.id);
+      case 'approve_transfer': {
+        const record = this.transfers.record(c.id);
+        if (c.type === 'resume' && !this.transfers.canResume(c.id))
+          throw Error('Download requires approval; use Download once');
+        if (c.type === 'approve_transfer' && !record.metainfo)
+          throw Error('Waiting for torrent metadata');
+        // Resuming an unresolved magnet or a recovery only resumes metadata.
+        // Leave the post limit and the recovery's own validation in force.
+        const approve =
+          c.type === 'approve_transfer' ||
+          record.permission === 'explicit' ||
+          record.payload_enabled;
+        await this.transfers.resume(c.id, approve, (changes) =>
+          this.updateTransfer(record, changes, approve ? 'approve' : 'resume_metadata'),
+        );
         break;
+      }
       case 'follow_post': {
         const source = await this.storage.wasm({ op: 'inspect', uri: c.uri });
         if (source.kind !== 'post') throw Error('Invalid post magnet');
-        const id = await f.call({
+        return this.updateSubscription({
           op: 'follow',
           uri: source.magnet,
           config: c.config,
           record: this.reading.record(source.magnet),
         });
-        await f.flush();
-        await this.reconcile();
-        await f.pump();
-        return { id };
       }
       case 'configure_post':
-        await f.call({ op: 'configure', id: c.id, config: c.config });
-        break;
+        return this.updateSubscription({
+          op: 'configure',
+          id: c.id,
+          config: c.config,
+          subscription: c.subscription,
+          expected: c.expected,
+        });
       case 'unfollow_post':
-        await f.call({ op: 'unfollow', id: c.id });
-        break;
+        throw Error('Reload FeedTorrent and use Delete post with a deletion preview');
       case 'refresh_post':
         await f.call({ op: 'refresh', id: c.id });
+        await f.flush();
         break;
       case 'open_catalog':
-        await f.call({ op: 'open_catalog', post: c.post, id: c.id });
-        break;
+        return this.updateSubscription({ op: 'open_catalog', post: c.post, id: c.id });
       case 'download_entry': {
-        const id = await f.call({
+        const id = await f.decide({
           op: 'download',
           post: c.post,
           catalog: c.catalog,
@@ -620,12 +937,13 @@ export class BrowserApp {
         return targets;
       }
       case 'read_catalog_body':
-        return { body: (await this.resources({ type: 'body', id: c.catalog })).body };
+        return { body: (await this.resources({ type: 'body', post: c.post, id: c.catalog })).body };
       case 'read_content':
         return this.resources({
           type: 'content',
           id: c.id,
           index: c.index,
+          pointer: c.pointer,
           offset: c.offset || 0,
           parent: c.parent || null,
         });
@@ -636,8 +954,14 @@ export class BrowserApp {
       case 'news_page':
         return f.call({ op: 'news', offset: c.offset, anchor: c.anchor, hide_read: c.hide_read });
       case 'mark_catalog_read':
-        await f.call({ op: 'mark_read', post: c.post, catalog: c.catalog, sequence: c.sequence });
-        await f.flush();
+        await f.decide({
+          op: 'mark_read',
+          post: c.post,
+          catalog: c.catalog,
+          sequence: c.sequence,
+          through: c.through,
+          wall: Date.now(),
+        });
         return { ok: true };
       case 'read_peers': {
         const torrent = this.transfers.live.get(c.id);
@@ -674,7 +998,10 @@ export class BrowserApp {
       case 'set_publisher_name':
         return this.core({ kind: 'set_publisher_name', key: c.key, name: c.name });
       case 'set_image_preferences':
-        return this.core({ kind: 'preferences', update: c.update });
+        return this.core(
+          { kind: 'preferences', update: c.update },
+          { subscription: c.subscription, expected: c.expected, owned: c.expected?.owned },
+        );
       case 'organize_post':
         return this.core({
           kind: 'organize',
@@ -686,9 +1013,10 @@ export class BrowserApp {
         });
       case 'preview_removal':
         await this.reconcile();
-        await this.scanCatalogs();
+        await this.scanCatalogs(c.target);
         return this.storage.wasm({
           op: 'app_preview_removal',
+          subscription: c.subscription,
           target: c.target,
           transfers: this.transferViews(),
         });
@@ -696,8 +1024,14 @@ export class BrowserApp {
         await this.core({ kind: 'cleanup_error', job: c.id, error: '' });
         await this.collect();
         return { ok: true };
-      case 'delete_post':
-        return this.beginRemoval({ kind: 'post', post_kind: c.post_kind, id: c.id }, c.revision);
+      case 'delete_post': {
+        const removal = await this.beginRemoval(
+          { kind: 'post', post_kind: c.post_kind, id: c.id },
+          c.revision,
+          c.subscription,
+        );
+        return { ...removal, ...this.snapshotStamp() };
+      }
       case 'set_pin':
         if (c.pinned) return this.core({ kind: 'pin', id: c.id });
         return this.beginRemoval({ kind: 'unpin', id: c.id }, c.revision);
@@ -710,8 +1044,7 @@ export class BrowserApp {
         throw Error('Unsupported browser command: ' + c.type);
     }
     await f.pump();
-    await this.save();
-    await this.reconcile();
+    await this.reconcileAfterCommit();
     return { ok: true };
   }
   publicationStatus(post) {
@@ -719,35 +1052,32 @@ export class BrowserApp {
     return verification ? { ...post, verification } : post;
   }
   async publishing(command) {
+    if (command.action === 'publish' || command.action === 'set_active')
+      await this.verification.flushObservations();
     switch (command.action) {
+      case 'remove_post':
+        throw Error('Reload FeedTorrent and use Delete post with a deletion preview');
+      case 'create_from_draft':
+        throw Error('Use Bind post with a saved draft');
       case 'get_post':
         return this.publicationStatus(
-          (await this.resources({ type: 'own_post', id: command.id })).post,
+          (await this.resources({ type: 'own_post', id: command.id, post_only: true })).post,
         );
       case 'inspect_entry': {
-        const { draft } = await this.storage.wasm({
-          op: 'app_draft',
-          owner_kind: 'own',
+        // Preserve the distinction between an omitted digest and a nonmatching
+        // value across JSON, which turns non-finite numbers into null.
+        // Rust strings cannot contain lone surrogates.
+        const key = (v) => (typeof v === 'string' && !/[\uD800-\uDFFF]/u.test(v) ? v : '');
+        return this.storage.call({
+          op: 'inspect_entry',
           id: command.id,
+          page: typeof command.page === 'number' ? command.page : null,
+          infohash: key(command.infohash),
+          sha256: command.sha256 == null ? undefined : key(command.sha256),
         });
-        const entry = draft.pages
-          .find((p) => p.id === command.page)
-          ?.entries.find(
-            (e) =>
-              e.kind === 'stored_torrent' &&
-              e.data.infohash === command.infohash &&
-              (!command.sha256 || e.data.sha256 === command.sha256),
-          );
-        if (!entry) throw Error('Torrent reference unavailable');
-        const data = await this.storage.wasm({ op: 'read_metainfo', reference: entry.data });
-        return { ...(await this.storage.wasm({ op: 'preview_content', data })), source: data };
       }
-      default: {
-        const result = await this.core({ kind: 'publishing', command });
-        await this.reconcile();
-        void this.pumpPublications().catch((error) => this.warning(error));
-        return result;
-      }
+      default:
+        return this.authorCommand({ kind: 'publishing', command });
     }
   }
   async recoverProfile(signal) {
@@ -770,27 +1100,39 @@ export class BrowserApp {
     this.restorations.pump();
     return result;
   }
-  async creation(command) {
-    const result = await this.core({ kind: 'creation', command });
-    if (command.action === 'list' || command.action === 'get_draft') return result;
-    await this.reconcile();
-    void this.pumpPublications().catch((error) => this.warning(error));
-    return result;
+  creation(command) {
+    return this.authorCommand({ kind: 'creation', command });
+  }
+  async authorCommand(request) {
+    // A creation cancellation can deliver its signal without a new checkpoint.
+    const onlyIfChanged = request.kind === 'creation' && request.command.action === 'cancel';
+    const { reply, committed } = await this.serializeCore(() =>
+      this.transition(request, { onlyIfChanged }),
+    );
+    // WASM distinguishes previews and reads from edits. Reconciliation
+    // needs its own turn on the core queue after an edit.
+    if (committed && (await this.reconcileAfterCommit()))
+      void this.pumpPublications().catch((error) => this.warning(error));
+    return reply;
   }
   async pumpPublications() {
     if (this.pumping || this.closed) return;
     this.pumping = true;
     try {
+      await this.verification.flushObservations();
+      // Retry the local commit only. A receipt or a conflicting observation
+      // must survive a temporary storage failure without another network PUT.
+      for (const [id, job] of this.jobs) {
+        if (job.unsaved) job.promise = this.runPublication(id, job);
+      }
       for (;;) {
         const ready = await this.core({ kind: 'event', event: { type: 'start_publication' } });
         if (!ready) break;
         const operation = Number(ready.operation),
           id = ready.id;
-        const job = this.publish(id, operation).finally(() => {
-          this.jobs.delete(id);
-          this.changed();
-        });
+        const job = { operation, controller: new AbortController() };
         this.jobs.set(id, job);
+        job.promise = this.runPublication(id, job);
       }
     } finally {
       this.pumping = false;
@@ -799,25 +1141,59 @@ export class BrowserApp {
   async publicationEvent(type, id, operation, fields = {}) {
     return this.core({ kind: 'event', event: { type, id, operation, ...fields } });
   }
-  async publish(id, operation) {
-    let external = null;
+  async checkPublication(value, signal) {
+    try {
+      return await this.storage.wasm(value);
+    } catch (error) {
+      if (value.remote && (this.closed || signal?.aborted) && !error.external)
+        error.external = value.remote;
+      throw error;
+    }
+  }
+  async publish(id, operation, signal) {
     try {
       if (this.closed) return;
-      let job = await this.storage.wasm({ op: 'app_job', id, operation, remote: null });
-      const url = new URL(job.magnet),
+      const request = { op: 'app_job', id, operation };
+      const checkJob = (remote) =>
+        this.checkPublication({ ...request, remote, projection: 'check' }, signal);
+      const { magnet, signed } = await this.storage.wasm({
+        ...request,
+        remote: null,
+        projection: 'identity',
+      });
+      const saved = this.verification.savedReceipt(id, operation, signed);
+      if (saved) return { receipt: saved };
+      const url = new URL(magnet),
         key = url.searchParams.get('xs').slice('urn:btpk:'.length),
         salt = url.searchParams.get('s') || '';
-      const remote = await this.network.lookup({ key, salt, magnet: job.magnet });
-      external = remote;
-      job = await this.storage.wasm({ op: 'app_job', id, operation, remote });
-      if (this.closed) return;
+      const identity = { key, salt, magnet, publication: true };
+      const remote = await this.verification.lookup(id, identity, signal);
+      if (this.closed) return remote && { external: remote, transient: true };
+      const job = await this.checkPublication({ ...request, remote }, signal);
+      // A newer signature of the same catalog is returned on success.
+      // Let the final Worker write keep it even if Preparing cannot start.
+      if (this.closed) return job.observation && { external: job.observation, transient: true };
       let record = job.signed;
+      let recoveryError;
       if (!record) {
+        // Preserve the verified observation even if this first save fails.
+        if (job.observation) {
+          try {
+            await this.publicationEvent('phase', id, operation, {
+              phase: 'Preparing',
+              observation: job.observation,
+            });
+          } catch (error) {
+            throw Object.assign(error, { external: job.observation });
+          }
+        }
         await this.storage.wasm({ op: 'app_unlock', id, operation });
-        await this.publicationEvent('phase', id, operation, { phase: 'Preparing' });
+        if (!job.observation)
+          await this.publicationEvent('phase', id, operation, { phase: 'Preparing' });
         const previous = (await this.resources({ type: 'own_previous', id })).previous;
         const built = await this.storage.wasm({
           op: 'build',
+          page_refs: true,
           draft: job.draft,
           magnet: job.magnet,
           previous,
@@ -827,9 +1203,22 @@ export class BrowserApp {
         if (this.closed) return;
         await this.publicationEvent('phase', id, operation, { phase: 'Checking catalogs' });
         for (const pack of [...built.linked, ...built.catalogs]) {
-          await this.storage.wasm({ op: 'app_job', id, operation, remote });
-          await this.transfers.seed(pack, 'own:' + id, operation);
+          await checkJob(remote);
+          await this.transfers.seed(pack, 'own:' + id, operation, signal);
         }
+        const { pages } = built;
+        for (const page of built.reused) {
+          const ref = job.previous_refs[page];
+          if (!ref) throw Error('Built catalog reference missing');
+          pages[page] = ref;
+        }
+        // Seeding has verified the new packages, but the root may also
+        // refer to unchanged child catalogs from a previous edition.
+        await this.transfers.checkCatalogs(
+          new Set(Object.values(pages).map((page) => page.hash)),
+          signal,
+          { seeded: new Set(built.catalogs.map((pack) => pack.id)) },
+        );
         // Same native ordering: verify/seed, sign, durably store the immutable record, then PUT.
         record = await this.storage.wasm({
           op: 'app_sign',
@@ -838,182 +1227,280 @@ export class BrowserApp {
           hash: built.root,
           sequence: job.sequence,
         });
-        const pages = {};
-        for (const [page, p] of Object.entries(built.previous)) {
-          const hash =
-            built.catalogs.find((c) => String(c.page) === page)?.id ||
-            job.previous_refs[page]?.hash;
-          if (!hash) throw Error('Built catalog reference missing');
-          pages[page] = { fingerprint: p.fingerprint, hash };
+        let observed;
+        if (job.recheck) {
+          const current = await this.verification.lookup(id, identity, signal);
+          if (this.closed) return current && { external: current, transient: true };
+          await this.checkPublication(
+            {
+              op: 'app_check_prepared',
+              id,
+              operation,
+              remote: current,
+              record,
+            },
+            signal,
+          );
+          // A matching remote signature remains evidence even if this
+          // operation disappears before its own signature commits.
+          if (current && String(current.sequence) === String(record.sequence)) observed = current;
         }
-        if (!salt) {
-          const current = await this.network.lookup({ key, salt, magnet: job.magnet });
-          await this.storage.wasm({ op: 'app_job', id, operation, remote: current });
+        try {
+          await this.publicationEvent('signed', id, operation, {
+            record,
+            pages,
+            hashes: [...built.linked, ...built.catalogs].map((p) => p.id),
+          });
+        } catch (error) {
+          if (observed) error.external ??= observed;
+          throw error;
         }
-        await this.publicationEvent('signed', id, operation, {
-          record,
-          pages,
-          hashes: [...built.linked, ...built.catalogs].map((p) => p.id),
-        });
       } else if (job.recovery_assets) {
-        for (const pack of [...job.recovery_assets.linked, ...job.recovery_assets.catalogs])
-          await this.transfers.seed(pack, 'own:' + id, operation);
-      }
-      if (job.signed) {
-        for (const page of Object.values(job.pages)) {
-          const record = this.transfers.record(page.hash);
-          if (!record.metainfo || (await this.transfers.cached(record)).some((file) => !file.ready))
-            throw Error('Published files are not downloaded and verified');
+        try {
+          for (const pack of [...job.recovery_assets.linked, ...job.recovery_assets.catalogs])
+            await this.transfers.seed(pack, 'own:' + id, operation, signal);
+        } catch (error) {
+          // A failed migration can veto a new PUT, but cannot undo a receipt.
+          recoveryError = error;
         }
       }
-      // A paused or evicted published package must not be announced as locally available.
-      await this.publicationEvent('phase', id, operation, { phase: 'Publishing' });
+      // A retry can still confirm a previous PUT by lookup, even if its
+      // local replica has since been paused. Check again only for a new PUT.
+      // A new signature already committed the Publishing phase.
+      if (job.signed) await this.publicationEvent('phase', id, operation, { phase: 'Publishing' });
+      if (this.closed || signal.aborted) return;
+      // A lookup on the old network cannot authorize sending to a new one.
+      const access = this.network.signal(signal);
+      const fresh = await this.verification.freshLookup(id, record, job.magnet, access);
+      if (this.closed) return fresh && { external: fresh, transient: true };
+      await checkJob(fresh);
       if (this.closed) return;
-      const fresh = await this.verification.freshLookup(id, record, job.magnet);
-      external = fresh;
-      await this.storage.wasm({ op: 'app_job', id, operation, remote: fresh });
-      if (this.closed) return;
-      const receipt = await this.verification.publish(id, record, job.magnet, operation, fresh);
-      if (this.closed) return;
-      await this.core(
-        {
-          kind: 'event',
-          event: {
-            type: 'finished',
-            id,
-            operation,
-            acknowledgements: receipt.acknowledged_nodes,
-            observed: receipt.observed,
-            error: null,
-          },
-        },
-        { accept: () => this.verification.accept(id, receipt) },
+      access.throwIfAborted();
+      const receipt = await this.verification.publish(
+        id,
+        record,
+        job.magnet,
+        operation,
+        fresh,
+        access,
+        recoveryError,
       );
-      this.verification.tick();
+      return { receipt };
     } catch (error) {
-      if (this.closed) return;
-      try {
-        const credentials = await this.storage.wasm({ op: 'app_has_credentials', operation });
-        const message = String(error.message || error);
-        const revision = message.startsWith('External revision differs')
-          ? error.external || external
-          : null;
-        await this.publicationEvent('finished', id, operation, {
-          error: message,
-          transient: !!error.transient,
-          credentials,
-          external: revision,
-        });
-      } catch {
-        /* A superseded operation cannot commit a late result. */
-      }
+      const message = String(error.message || error);
+      return { error: message, transient: !!error.transient, external: error.external ?? null };
     }
   }
+  async runPublication(id, job) {
+    const {
+      operation,
+      controller: { signal },
+    } = job;
+    job.unsaved = false;
+    try {
+      const result = (job.result ??= await this.publish(id, operation, signal));
+      if (this.closed || !result) return;
+      if (signal.aborted) {
+        // The reader can retire the operation while a higher verified
+        // response is on its way back from the worker. Ignore stale ACKs.
+        if (result.external) {
+          await this.core({
+            kind: 'event',
+            event: { type: 'publication_observed', id, record: result.external },
+          });
+          await this.reconcile();
+        }
+        return;
+      }
+      const { receipt } = result;
+      if (receipt) {
+        await this.core(
+          {
+            kind: 'event',
+            event: {
+              type: 'finished',
+              id,
+              operation,
+              acknowledgements: receipt.acknowledged_nodes,
+              observed: receipt.observed,
+              error: null,
+            },
+          },
+          { accept: () => this.verification.accept(id, receipt) },
+        );
+        this.verification.tick();
+      } else {
+        const credentials = await this.storage.wasm({ op: 'app_has_credentials', operation });
+        await this.publicationEvent('finished', id, operation, { ...result, credentials });
+        await this.reconcile();
+      }
+    } catch (error) {
+      if (!this.closed) {
+        const post = this.domain.publishing.posts.find((post) => post.id === id);
+        if (post && job.result && (post.operation === operation || job.result.external)) {
+          await this.verification.preserve(id, operation, job.result);
+          job.unsaved = !signal.aborted;
+        }
+        if (!signal.aborted) this.warning(error);
+      }
+    } finally {
+      if (!job.unsaved) this.jobs.delete(id);
+      this.changed();
+    }
+  }
+  // Run on the core queue. A lost commit reply can mean the torrent
+  // was already created, even though its producer saw an error.
+  async failCreation({ id, operation }, error) {
+    const { reply } = await this.transition({
+      kind: 'creation',
+      command: { action: 'get_draft', id },
+    });
+    if (reply.operation !== operation || reply.phase !== 'Preparing') return;
+    await this.transition({
+      kind: 'event',
+      event: { type: 'created', id, operation, hash: null, error },
+    });
+  }
   async createTorrent(d, task) {
+    const { signal } = task.controller;
     try {
       const pack = await this.storage.wasm({
         op: 'build_torrent',
         name: d.draft.pages.find((p) => p.id === d.draft.root).title,
         draft: d.draft,
       });
-      if (task.canceled) throw Error('Creation canceled; draft preserved');
-      const record = await this.transfers.seed(pack, null);
-      if (task.canceled) throw Error('Creation canceled; draft preserved');
-      await this.core({ kind: 'pin', id: record.id });
-      await this.core({
-        kind: 'event',
-        event: { type: 'created', id: d.id, operation: d.operation, hash: record.id, error: null },
+      const record = await this.transfers.seed(pack, null, undefined, signal);
+      // A cancellation queued first must win. Once adoption starts,
+      // finish recording the result before processing a later cancellation.
+      await this.serializeCore(async () => {
+        signal.throwIfAborted();
+        if (this.transfers.record(record.id) !== record) throw Error('Transfer replaced');
+        // A new transfer was pinned at registration. Reusing an existing
+        // download may still require a durable Pin.
+        await this.transition(
+          { kind: 'pin', id: record.id },
+          { onlyIfChanged: this.unconfirmedApplication === undefined },
+        );
+        await this.transition({
+          kind: 'event',
+          event: {
+            type: 'created',
+            id: d.id,
+            operation: d.operation,
+            hash: record.id,
+            error: null,
+          },
+        });
       });
     } catch (error) {
-      await this.core({
-        kind: 'event',
-        event: {
-          type: 'created',
-          id: d.id,
-          operation: d.operation,
-          hash: null,
-          error: String(error.message || error),
-        },
-      }).catch((e) => this.warning(e));
+      await this.serializeCore(() => this.failCreation(d, String(error.message || error))).catch(
+        (e) => this.warning(e),
+      );
     } finally {
-      this.creating.delete(d.id);
+      if (this.creating.get(d.id) === task) this.creating.delete(d.id);
       this.changed();
     }
   }
-  async beginRemoval(target, revision) {
+  async beginRemoval(target, revision, subscription) {
     await this.reconcile();
-    await this.scanCatalogs();
-    const { job } = await this.core({ kind: 'begin_removal', target, revision });
+    await this.scanCatalogs(target);
+    const { job } = await this.core({ kind: 'begin_removal', target, revision }, { subscription });
     await this.core({ kind: 'detach_removal', job });
     await this.collect();
-    const pending = (
-      await this.storage.wasm({
-        op: 'app_cleanup',
-        running: [...this.jobs.keys(), ...this.restorations.running.keys()],
-      })
-    ).find((p) => p.job.id === job);
+    const pending = (await this.cleanupJobs()).find((p) => p.job.id === job);
     if (pending?.job.error) throw Error(pending.job.error);
     return { ok: true, job, cleanup_pending: !!pending };
+  }
+  cleanupJobs(unavailable) {
+    return this.storage.wasm({
+      op: 'app_cleanup',
+      unavailable,
+      running: [...this.jobs.keys(), ...this.restorations.running.keys()],
+    });
+  }
+  async cleanupFailed(job, error) {
+    await this.core({
+      kind: 'cleanup_error',
+      job: job.id,
+      error: 'Cleanup pending: ' + String(error.message || error),
+    });
+    this.warning(error);
   }
   async collect() {
     if (this.collecting || this.closed) return;
     this.collecting = true;
     try {
-      if (
-        !(
-          await this.storage.wasm({
-            op: 'app_cleanup',
-            running: [...this.jobs.keys(), ...this.restorations.running.keys()],
-          })
-        ).length
-      )
-        return;
-      await this.scanCatalogs();
-      for (const pending of await this.storage.wasm({
-        op: 'app_cleanup',
-        running: [...this.jobs.keys(), ...this.restorations.running.keys()],
-      })) {
-        if (pending.job.error) continue;
+      const jobs = await this.cleanupJobs();
+      if (!jobs.length) return;
+      for (const { job } of jobs) {
+        if (job.error || (job.detached && job.target.kind !== 'post')) continue;
+        // A crash can leave a confirmed post deletion with its old root attached.
+        // Recheck the same removal before considering any physical deletion.
+        if (!job.detached) {
+          try {
+            await this.scanCatalogs(job.target);
+          } catch (error) {
+            // A temporarily unreadable parent need not block an independent job.
+            this.warning(error);
+            continue;
+          }
+        }
         try {
-          if (!pending.job.detached || pending.job.target.kind === 'post')
-            await this.core({ kind: 'detach_removal', job: pending.job.id });
-          for (const candidate of pending.candidates)
-            await this.serializeCore(async () => {
+          await this.core({ kind: 'detach_removal', job: job.id });
+        } catch (error) {
+          await this.cleanupFailed(job, error);
+        }
+      }
+      const { edges, unavailable, current: filesCurrent } = await this.catalogScan();
+      await this.core({ kind: 'catalog_edges', edges });
+      for (const pending of await this.cleanupJobs(unavailable)) {
+        const { job } = pending;
+        if (!job.detached || job.error) continue;
+        if (pending.blocked) {
+          this.warning(pending.blocked);
+          continue;
+        }
+        try {
+          for (const candidate of pending.candidates) {
+            const blocked = await this.serializeCore(async () => {
               const prepared = await this.storage.wasm({
                 op: 'app_reconcile',
-                transfers: this.transferViews(),
+                transfers: this.reconciliationTransfers(),
                 now: Date.now(),
               });
               await this.persistCandidate(prepared);
-              const current = (
-                await this.storage.wasm({
-                  op: 'app_cleanup',
-                  running: [...this.jobs.keys(), ...this.restorations.running.keys()],
-                })
-              )
-                .find((p) => p.job.id === pending.job.id)
-                ?.candidates.find((c) => c.id === candidate.id);
+              // A Pin can land after the scan or between candidates. Check
+              // unreadable parents in the same queue as the physical removal.
+              const plan = (await this.cleanupJobs(unavailable)).find((p) => p.job.id === job.id);
+              if (plan?.blocked) return plan.blocked;
+              const current = plan?.candidates.find((c) => c.id === candidate.id);
               if (!current || current.busy) return;
               if (current.delete) {
-                await this.following.call({ op: 'removed', id: current.id });
-                const keepFiles =
-                  pending.job.target.kind === 'torrent' && !pending.job.target.delete_files;
-                await this.transfers.remove(current.id, !keepFiles);
+                if (!filesCurrent()) return;
+                const explicit = job.target.kind === 'torrent';
+                const keepFiles = explicit && !job.target.delete_files;
+                await this.queueSave(async () => {
+                  // Persist the user's decision with the removed transfer, before
+                  // deleting pieces. A followed post must not download it again.
+                  if (explicit) await this.following.call({ op: 'suppress', id: current.id });
+                  await this.following.call({ op: 'removed', id: current.id });
+                  await this.transfers.remove(current.id, !keepFiles, () => this.writeFollowing());
+                });
               }
               await this.transition({
                 kind: 'acknowledge_removal',
-                job: pending.job.id,
+                job: job.id,
                 id: current.id,
                 deleted: current.delete,
               });
             });
+            if (blocked) {
+              this.warning(blocked);
+              break;
+            }
+          }
         } catch (error) {
-          await this.core({
-            kind: 'cleanup_error',
-            job: pending.job.id,
-            error: 'Cleanup pending: ' + String(error.message || error),
-          });
-          this.warning(error);
+          await this.cleanupFailed(job, error);
         }
       }
     } catch (error) {
@@ -1022,93 +1509,46 @@ export class BrowserApp {
       this.collecting = false;
     }
   }
-  async fileImport(path, init) {
-    const parts = path,
-      method = init.method || 'GET';
-    if (parts.length === 0) {
-      const c = init.manifest,
-        target = await this.storage.wasm({
-          op: 'app_draft',
-          owner_kind: c.owner.kind,
-          id: c.owner.id,
-        });
-      if (target.revision !== c.revision) throw Error('Draft changed');
-      await this.storage.wasm({ op: 'validate_import', files: c.files });
-      if (!target.draft.pages.some((p) => p.id === c.page)) throw Error('Page unavailable');
-      if (this.imports.size >= 16) throw Error('Too many unfinished imports');
-      const id = uuid();
-      this.imports.set(id, { ...c, sources: [], cancelled: false });
-      return { id };
-    }
-    const task = this.imports.get(parts[0]);
+  importTask(id) {
+    const task = this.imports.get(id);
     if (!task) throw Error('Import unavailable');
-    if (method === 'DELETE') {
-      task.cancelled = true;
-      this.imports.delete(parts[0]);
-      return { ok: true };
-    }
-    if (parts[1] === 'commit') {
-      const target = await this.storage.wasm({
-        op: 'app_draft',
-        owner_kind: task.owner.kind,
-        id: task.owner.id,
-      });
-      if (target.revision !== task.revision) throw Error('Draft changed');
-      if (
-        task.sources.length !== task.files.length ||
-        task.files.some((_, index) => !task.sources[index])
-      )
-        throw Error('Import incomplete');
-      const files = task.files.map((file, index) => ({
-        path: file.path,
-        source: task.sources[index],
-        length: file.size,
-        modified: 'browser',
-      }));
-      let post = task.owner.kind === 'own';
-      if (!post)
-        post = (
-          await this.core({ kind: 'creation', command: { action: 'get_draft', id: task.owner.id } })
-        ).post;
-      const draft = await this.storage.wasm({
-        op: 'import_draft',
-        draft: target.draft,
-        page: task.page,
-        files,
-        post,
-      });
-      const result = await this.core({
-        kind: 'import_draft',
-        owner_kind: task.owner.kind,
-        id: task.owner.id,
-        revision: task.revision,
-        draft,
-      });
-      this.imports.delete(parts[0]);
-      return result;
-    }
-    const index = Number(parts[1]);
-    if (
-      !Number.isInteger(index) ||
-      !task.files[index] ||
-      !(init.body instanceof Blob) ||
-      init.body.size !== task.files[index].size
-    )
-      throw Error('Import size mismatch');
-    if (task.cancelled) throw Error('Import cancelled');
-    const source = 'sources/' + uuid();
-    await this.storage.call({ op: 'source', name: source, file: init.body, signal: init.signal });
-    task.sources[index] = source;
-    return { ok: true };
+    return task;
   }
+  async startImport({ owner, revision, page, files = null }) {
+    const target = { owner_kind: owner.kind, id: owner.id, revision, page };
+    await this.storage.wasm({ op: 'app_check_import', ...target, files });
+    if (this.imports.size >= 16) throw Error('Too many unfinished imports');
+    const id = uuid();
+    this.imports.set(id, { target, files, sources: [] });
+    return { id };
+  }
+  async commitImport(id) {
+    const { target, files, sources } = this.importTask(id);
+    // A concurrent edit takes precedence over missing or unreadable uploads.
+    await this.storage.wasm({ op: 'app_check_import', ...target });
+    if (sources.length !== files.length || files.some((_, index) => !sources[index]))
+      throw Error('Import incomplete');
+    const result = await this.core({
+      kind: 'import_files',
+      ...target,
+      files: files.map(({ path, size }, index) => ({
+        path,
+        source: sources[index],
+        length: size,
+        modified: 'browser',
+      })),
+    });
+    this.imports.delete(id);
+    return result;
+  }
+
   async importBackup(file, password) {
     if (this.jobs.size || this.imports.size || this.creating.size)
       throw Error('Wait for active operations before importing keys');
     try {
       const manifest = await readBackup(file, this.storage);
       const result = await this.core(null, { manifest, password });
-      await this.reconcile();
-      this.restorations.pump();
+      if (await this.reconcileAfterCommit()) this.restorations.pump();
       return result;
     } finally {
       password = '';
@@ -1124,11 +1564,13 @@ export class BrowserApp {
       blob = catalog.file(source[0]);
       metainfo = catalog.metainfo;
     } else if (context === 'torrent') {
+      const current = this.transfers.records[id];
       const source = await this.storage.wasm({
         op: 'image_torrent_source',
         id,
         path,
-        transfers: this.transferViews(),
+        padding_indices: current?.meta?.padding_indices,
+        transfers: current?.meta ? [this.transfers.view(current)] : [],
       });
       if (source.state === 'pending') {
         if (allowPending) return null;
@@ -1185,9 +1627,11 @@ export class BrowserApp {
     this.retainOwner ||= retainOwner;
     if (this.closing) return this.closing;
     this.closed = true;
-    // Fence the Worker before awaiting any producer. Its close message drains prior I/O.
-    const storage = this.storage.close();
+    // Fence new Worker requests before interrupting producers. Its final
+    // message preserves completed publications after earlier writes settle.
+    const storage = this.storage.close(() => this.verification?.drain());
     storage.catch(() => {});
+    for (const job of this.jobs.values()) job.controller.abort();
     this.verification?.close();
     this.network?.close();
     this.previews?.close();
@@ -1205,17 +1649,16 @@ export class BrowserApp {
         if (this.following) this.following.stopped = true;
         this.verification?.close();
         this.network?.close();
-        for (const task of this.imports.values()) task.cancelled = true;
         this.imports.clear();
-        for (const task of this.creating.values()) task.canceled = true;
+        for (const task of this.creating.values()) task.controller.abort();
         await Promise.all([this.previews?.close(), this.transfers?.close(), this.reading?.close()]);
         await Promise.allSettled([...this.creating.values()].map((task) => task.promise));
         await Promise.allSettled([
-          ...this.jobs.values(),
+          ...Array.from(this.jobs.values(), (job) => job.promise),
           ...(this.restorations?.running.values() || []),
         ]);
-        await this.commands.catch(() => {});
-        await this.coreCommands.catch(() => {});
+        await this.commands.drain();
+        await this.coreCommands.drain();
         await this.saving.catch(() => {});
         await storage;
       } finally {

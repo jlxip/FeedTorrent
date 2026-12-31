@@ -36,10 +36,14 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
       return s.publishing.posts.some((p) => p.id === id) && s;
     }, 'controlled post snapshot');
     const own = () => state.publishing.posts.find((p: any) => p.id === id);
+    const instance = own().instance;
+    expect(instance).toMatch(/\S/);
     let dates: any = {},
       differs = false,
       operation = 40;
     const calls: any[] = [];
+    const retrySent = Promise.withResolvers<void>(),
+      releaseRetry = Promise.withResolvers<void>();
     await context.addInitScript(() => {
       (window as any).testSources = [];
       (window as any).EventSource = class extends EventTarget {
@@ -70,8 +74,13 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
           error: 'DHT: NoAcknowledgements',
         });
         await r.fulfill({ json: { operation } });
-      } else if (body.action === 'retry_publication' || body.action === 'cancel_publication')
-        await r.fulfill({ json: {} });
+      } else if (body.action === 'retry_publication') {
+        retrySent.resolve();
+        await releaseRetry.promise;
+        const error =
+          body.operation === own().operation ? 'Publication already running' : 'Superseded retry';
+        await r.fulfill({ status: 409, json: { error } });
+      } else if (body.action === 'cancel_publication') await r.fulfill({ json: {} });
       else {
         const result = await r.fetch(),
           value = await result.json();
@@ -89,6 +98,31 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
     }
     await page.goto(app.url + '/#/own/' + id);
     await expect(page.locator('#own-body')).toHaveValue('This snapshot is published.');
+    const remove = page.getByRole('button', { name: 'Remove Nested' }),
+      first = page.getByRole('button', { name: 'Move Nested up' });
+    await expect(remove).toBeEnabled();
+    await page.locator('#own-add-files').click();
+    const chooser = page.waitForEvent('filechooser');
+    await page.getByRole('menuitem', { name: 'Files…', exact: true }).click();
+    const picker = await chooser;
+    const imports: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().endsWith('/api/file-imports')) imports.push(req.url());
+    });
+    await page.evaluate(() => {
+      for (const source of (window as any).testSources) source.onerror?.();
+    });
+    await expect(page.locator('#own-title')).toBeDisabled();
+    await expect(remove).toBeDisabled();
+    await picker.setFiles({
+      name: 'offline.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('abc'),
+    });
+    await emit();
+    await expect(remove).toBeEnabled();
+    await expect(first).toBeDisabled();
+    expect(imports).toEqual([]);
     const light = page.locator('#own-indicator'),
       help = page.locator('#own-publication-help');
     await light.hover();
@@ -130,12 +164,45 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
     await page.locator('#own-toggle').click();
     await expect(page.locator('#own-top-actions #own-retry')).toBeVisible();
     await expect(page.locator('#own-retry')).toHaveCount(1);
-    await page.locator('#own-retry').click();
-    expect(
-      calls.some(
-        (c) => c.action === 'retry_publication' && c.id === id && c.operation === operation,
-      ),
-    ).toBe(true);
+    const retry = page.locator('#own-retry');
+    await retry.hover();
+    await page.mouse.down();
+    // Another tab starts a new operation on the same post during the press.
+    own().operation = ++operation;
+    await emit();
+    await page.mouse.up();
+    await expect(retry).toBeEnabled();
+    const response = page.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/publishing') &&
+        r.request().postDataJSON().action === 'retry_publication',
+    );
+    const cancel = page.locator('#own-publish');
+    try {
+      await retry.click();
+      await retrySent.promise;
+      expect(calls.filter((c) => c.action === 'retry_publication')).toEqual([
+        { action: 'retry_publication', id, instance, operation },
+      ]);
+      await emit();
+      expect(await retry.isDisabled()).toBe(true);
+      expect(await cancel.isDisabled()).toBe(true);
+      own().operation = ++operation;
+      await emit();
+      await expect(retry).toBeEnabled();
+      await expect(cancel).toBeEnabled();
+    } finally {
+      releaseRetry.resolve();
+    }
+    await (await response).finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    const alert = page.locator('#own-error');
+    await expect(alert).toBeHidden();
+    // A failure of the current operation still belongs in this view.
+    await retry.click();
+    await expect(alert).toContainText('Publication already running');
+    expect(await retry.isEnabled()).toBe(true);
+    expect(await cancel.isEnabled()).toBe(true);
     dates = { '1': { created_at: 1794009600, updated_at: 1794009600 } };
     differs = true;
     Object.assign(own(), {
@@ -153,7 +220,24 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
     await expect(light).toHaveAttribute('data-state', 'draft');
     await expect(second.locator('#own-indicator')).toHaveAttribute('data-state', 'draft');
     const datesTab = await context.newPage();
+    const previous = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    let reads = 0;
+    await datesTab.route('**/api/publishing', async (route) => {
+      if (route.request().postDataJSON().action !== 'get_post' || ++reads !== 2)
+        return route.fallback();
+      const response = await route.fetch();
+      const old = {
+        ...(await response.json()),
+        published_dates: structuredClone(dates),
+        draft_differs: differs,
+      };
+      previous.resolve();
+      await release.promise;
+      await route.fulfill({ json: old });
+    });
     await datesTab.goto(app.url + '/#/own/' + id + '/read/1');
+    await previous.promise;
     const row = datesTab.locator('#own-preview .reader-dates');
     await expect(row).toContainText('Last published version');
     await expect(row.locator('time')).toHaveCount(1);
@@ -234,6 +318,16 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
     await expect(light).toHaveAttribute('data-state', 'published');
     await light.hover();
     await expect(help).toContainText('Published Version 1');
+    await expect(row.locator('time')).toHaveCount(2);
+    const stale = datesTab.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/publishing') && r.request().postDataJSON().action === 'get_post',
+    );
+    release.resolve();
+    await (await stale).finished();
+    await datesTab.evaluate(() => new Promise(requestAnimationFrame));
+    expect(await row.locator('time').count()).toBe(2);
+    expect(await row.textContent()).not.toContain('Last published version');
     await datesTab.reload();
     await expect(row).not.toContainText('Last published version');
     await expect(row).toContainText('Updated');
@@ -266,12 +360,19 @@ test('publication presentation, shared actions, dates, tabs and disconnect at 32
     await page.goto(app.url + '/#/own/' + id + '/read/2');
     await expect(page.locator('#own-preview')).toContainText('Nested content');
     await expect(page.locator('#own-top-actions #own-publish')).toBeVisible();
-    await page.locator('#own-publish').click();
-    expect(
-      calls.some(
-        (c) => c.action === 'cancel_publication' && c.id === id && c.operation === operation,
-      ),
-    ).toBe(true);
+    const canceled = page.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/publishing') &&
+        r.request().postDataJSON().action === 'cancel_publication',
+    );
+    await cancel.click();
+    await (await canceled).finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    expect(await cancel.isDisabled()).toBe(true);
+    expect(await retry.isDisabled()).toBe(true);
+    expect(calls.filter((c) => c.action === 'cancel_publication')).toEqual([
+      { action: 'cancel_publication', id, instance, operation },
+    ]);
     Object.assign(own(), {
       state: 'Canceled',
       phase: 'Canceled',

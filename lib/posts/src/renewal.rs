@@ -1,6 +1,7 @@
 //! Transient, host-driven renewal policy. No private keys or checkpoint migration.
 use super::*;
 const MAX_RENEWALS: usize = 4;
+const RETRY_MS: u64 = 30_000;
 const INTERVAL: u64 = 30 * 60 * 1000;
 #[derive(Clone)]
 pub(super) struct Renewal {
@@ -8,6 +9,7 @@ pub(super) struct Renewal {
     failures: u32,
     pub active: bool,
     pub ready: bool,
+    pub blocked_until: u64,
 }
 impl Renewal {
     pub(super) fn due(now: u64) -> Self {
@@ -16,6 +18,7 @@ impl Renewal {
             failures: 0,
             active: false,
             ready: false,
+            blocked_until: 0,
         }
     }
 }
@@ -24,6 +27,77 @@ fn jitter(id: &str) -> u64 {
     u64::from_str_radix(&id[..8], 16).unwrap_or(0) % 300_001
 }
 impl PostManager {
+    /// A lookup made before a change of network cannot authorize a put afterwards.
+    pub fn cancel_renewals(&mut self) {
+        self.cancel_matching_renewals(None);
+    }
+
+    /// The author can learn about a competing signature between a reader's
+    /// GET and PUT. This invalidates only the old lookup, not the subscription.
+    pub fn check_renewal(&mut self, record: &MutableRecord) {
+        let id = hex(&record.key().target());
+        if self.renewals.get(&id).is_some_and(|r| r.active)
+            && self.known(&id).ok().flatten().is_some_and(|known| {
+                record.sequence() > known.sequence()
+                    || (record.sequence() == known.sequence() && record.value() != known.value())
+            })
+        {
+            self.invalidate_renewal(&id);
+        }
+    }
+
+    pub fn invalidate_renewal(&mut self, post: &str) {
+        if self.renewals.get(post).is_some_and(|r| r.active) {
+            self.cancel_matching_renewals(Some(post));
+        }
+    }
+
+    fn cancel_matching_renewals(&mut self, only: Option<&str>) {
+        let matches = |post: &str| only.is_none_or(|id| id == post);
+        let work: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, work)| {
+                matches!(work, Work::RenewalLookup(post) | Work::RenewalPut(post,_) if matches(post)).then_some(id)
+            })
+            .collect();
+        for id in work {
+            self.cancel(id);
+        }
+        self.out.retain(|action| {
+            !matches!(
+                action,
+                Action::RenewalLookup { post,.. } | Action::RenewalPut { post,.. } if matches(post)
+            )
+        });
+        // A lookup can finish while all work slots are occupied.
+        for (post, renewal) in &mut self.renewals {
+            if !matches(post) {
+                continue;
+            }
+            renewal.ready = false;
+            renewal.active = false;
+            renewal.blocked_until = if only.is_some() {
+                self.now.saturating_add(RETRY_MS)
+            } else {
+                0
+            };
+        }
+    }
+
+    // If the reader still has this exact PUT, another empty GET would
+    // select it again. Wait for the author to commit or the reader to advance.
+    pub(super) fn defer_blocked_renewal(&mut self, work: WorkId) {
+        let Some(Work::RenewalPut(post, _)) = self.pending.get(&work) else {
+            return;
+        };
+        if self.renewal_record(work).is_some() {
+            if let Some(renewal) = self.renewals.get_mut(post) {
+                renewal.blocked_until = self.now.saturating_add(RETRY_MS);
+            }
+        }
+    }
+
     pub(super) fn schedule_renewals(&mut self) {
         let ready: Vec<_> = self
             .renewals
@@ -57,6 +131,7 @@ impl PostManager {
                 self.followed(p)
                     && !r.active
                     && r.next <= self.now
+                    && r.blocked_until <= self.now
                     && !self.runtime.get(*p).is_some_and(|r| r.checking)
             })
             .map(|(p, r)| (r.next, p.clone()))
@@ -84,6 +159,32 @@ impl PostManager {
         result: std::result::Result<Option<MutableRecord>, RenewalError>,
         now: u64,
     ) {
+        self.renewal_lookup_with_observation(work, result, None, now);
+    }
+    // A lagging replica cannot lower our signed maximum. It also must
+    // not prevent us from refreshing that maximum on the network.
+    pub(super) fn receive_renewal_record(
+        &mut self,
+        post: &str,
+        record: MutableRecord,
+        now: u64,
+    ) -> Result<()> {
+        if self.known(post)?.is_some_and(|known| {
+            known.key() == record.key() && known.sequence() > record.sequence()
+        }) {
+            return Ok(());
+        }
+        self.receive_record(post, record, now)
+    }
+    /// A failed traversal may have authenticated a newer record before it
+    /// ended. Keep the error and the observation independent.
+    pub fn renewal_lookup_with_observation(
+        &mut self,
+        work: WorkId,
+        result: std::result::Result<Option<MutableRecord>, RenewalError>,
+        observation: Option<MutableRecord>,
+        now: u64,
+    ) {
         let Some(Work::RenewalLookup(post)) = self.pending.remove(&work) else {
             return;
         };
@@ -91,21 +192,25 @@ impl PostManager {
         let r = self.runtime.get_mut(&post).unwrap();
         r.checking = false;
         r.last_checked = Some(now);
-        match result {
-            Ok(Some(record)) => {
-                if let Err(e) = self.receive_record(&post, record, now) {
-                    self.renewal_failed(&post, e.to_string(), now);
-                    return;
-                }
+        let (record, error) = match result {
+            Ok(record) => (record, None),
+            Err(error) => (observation, Some(error)),
+        };
+        if let Some(record) = record {
+            if let Err(e) = self.receive_renewal_record(&post, record, now) {
+                self.renewal_failed(&post, e.to_string(), now);
+                return;
             }
-            Ok(None) => {}
-            Err(RenewalError::Failed(message)) => {
+        }
+        match error {
+            Some(RenewalError::Failed(message)) => {
                 self.notice(&post, format!("Post renewal lookup: {message}"))
             }
-            Err(RenewalError::Conflict) => {
+            Some(RenewalError::Conflict) => {
                 self.renewal_failed(&post, "Conflicting post renewal lookup".into(), now);
                 return;
             }
+            None => {}
         }
         self.renewals.get_mut(&post).unwrap().ready = true;
         self.tick(now);
@@ -166,8 +271,7 @@ impl PostManager {
         r.active = false;
         r.ready = false;
         r.failures = r.failures.saturating_add(1);
-        r.next =
-            now.saturating_add((30_000u64 << r.failures.saturating_sub(1).min(5)).min(POLL_MS));
+        r.next = now.saturating_add((RETRY_MS << r.failures.saturating_sub(1).min(5)).min(POLL_MS));
         self.runtime.entry(post.into()).or_default().checking = false;
         self.notice(post, format!("Post renewal: {message}"));
     }

@@ -16,11 +16,31 @@ mod assets;
 mod transaction;
 use assets::Assets;
 pub(crate) use assets::{materialize, recover_files, resolve, torrent};
+use std::sync::Mutex;
 use transaction::Transaction;
 
 const VERSION: u32 = 1;
+const RETIRED: &str = "retired.json";
 const MAX_METADATA: usize = 256 * 1024 * 1024;
-static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(test))]
+fn writer(_dir: &Path) -> &'static Mutex<()> {
+    static WRITER: Mutex<()> = Mutex::new(());
+    &WRITER
+}
+
+// The application serves one profile per process. The test binary runs
+// several independent profiles at once, each with its own journal.
+#[cfg(test)]
+fn writer(dir: &Path) -> Arc<Mutex<()>> {
+    static PROFILES: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    PROFILES
+        .lock()
+        .unwrap()
+        .entry(dir.to_owned())
+        .or_default()
+        .clone()
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,7 +169,8 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(crate) fn recover(dir: &Path) -> Result<()> {
-    let _guard = WRITER
+    let writer = writer(dir);
+    let _guard = writer
         .lock()
         .map_err(|_| anyhow!("Author storage stopped"))?;
     transaction::recover(dir)
@@ -208,7 +229,12 @@ pub(crate) fn load(dir: &Path) -> Result<Library> {
 }
 
 pub(crate) fn load_creation(dir: &Path) -> Result<drafts::Library> {
+    Ok(read_creation(dir)?.0)
+}
+
+fn read_creation(dir: &Path) -> Result<(drafts::Library, Vec<String>)> {
     let mut state = drafts::Library::default();
+    let mut retired = Vec::new();
     let root = dir.join("posts/drafts");
     if root.try_exists()? {
         for entry in fs::read_dir(creation::source_path(&root)?)? {
@@ -229,10 +255,41 @@ pub(crate) fn load_creation(dir: &Path) -> Result<drafts::Library> {
                 let draft: Unbound = read(&path)?;
                 version(draft.version)?;
                 state.drafts.insert(id, draft.view);
+            } else if entry.path().join(RETIRED).is_file() {
+                retired.push(id);
             }
         }
     }
     drafts::validate(&state)?;
+    Ok((state, retired))
+}
+
+// Backup readers only load manifests. Retry deferred cleanup at startup
+// or after an import, once the new generation has been validated.
+pub(crate) fn open_creation(dir: &Path) -> Result<drafts::Library> {
+    let writer = writer(dir);
+    let _guard = writer
+        .lock()
+        .map_err(|_| anyhow!("Author storage stopped"))?;
+    let (mut state, retired) = read_creation(dir)?;
+    drafts::recover(&mut state)?;
+    for draft in state.drafts.values().filter(|d| completed(d)) {
+        collect_created(dir, draft);
+    }
+    for id in retired {
+        let folder = files(dir, &id, false);
+        let marker = folder.with_file_name(RETIRED);
+        if read::<String>(&marker).is_ok_and(|token| token == id) {
+            if let Err(error) =
+                assets::collect(&folder, &[]).and_then(|_| Ok(fs::remove_file(marker)?))
+            {
+                eprintln!("Retired draft cleanup: {error:#}");
+                continue;
+            }
+            let _ = fs::remove_dir(&folder);
+            let _ = fs::remove_dir(folder.parent().unwrap());
+        }
+    }
     Ok(state)
 }
 
@@ -272,7 +329,7 @@ fn stage_posts(
             } else {
                 None
             };
-            assets.draft(&mut post.draft, false)?;
+            assets.draft(tx, &mut post.draft)?;
             if let Some(before) = before {
                 post.synchronization
                     .rebase(&before, post.draft.fingerprint());
@@ -291,20 +348,20 @@ fn stage_posts(
                 .is_none_or(|p| p.draft != pending.draft)
                 && old.is_none_or(|p| p.draft != pending.draft)
             {
-                assets.draft(&mut pending.draft, false)?;
+                assets.draft(tx, &mut pending.draft)?;
             }
         }
         let checkpoint = root.join("recovery.json");
         if let Some(job) = library.recoveries.get_mut(id) {
             for entry in job.entries_mut() {
-                assets.entry(entry, true)?;
+                assets.entry(tx, entry, true)?;
             }
             let mut snapshot = job.clone();
             let mut pending = BTreeMap::new();
             for (key, value) in &mut snapshot.wanted {
                 if let Some(data) = value.take() {
                     assets.prepare()?;
-                    pending.insert(key.clone(), assets::put(&assets.folder, &data)?);
+                    pending.insert(key.clone(), assets::put(tx, &assets.folder, &data)?);
                 }
             }
             tx.write(
@@ -370,7 +427,7 @@ fn stage_creation(
             folder: folder.clone(),
             staged,
         }
-        .draft(&mut d.draft, false)?;
+        .draft(tx, &mut d.draft)?;
         tx.write(
             folder.with_file_name("draft.json"),
             &Unbound {
@@ -388,7 +445,8 @@ pub(crate) fn install(
     state: &mut drafts::Library,
     staged: &BTreeMap<String, PathBuf>,
 ) -> Result<()> {
-    let _guard = WRITER
+    let writer = writer(dir);
+    let _guard = writer
         .lock()
         .map_err(|_| anyhow!("Author storage stopped"))?;
     let mut tx = Transaction::new(dir)?;
@@ -414,12 +472,27 @@ pub(crate) fn install(
     })();
     if result.is_err() && transaction::recover(dir).is_ok() {
         for path in created {
-            let _ = assets::collect(&path, &[]);
             let _ = fs::remove_dir(&path);
             let _ = fs::remove_dir(path.parent().unwrap());
         }
     }
     result
+}
+
+// Repeating a binding after restore discards the restored draft. Make
+// sure its installed counterpart is still readable before consuming it.
+fn check_installed_draft(dir: &Path, id: &str, draft: &Draft) -> Result<()> {
+    let folder = files(dir, id, true);
+    let installed: Editable = read(&folder.with_file_name("draft.json"))?;
+    version(installed.version)?;
+    if installed.draft != *draft {
+        bail!("The installed draft changed; both drafts were preserved")
+    }
+    // Drop each torrent's bytes before opening the next one.
+    for mut entry in installed.draft.pages.into_iter().flat_map(|p| p.entries) {
+        assets::materialize_entry(&folder, &mut entry)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn save_posts(
@@ -428,7 +501,8 @@ pub(crate) fn save_posts(
     library: &mut Library,
     bind: Option<(&str, &str)>,
 ) -> Result<()> {
-    let _guard = WRITER
+    let writer = writer(dir);
+    let _guard = writer
         .lock()
         .map_err(|_| anyhow!("Author storage stopped"))?;
     let mut tx = Transaction::new(dir)?;
@@ -442,19 +516,45 @@ pub(crate) fn save_posts(
             tx.remove(root.join(name))?;
         }
     }
+    // A replay can find the same post already installed. Consume the
+    // unbound draft in this commit without moving files over that post.
+    let replay = bind.filter(|(_, id)| previous.posts.contains_key(*id));
+    if let Some((token, id)) = replay {
+        check_installed_draft(dir, id, &previous.posts[id].draft)?;
+        let folder = files(dir, token, false);
+        tx.remove(folder.with_file_name("draft.json"))?;
+        assets::unused(&folder, &[], |file| tx.remove(file))?;
+    }
     stage_posts(
         &mut tx,
         dir,
         library,
         Some(previous),
-        bind,
+        bind.filter(|_| replay.is_none()),
         &BTreeMap::new(),
     )?;
     tx.commit()?;
     if let Some((token, _)) = bind {
+        if replay.is_some() {
+            let _ = fs::remove_dir(files(dir, token, false));
+        }
         let _ = fs::remove_dir(dir.join("posts/drafts").join(token));
     }
     Ok(())
+}
+
+fn completed(draft: &DraftView) -> bool {
+    draft.phase == "Created" && draft.result.is_some() && !draft.post
+}
+
+// An adopted torrent already owns its payload. The completed manifest
+// must survive a cleanup error and lets startup retry just these copies.
+fn collect_created(dir: &Path, draft: &DraftView) -> bool {
+    if let Err(error) = assets::collect(&files(dir, &draft.id, false), &[&draft.draft]) {
+        eprintln!("Retrying completed draft cleanup on restart: {error:#}");
+        return false;
+    }
+    true
 }
 
 pub(crate) fn save_creation(
@@ -462,63 +562,108 @@ pub(crate) fn save_creation(
     old: &drafts::Library,
     state: &mut drafts::Library,
 ) -> Result<()> {
-    let _guard = WRITER
+    let writer = writer(dir);
+    let _guard = writer
         .lock()
         .map_err(|_| anyhow!("Author storage stopped"))?;
     let mut tx = Transaction::new(dir)?;
+    stage_creation(&mut tx, dir, state, Some(old), &BTreeMap::new())?;
+    let mut created = Vec::new();
+    let creating = state.drafts.keys().any(|id| !old.drafts.contains_key(id));
+    for (id, prior) in &old.drafts {
+        let next = state.drafts.get(id);
+        if let Some(draft) = next.filter(|d| completed(d) && d.result != prior.result) {
+            created.push(draft);
+            continue;
+        }
+        let keep = next.map(|d| &d.draft);
+        if keep == Some(&prior.draft) {
+            continue;
+        }
+        let folder = files(dir, id, false);
+        if keep.is_none() {
+            tx.remove(folder.with_file_name("draft.json"))?;
+            // Creating a draft discards previous results. Retire a blocked
+            // copy without coupling this new draft to the previous upload.
+            if creating && completed(prior) {
+                if !collect_created(dir, prior) {
+                    let marker = folder.with_file_name(RETIRED);
+                    if marker.try_exists()? {
+                        bail!("Retired draft marker already exists");
+                    }
+                    tx.write(marker, id)?;
+                }
+                continue;
+            }
+        }
+        // Unbound drafts have no background collector. Move obsolete
+        // managed files into the same undo journal as their manifest.
+        assets::unused(&folder, keep.as_slice(), |file| tx.remove(file))?;
+    }
+    tx.commit()?;
+    for draft in created {
+        collect_created(dir, draft);
+    }
     for id in old
         .drafts
         .keys()
         .filter(|id| !state.drafts.contains_key(*id))
     {
-        tx.remove(files(dir, id, false).with_file_name("draft.json"))?;
-    }
-    for (id, d) in &state.drafts {
-        if d.phase == "Bound" && d.result.is_some() && valid_id(id) {
-            tx.remove(files(dir, id, false).with_file_name("draft.json"))?;
-        }
-    }
-    stage_creation(&mut tx, dir, state, Some(old), &BTreeMap::new())?;
-    tx.commit()?;
-    for (id, prior) in &old.drafts {
-        if state.drafts.get(id).is_some_and(|d| d.draft == prior.draft) {
-            continue;
-        }
         let folder = files(dir, id, false);
-        let keep = state.drafts.get(id).map(|d| &d.draft);
-        let _ = assets::collect(&folder, keep.as_slice());
-        if keep.is_none() {
-            let _ = fs::remove_dir(&folder);
-            let _ = fs::remove_dir(folder.parent().unwrap());
-        }
+        let _ = fs::remove_dir(&folder);
+        let _ = fs::remove_dir(folder.parent().unwrap());
     }
     Ok(())
 }
 
-pub(crate) fn collect_post(dir: &Path, library: &Library, id: &str) -> Result<()> {
-    let _guard = WRITER
+pub(crate) fn collect_post(dir: &Path, post: &Owned) -> Result<()> {
+    let writer = writer(dir);
+    let _guard = writer
+        .lock()
+        .map_err(|_| anyhow!("Author storage stopped"))?;
+    if !valid_id(&post.id) {
+        bail!("Invalid author identity");
+    }
+    let mut keep = vec![&post.draft];
+    if let Some(op) = &post.pending {
+        keep.push(&op.draft);
+    }
+    assets::collect(&files(dir, &post.id, true), &keep)
+}
+
+// Only the durable, detached deletion job owns a removed post's files.
+pub(crate) fn collect_removed_post(dir: &Path, id: &str) -> Result<()> {
+    let writer = writer(dir);
+    let _guard = writer
         .lock()
         .map_err(|_| anyhow!("Author storage stopped"))?;
     if !valid_id(id) {
         bail!("Invalid author identity");
     }
-    let folder = files(dir, id, true);
-    if let Some(p) = library.posts.get(id) {
-        let mut keep = vec![&p.draft];
-        if let Some(op) = &p.pending {
-            keep.push(&op.draft);
-        }
-        assets::collect(&folder, &keep)?;
-    } else {
-        // Only a committed removal can enqueue this identity for cleanup.
-        let root = dir.join("posts").join(id);
-        if root.join("post.json").try_exists()? {
+    let root = dir.join("posts").join(id);
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    // A restore can commit before the publisher sends its new view.
+    for name in ["post.json", "draft/draft.json", "recovery.json"] {
+        if root.join(name).try_exists()? {
             bail!("Unregistered author manifest; files preserved")
         }
-        assets::collect(&folder, &[])?;
-        let _ = fs::remove_dir(&folder);
-        let _ = fs::remove_dir(folder.parent().unwrap());
-        let _ = fs::remove_dir(root);
     }
+    let folder = files(dir, id, true);
+    assets::collect(&folder, &[])?;
+    let _ = fs::remove_dir(&folder);
+    let _ = fs::remove_dir(folder.parent().unwrap());
+    let _ = fs::remove_dir(root);
     Ok(())
+}
+
+#[test]
+fn separate_profiles_in_one_test_process_have_independent_journals() {
+    let a = Path::new("author-profile-a");
+    let b = Path::new("author-profile-b");
+    let first = writer(a);
+    let _guard = first.lock().unwrap();
+    assert!(writer(a).try_lock().is_err());
+    assert!(writer(b).try_lock().is_ok());
 }

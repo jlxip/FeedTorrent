@@ -1,235 +1,687 @@
 //! Worker-local application state. A candidate becomes visible only after its host commits storage.
 use super::*;
 use feedtorrent_core::{
-    application::{ContextData, Effect, Request, State, Transition},
+    application::{JobView, State},
     capabilities::Capabilities,
-    resources,
+    content::Snapshot,
+    library, ownership, resources,
+    transfer::Transfer,
 };
+use serde::Deserialize;
 use std::collections::BTreeSet;
-struct Prepared {
-    token: u64,
-    transition: Transition,
-}
+mod transactions;
+use transactions::Application;
+
 thread_local! {
-    static APP:RefCell<State>=RefCell::new(State::web());
-    static CANDIDATE:RefCell<Option<Prepared>>=const {RefCell::new(None)};
-    static SERIAL:RefCell<u64>=const {RefCell::new(0)};
-    static CREDENTIALS:RefCell<BTreeMap<u64,(Vault,Password)>>=const {RefCell::new(BTreeMap::new())};
+    static APP: RefCell<Application> = RefCell::new(Application::new());
 }
-fn entropy() -> Result<zeroize::Zeroizing<[u8; 64]>> {
-    let mut bytes = zeroize::Zeroizing::new([0u8; 64]);
-    #[cfg(target_arch = "wasm32")]
+
+fn transfers(v: &Value) -> Result<Vec<Transfer>> {
+    Ok(Vec::deserialize(&v["transfers"])?)
+}
+fn restoration_status(job: &feedtorrent_core::restoration::Job, transfers: &[Transfer]) -> Value {
+    let wanted = transfers.iter().filter(|t| job.wanted.contains_key(&t.id));
+    let mut pending = wanted.clone().filter(|t| t.progress < 1.0).peekable();
+    let phase = if job.phase == "Downloading post…"
+        && pending.peek().is_some()
+        && pending.all(|t| t.peers == 0)
     {
-        #[link(wasm_import_module = "host")]
-        extern "C" {
-            fn random(ptr: *mut u8, len: usize);
-        }
-        unsafe {
-            random(bytes.as_mut_ptr(), bytes.len());
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        getrandom::fill(&mut bytes[..])
-            .map_err(|_| anyhow!("Cannot obtain application entropy"))?;
-    }
-    Ok(bytes)
-}
-fn transfers(v: &Value) -> Result<Vec<feedtorrent_core::transfer::Transfer>> {
-    Ok(serde_json::from_value(v["transfers"].clone())?)
-}
-fn prepare(mut transition: Transition) -> Result<Value> {
-    metainfo::store_state(&mut transition.state, false)?;
-    CANDIDATE.with(|pending|{let mut pending=pending.borrow_mut();if pending.is_some(){bail!("Application transaction already pending");}
-        let token=SERIAL.with(|s|{let mut s=s.borrow_mut();*s+=1;*s});
-        let reply=json!({"token":token,"checkpoint":serde_json::to_string(&transition.state)?,"reply":transition.reply});
-        *pending=Some(Prepared {token,transition});Ok(reply)
+        "Waiting for peers…"
+    } else {
+        job.phase.as_str()
+    };
+    let (verified, total) = wanted.fold((0u64, 0u64), |(verified, total), t| {
+        (
+            verified.saturating_add(t.verified),
+            total.saturating_add(t.total),
+        )
+    });
+    json!({
+        "operation": job.operation,
+        "phase": phase,
+        "error": job.error,
+        "retry_at": job.retry_at,
+        "verified": verified,
+        "total": total,
     })
 }
-fn load(v: &Value, caps: &Capabilities) -> Result<Value> {
-    let now = n(v, "now")?;
-    let saved = v["checkpoint"].as_str();
-    let mut state = if let Some(checkpoint) = saved {
-        serde_json::from_str::<State>(checkpoint)?
-    } else if !v["legacy"].is_null() {
-        feedtorrent_core::migration::web_legacy(&v["legacy"], now)?
-    } else {
-        State::web()
+
+// The runtime needs application state as soon as storage commits. A UI
+// snapshot additionally projects the current subscriptions and transfers.
+fn app_domain(
+    state: &State,
+    caps: &Capabilities,
+    transfers: &[Transfer],
+) -> (Value, feedtorrent_core::publishing::View) {
+    let (mut view, publishing) = state.view_and_publications();
+    view["application_version"] = json!(env!("CARGO_PKG_VERSION"));
+    view["capabilities"] = json!(caps);
+    view["sources"] = json!(state.sources());
+    // The Web worker resumes both restoration and synchronization jobs by operation.
+    for (index, post) in publishing.posts.iter().enumerate() {
+        if let Some(job) = state.library.recoveries.get(&post.id) {
+            let mut status = restoration_status(job, transfers);
+            // The profile can be committed before its Library root. A tick
+            // that reconciled an older state must not start this job yet.
+            if !state
+                .retention
+                .roots
+                .contains_key(&format!("own:{}", post.id))
+            {
+                status["waiting_for_library"] = Value::Bool(true);
+            }
+            view["publishing"]["posts"][index]["restoration"] = status;
+        }
+    }
+    (view, publishing)
+}
+
+fn app_view(
+    state: &State,
+    posts: &[PostView],
+    mut transfers: Vec<Transfer>,
+    caps: &Capabilities,
+) -> Value {
+    for transfer in &mut transfers {
+        state.retention.decorate(transfer);
+    }
+    let (mut view, publishing) = app_domain(state, caps, &transfers);
+    let snapshot = Snapshot {
+        transfers: &transfers,
+        posts,
+        publishing: &publishing,
     };
-    state.restore(now, caps)?;
-    metainfo::store_state(&mut state, false)?;
-    let records = v["transfers"]
-        .as_array()
-        .context("Missing transfers")?
-        .iter()
-        .map(|r| {
-            Ok(feedtorrent_core::transfer::Transfer {
-                id: s(r, "id")?.into(),
-                kind: s(r, "kind")?.into(),
-                ..Default::default()
+    view["transfers"] = json!(transfers);
+    view["editable_posts"] = json!(ownership::editable(&publishing, posts));
+    view["library_posts"] = json!(library::project(&snapshot));
+    view
+}
+
+fn restore_job(state: &State, id: &str) -> Result<Value> {
+    let Some(job) = state.library.recoveries.get(id) else {
+        return Ok(Value::Null);
+    };
+    let Some(post) = state.library.posts.get(id) else {
+        return Ok(Value::Null);
+    };
+    if post.revision != job.revision {
+        bail!("Post changed during recovery");
+    }
+    let next = job
+        .next_catalog()
+        .map(|(hash, data)| json!({"hash": hash, "metainfo": data}));
+    Ok(json!({
+        "id": id,
+        "revision": job.revision,
+        "operation": job.operation,
+        "magnet": post.magnet,
+        "synchronization": job.is_synchronization(),
+        "automatic": job.automatic(),
+        "error": job.error,
+        "next": next,
+    }))
+}
+
+fn edit_source(state: &State, manager: &PostManager, id: &str) -> Result<Value> {
+    let owned = state
+        .library
+        .posts
+        .get(id)
+        .map(|p| (p.magnet.as_str(), p.title.as_str()));
+    feedtorrent_core::library::edit_source(id, owned, Some(manager))
+}
+
+fn draft<'a>(state: &'a State, v: &Value) -> Result<(&'a Draft, u64, bool)> {
+    let creation = s(v, "owner_kind")? == "creation";
+    let id = s(v, "id")?;
+    if creation {
+        let item = feedtorrent_core::creation::get(&state.creation, state.draft_id(id))?;
+        Ok((&item.draft, item.revision, item.post))
+    } else {
+        let post = state.library.posts.get(id).context("Own post not found")?;
+        Ok((&post.draft, post.revision, true))
+    }
+}
+
+fn check_import(state: &State, v: &Value) -> Result<Value> {
+    let (draft, revision, _) = draft(state, v)?;
+    if v["revision"] != revision {
+        bail!("Draft changed");
+    }
+    if let Some(files) = v.get("files") {
+        let files = Vec::<feedtorrent_core::imports::Input>::deserialize(files)?;
+        feedtorrent_core::imports::validate(&files)?;
+        if !draft.pages.iter().any(|page| v["page"] == page.id) {
+            bail!("Page unavailable");
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn cleanup(state: &State, v: &Value) -> Result<Value> {
+    let graph = &state.retention;
+    let running = BTreeSet::<String>::deserialize(&v["running"]).unwrap_or_default();
+    let unavailable =
+        Option::<BTreeMap<String, String>>::deserialize(&v["unavailable"])?.unwrap_or_default();
+    let checks = feedtorrent_core::retention::CatalogChecks::new(unavailable);
+    let jobs = graph.jobs.values().map(|job| {
+        if let Err(error) = job.check_catalogs(graph, &checks) {
+            return json!({"job": job, "blocked": error.to_string(), "candidates": []});
+        }
+        let candidates = job
+            .remaining
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "delete": graph.may_delete(job.id, id),
+                    "busy": graph.writer_busy(job.id, id, &running),
+                })
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    POSTS.with(|posts| -> Result<()> {
-        let mut manager = posts.borrow_mut();
-        state.reconcile(&manager, &[], now)?;
-        feedtorrent_core::ownership::synchronize(
-            &feedtorrent_core::publishing::summary(&state.library, String::new()),
-            &mut manager,
-            v["elapsed"].as_u64().unwrap_or(0),
-            now,
-        )?;
-        state.reconcile(&manager, &records, now)?;
-        Ok(())
-    })?;
-    let checkpoint = serde_json::to_string(&state)?;
-    let changed = Some(checkpoint.as_str()) != saved;
-    APP.with(|app| *app.borrow_mut() = state);
-    CANDIDATE.with(|p| p.borrow_mut().take());
-    CREDENTIALS.with(|c| c.borrow_mut().clear());
-    Ok(json!({"checkpoint":changed.then_some(checkpoint),"capabilities":caps}))
+            .collect::<Vec<_>>();
+        json!({"job": job, "candidates": candidates})
+    });
+    Ok(Value::Array(jobs.collect()))
+}
+
+fn sign(app: &Application, v: &Value) -> Result<Value> {
+    let operation = n(v, "operation")?;
+    let post = app
+        .state
+        .library
+        .posts
+        .get(s(v, "id")?)
+        .context("Own post not found")?;
+    if post.pending.as_ref().is_none_or(|p| p.id != operation) {
+        bail!("Publication canceled or replaced");
+    }
+    let seed = app.unlock(operation)?;
+    let key = bep46::parse_magnet(&post.magnet)?;
+    let hash = unhex(s(v, "hash")?)?
+        .try_into()
+        .map_err(|_| anyhow!("Invalid infohash"))?;
+    let pointer = bep46::TorrentPointer::sign(
+        &Bep44Signer::from_seed(&seed),
+        hash,
+        s(v, "sequence")?.parse::<i64>()?,
+        key.salt().to_vec(),
+    )?;
+    Ok(signed(pointer.record()))
+}
+
+fn draft_image(state: &State, v: &Value) -> Result<Value> {
+    let post = state
+        .library
+        .posts
+        .get(s(v, "id")?)
+        .context("Own post not found")?;
+    if post.revision != n(v, "revision")? {
+        bail!("Draft changed; reload it before continuing");
+    }
+    Ok(json!(feedtorrent_core::images::draft_source(
+        &post.draft,
+        n(v, "page")?,
+        s(v, "path")?
+    )?))
+}
+
+fn image_hash(v: &Value) -> Result<Value> {
+    let metainfo = data(v, "metainfo")?;
+    let catalog = Feed::from_metainfo(&metainfo)?;
+    if hex(&catalog.infohash()) != s(v, "id")? {
+        bail!("Torrent identity mismatch")
+    }
+    let path = s(v, "path")?;
+    let entry = feedtorrent_core::images::attachment(&catalog, path)?;
+    if entry.length() != n(v, "length")? {
+        bail!("Image attachment changed")
+    }
+    Ok(json!(entry.sha1()))
+}
+
+fn entry_source(state: &State, v: &Value) -> Result<Value> {
+    let post = state
+        .library
+        .posts
+        .get(s(v, "id")?)
+        .context("Own post not found")?;
+    let unavailable = "Torrent reference unavailable";
+    let reference = feedtorrent_core::publishing::reader_torrent(
+        &post.draft,
+        n(v, "page").context(unavailable)?,
+        s(v, "infohash").context(unavailable)?,
+        Option::<&str>::deserialize(&v["sha256"]).context(unavailable)?,
+    )
+    .context(unavailable)?;
+    Ok(json!(reference))
+}
+
+fn preview_entry(v: &Value) -> Result<Value> {
+    let reference = serde_json::from_value(v["reference"].clone())?;
+    let bytes = metainfo::read(&reference)?;
+    let meta = inspect(&bytes)?;
+    let description = feedtorrent_core::metadata::describe(&meta)?;
+    let mut view = feedtorrent_core::content::preview(&bytes, description)?;
+    view["source"] = json!(bytes);
+    Ok(view)
+}
+
+// Compare at verification time. An author may already be downloading
+// a catalog from a different lookup, including one made by the reader.
+pub(super) fn competing_catalog(record: &MutableRecord) -> Value {
+    let id = hex(&record.key().target());
+    APP.with_borrow(|app| {
+        app.state
+            .library
+            .pending_catalog(&id)
+            .filter(|known| {
+                known.sequence == record.sequence() && known.value != record.value().as_bytes()
+            })
+            .map(feedtorrent_core::application::public_record)
+            .unwrap_or(Value::Null)
+    })
+}
+
+pub(super) fn permits_renewal(record: &feedtorrent_bep::bep44::MutableRecord) -> bool {
+    let id = feedtorrent_posts::hex(&record.key().target());
+    APP.with_borrow(|app| {
+        app.state
+            .library
+            .renewal_floor(&id)
+            .is_none_or(|floor| (record.sequence() as u64) >= floor)
+    })
+}
+
+pub(super) fn check_follow(posts: &PostManager, id: &str, key: &MutableKey) -> Result<()> {
+    APP.with_borrow(|app| {
+        app.state.retention.check_claim(&format!("followed:{id}"))?;
+        let view = feedtorrent_core::publishing::summary(&app.state.library, String::new());
+        feedtorrent_core::organization::check_follow(posts, &view, id, &bep46::format_magnet(key))
+    })
 }
 
 pub fn dispatch(op: &str, v: &Value) -> Result<Option<Value>> {
     let caps = Capabilities::web();
-    Ok(Some(match op {
-        "app_load"=>load(v, &caps)?,
-        "app_prepare"=>{
-            let request=if let Some(manifest)=v["manifest"].as_str(){Request::ImportKeys{manifest:feedtorrent_core::backup::keys_manifest(manifest)?,password:Password(s(v,"password")?.into())}}else{serde_json::from_value::<Request>(v["request"].clone())?};
-            let running:BTreeSet<String>=serde_json::from_value(v["running"].clone())?;
-            let now=n(v,"now")?;
-            match &request {
-                Request::Event {event:feedtorrent_core::application::Event::StartPublication}
-                    if APP.with(|app|app.borrow().next_publication(&running,now).is_none()) =>
-                        return Ok(Some(json!({"read_only":true,"reply":null}))),
-                Request::Creation {command:feedtorrent_core::creation::Action::List} =>
-                    return Ok(Some(APP.with(|app|json!({"read_only":true,"reply":feedtorrent_core::creation::list(&app.borrow().creation)})))),
-                Request::Creation {command:feedtorrent_core::creation::Action::GetDraft{id}} => {
-                    let draft=APP.with(|app|{
-                        let app=app.borrow();
-                        Ok::<_,anyhow::Error>(json!(feedtorrent_core::creation::get(&app.creation,app.draft_id(id))?))
-                    })?;
-                    return Ok(Some(json!({"read_only":true,"reply":draft})));
-                }
-                _=>{}
+    let value = match op {
+        "app_load" | "app_commit" => APP.with_borrow_mut(|app| -> Result<Value> {
+            let mut reply = if op == "app_load" {
+                app.load(v, &caps)?
+            } else {
+                app.commit(v)?
+            };
+            if v["domain"] == true && reply.get("read_sources").is_none() {
+                reply["domain"] = app_domain(&app.state, &caps, &[]).0;
             }
-            let entropy=entropy()?;
-            let transition=APP.with(|app|app.borrow().transition(request,ContextData{capabilities:&caps,running:&running,creating:n(v,"creating")? as usize,now,entropy:*entropy}))?;
-            prepare(transition)?
-        }
-        "app_restore_job"=>APP.with(|app|{let app=app.borrow();let id=s(v,"id")?;
-            let Some(job)=app.library.recoveries.get(id) else{return Ok(Value::Null)};
-            let Some(post)=app.library.posts.get(id) else{return Ok(Value::Null)};
-            if post.revision!=job.revision {bail!("Post changed during recovery");}
-            let next=job.wanted.iter().find(|(hash,_)|!job.catalogs.contains_key(*hash)).map(|(hash,data)|json!({"hash":hash,"metainfo":data}));
-            Ok::<_,anyhow::Error>(json!({"id":id,"revision":job.revision,"operation":job.operation,"magnet":post.magnet,"synchronization":job.is_synchronization(),"automatic":job.automatic(),"error":job.error,"next":next}))
+            Ok(reply)
         })?,
-        "app_restore_prepare"=>{
-            let mut state=APP.with(|app|app.borrow().clone());let id=s(v,"id")?;
-            let post=state.library.posts.get(id).context("Own post not found")?;
-            let job=state.library.recoveries.get_mut(id).context("Post recovery canceled")?;
-            if post.revision!=n(v,"revision")? || job.revision!=post.revision || job.operation!=n(v,"operation")? {bail!("Post changed during recovery");}
-            match s(v,"action")? {
-                "begin"=>{let remote=if v["record"].is_null(){None}else{Some(SignedRecord::from_record(&record(&v["record"])?))};job.begin(&post.magnet,remote)?;}
-                "catalog"=>{job.catalog(&post.magnet,serde_json::from_value(v["package"].clone())?,open)?;}
-                "error"=>{job.error=s(v,"error")?.into();job.phase="Post recovery failed".into();job.retry_at=n(v,"now")?.saturating_add(if job.waiting(){1000}else{30000});}
-                _=>bail!("Unsupported recovery action"),
-            }
-            let job=job.clone();
-            let complete=s(v,"action")?!="error" && job.finish(&mut state.library,id)?;
-            if complete{state.library.recoveries.remove(id);}else{state.library.recoveries.insert(id.into(),job);}
-            state.validate(&caps)?;
-            metainfo::store_state(&mut state, true)?;
-            prepare(Transition{state,reply:json!({"complete":complete}),effects:Vec::new()})?
+        "app_prepare" => APP.with_borrow_mut(|app| app.prepare(v, &caps))?,
+        "app_restore_prepare" => APP.with_borrow_mut(|app| app.prepare_restore(v, &caps))?,
+        "app_source_prepare" => APP.with_borrow_mut(|app| app.prepare_source(v, &caps))?,
+        "app_reconcile" => APP.with_borrow_mut(|app| app.reconcile(v))?,
+        "app_rollback" => {
+            APP.with_borrow_mut(|app| app.rollback(v));
+            Value::Null
         }
-        "app_source_prepare"=>{
-            let mut state=APP.with(|app|app.borrow().clone());
-            if let Some(post)=v["owner"].as_str().and_then(|owner|owner.strip_prefix("restoring:")) {
-                let job=state.library.recoveries.get(post).context("Post recovery canceled")?;let id=s(v,"id")?;
-                if !job.wanted.contains_key(id) || state.library.posts.get(post).is_none_or(|p|p.revision!=job.revision) {bail!("Catalog is not referenced by the restored post");}
-                state.retention.claim(&format!("own:{post}"),id,None)?;state.validate(&caps)?;
-                return Ok(Some(prepare(Transition{state,reply:Value::Null,effects:Vec::new()})?));
-            }
-            let origin=if let Some(owner)=v["owner"].as_str(){let (kind,id)=owner.split_once(':').context("Invalid source owner")?;Some(match kind{"followed"=>feedtorrent_core::retention::SourceOrigin::Followed{id:id.into()},"own"=>feedtorrent_core::retention::SourceOrigin::Publication{id:id.into(),operation:n(v,"operation")?},_=>bail!("Invalid source owner")})}else if v["origin"].is_null(){None}else{Some(serde_json::from_value::<feedtorrent_core::retention::SourceOrigin>(v["origin"].clone())?)};
-            let view=feedtorrent_core::publishing::view(&state.library,String::new());let id=s(v,"id")?;
-            let claim=POSTS.with(|p|feedtorrent_core::retention::source_claim(&state.retention,id,origin.as_ref(),Some(&view),p.borrow().suppressed(id),v["catalog_available"].as_bool().unwrap_or(false),v["catalog_reference"].as_bool().unwrap_or(false)))?;
-            claim.apply(&mut state.retention,id)?;state.validate(&caps)?;
-            prepare(Transition{state,reply:Value::Null,effects:Vec::new()})?
+        "app_sync_posts" => {
+            let publishing = APP.with_borrow(|app| {
+                feedtorrent_core::publishing::summary(&app.state.library, String::new())
+            });
+            POSTS.with_borrow_mut(|manager| {
+                ownership::synchronize(&publishing, manager, n(v, "now")?, n(v, "wall")?)
+            })?;
+            Value::Null
         }
-        "app_sync_posts"=>APP.with(|app|POSTS.with(|p|{
-            let mut manager=p.borrow_mut();
-            feedtorrent_core::ownership::synchronize(&feedtorrent_core::publishing::summary(&app.borrow().library,String::new()),&mut manager,n(v,"now")?,n(v,"wall")?)?;
-            Ok::<_,anyhow::Error>(Value::Null)
-        }))?,
+        "app_restore_job" => APP.with_borrow(|app| restore_job(&app.state, s(v, "id")?))?,
+        "app_edit_source" => APP.with_borrow(|app| {
+            POSTS.with_borrow(|posts| edit_source(&app.state, posts, s(v, "id")?))
+        })?,
+        "app_view" | "app_snapshot" => {
+            let transfers = transfers(v)?;
+            APP.with_borrow(|app| {
+                POSTS.with_borrow(|manager| {
+                    let posts = manager.views();
+                    let domain = app_view(&app.state, &posts, transfers, &caps);
+                    if op == "app_view" {
+                        return domain;
+                    }
+                    let mut snapshot = post_state(manager, &posts);
+                    snapshot["domain"] = domain;
+                    snapshot
+                })
+            })
+        }
+        "app_query" => APP.with_borrow(|app| {
+            POSTS.with_borrow(|posts| {
+                resources::query_with_projection(
+                    &app.state,
+                    posts,
+                    transfers(v)?,
+                    serde_json::from_value(v["data"].clone())?,
+                    serde_json::from_value(v["query"].clone())?,
+                    v["post_only"] == true,
+                )
+            })
+        })?,
+        "app_job" => APP.with_borrow(|app| {
+            let view = v
+                .get("projection")
+                .map(JobView::deserialize)
+                .transpose()?
+                .unwrap_or_default();
+            app.state.job_view(
+                s(v, "id")?,
+                n(v, "operation")?,
+                (!v["remote"].is_null()).then(|| v["remote"].clone()),
+                view,
+            )
+        })?,
+        "app_check_send" => APP.with_borrow(|app| -> Result<Value> {
+            let id = s(v, "id")?;
+            let external = POSTS.with_borrow(|posts| {
+                app.state
+                    .check_send(id, v["operation"].as_u64(), &v["record"], posts)
+            })?;
+            if v["catalogs"] != true {
+                return Ok(external);
+            }
+            // check_send already bound this record to the pending or confirmed
+            // operation. A legacy page map can omit the signed root.
+            let post = app
+                .state
+                .library
+                .posts
+                .get(id)
+                .context("Own post not found")?;
+            let signed = post
+                .pending
+                .as_ref()
+                .and_then(|p| p.signed.as_ref())
+                .or(post.record.as_ref())
+                .context("Publication has no signed record")?;
+            let payload = feedtorrent_bep::bep44::BencodedValue::parse(&signed.value)?;
+            let root = hex(&bep46::decode_payload(&payload)?);
+            let mut ids = BTreeSet::new();
+            if let Some(published) = post.published.as_ref().filter(|p| p.root == root) {
+                ids.extend(published.pages.values().map(|p| p.hash.clone()));
+            }
+            ids.insert(root);
+            ids.extend(post.pages.values().map(|p| p.hash.clone()));
+            if let Some(pending) = &post.pending {
+                ids.extend(pending.pages.values().map(|p| p.hash.clone()));
+            }
+            // v1 could persist a signed PUT with all its transfers paused.
+            // Respect reader suppression in older checkpoints without a pause marker.
+            let legacy_replay = post.pending.as_ref().is_some_and(|job| {
+                app.state.recovery_assets.contains_key(&job.id)
+                    && POSTS.with_borrow(|posts| !ids.iter().any(|id| posts.suppressed(id)))
+            });
+            Ok(json!({"external":external,"catalogs":ids,"legacy_replay":legacy_replay}))
+        })?,
+        "app_check_prepared" => {
+            APP.with_borrow(|app| {
+                app.state.check_prepared(
+                    s(v, "id")?,
+                    n(v, "operation")?,
+                    (!v["remote"].is_null()).then(|| v["remote"].clone()),
+                    v["record"].clone(),
+                )
+            })?;
+            Value::Null
+        }
+        "app_unlock" => {
+            let operation = n(v, "operation")?;
+            drop(APP.with_borrow(|app| app.unlock(operation))?);
+            Value::Null
+        }
+        "app_sign" => APP.with_borrow(|app| sign(app, v))?,
+        "app_has_credentials" => {
+            let operation = n(v, "operation").unwrap_or(0);
+            json!(APP.with_borrow(|app| app.has_credentials(operation)))
+        }
+        "app_cleanup" => APP.with_borrow(|app| cleanup(&app.state, v))?,
+        "app_preview_removal" => APP.with_borrow(|app| {
+            let graph = &app.state.retention;
+            let target = serde_json::from_value(v["target"].clone())?;
+            if let feedtorrent_core::retention::Target::Post { id, .. } = &target {
+                POSTS.with_borrow(|manager| check_subscription(manager, id, v))?;
+            }
+            let preview = graph.preview(target)?;
+            feedtorrent_core::retention::preview_value(graph, &preview, &transfers(v)?)
+        })?,
+        "app_check_import" => APP.with_borrow(|app| check_import(&app.state, v))?,
+        "app_image_source" => APP.with_borrow(|app| draft_image(&app.state, v))?,
+        "image_torrent_source" => {
+            let padding =
+                Option::<Vec<usize>>::deserialize(&v["padding_indices"])?.unwrap_or_default();
+            let source = feedtorrent_core::images::torrent_source(
+                &transfers(v)?,
+                s(v, "id")?,
+                s(v, "path")?,
+                &padding,
+            )?;
+            match source {
+                Some((index, name, length)) => {
+                    json!({"state": "ready", "index": index, "name": name, "length": length})
+                }
+                None => json!({"state": "pending"}),
+            }
+        }
+        "image_hash" => image_hash(v)?,
+        "image_mime" => {
+            feedtorrent_core::images::relative(s(v, "path")?)?;
+            json!(feedtorrent_core::images::mime(&data(v, "data")?))
+        }
+        "app_entry" => APP.with_borrow(|app| entry_source(&app.state, v))?,
+        "preview_entry" => preview_entry(v)?,
         "profile_record" => {
             let key = feedtorrent_core::publishing::profile_key(s(v, "key")?)?;
             let record = feedtorrent_core::application::parse_record(v["record"].clone())?;
             record.verify(&key)?;
             json!(serde_json::to_string(&record)?)
         }
-        "app_edit_source"=>APP.with(|app|POSTS.with(|p|{
-            let id=s(v,"id")?;let app=app.borrow();let manager=p.borrow();
-            if let Some(post)=app.library.posts.get(id){return Ok(json!({"magnet":post.magnet,"title":post.title,"record":null}));}
-            let post=manager.views().into_iter().find(|p|p.id==id).context("Post unavailable")?;
-            Ok::<_,anyhow::Error>(json!({"magnet":post.magnet,"title":post.name,"record":manager.latest_record(id)?.map(|record|serde_json::to_string(&record)).transpose()?}))
-        }))?,
-        "app_reconcile"=>{
-            let mut state=APP.with(|app|app.borrow().clone());let synchronized=POSTS.with(|p|state.reconcile(&p.borrow(),&transfers(v)?,n(v,"now")?))?;
-            if !synchronized && v["skip_unchanged"] == true && APP.with(|app| {
-                let current=app.borrow();
-                state.organization==current.organization && state.retention==current.retention
-                    && state.library.recoveries.len()==current.library.recoveries.len()
-            }) {
-                return Ok(Some(Value::Null));
+        "app_backup" => {
+            if v["full"].as_bool() == Some(true) {
+                bail!("Author backups are only supported by the native app");
             }
-            prepare(Transition{state,reply:Value::Null,effects:Vec::new()})?
+            let bytes = APP.with_borrow(|app| {
+                feedtorrent_core::backup::archive::export_keys(&app.state.library)
+            })?;
+            json!(hex(&bytes))
         }
-        "app_commit"=>{
-            let transition=CANDIDATE.with(|p|{let mut p=p.borrow_mut();if p.as_ref().is_none_or(|p|Some(p.token)!=v["token"].as_u64()){bail!("Application transaction superseded");}Ok(p.take().unwrap().transition)})?;
-            let mut effects=Vec::new();
-            for effect in transition.effects {match effect {
-                Effect::Publication(feedtorrent_core::publishing::CommandEffect::Credentials{operation,vault,password})=>{CREDENTIALS.with(|c|c.borrow_mut().insert(operation,(vault,password)));}
-                Effect::Publication(feedtorrent_core::publishing::CommandEffect::Cancel{id,operation})=>{if let Some(operation)=operation{CREDENTIALS.with(|c|c.borrow_mut().remove(&operation));}effects.push(json!({"type":"cancel_publication","id":id,"operation":operation}));}
-                Effect::CreateTorrent(draft)=>effects.push(json!({"type":"create_torrent","draft":draft})),
-                Effect::CancelCreation{id,operation}=>effects.push(json!({"type":"cancel_creation","id":id,"operation":operation})),
-                Effect::Unfollow(id)=>effects.push(json!({"type":"unfollow","id":id})),
-                Effect::Configure=>effects.push(json!({"type":"configure"})),
-            }}
-            let pending:BTreeSet<_>=transition.state.library.posts.values().filter_map(|f|f.pending.as_ref().map(|p|p.id)).collect();CREDENTIALS.with(|c|c.borrow_mut().retain(|id,_|pending.contains(id)));
-            APP.with(|app|*app.borrow_mut()=transition.state);json!({"effects":effects})
+        "app_read_backup" => {
+            json!(feedtorrent_core::backup::archive::keys_header(&unhex(s(
+                v, "archive"
+            )?)?)?)
         }
-        "app_rollback"=>{CANDIDATE.with(|p|{if p.borrow().as_ref().is_some_and(|p|Some(p.token)==v["token"].as_u64()){p.borrow_mut().take();}});Value::Null}
-        "app_view"=>APP.with(|app|{let app=app.borrow();let mut view=app.view();view["application_version"]=json!(env!("CARGO_PKG_VERSION"));view["capabilities"]=json!(caps);view["editable_posts"]=POSTS.with(|p|json!(feedtorrent_core::ownership::editable(&feedtorrent_core::publishing::summary(&app.library,String::new()),&p.borrow().views())));for post in view["publishing"]["posts"].as_array_mut().unwrap(){if let Some(job)=app.library.recoveries.get(post["id"].as_str().unwrap_or("")){let views=transfers(v)?;let totals=views.iter().filter(|t|job.wanted.contains_key(&t.id)).fold((0u64,0u64),|(verified,total),t|(verified.saturating_add(t.verified),total.saturating_add(t.total)));post["restoration"]=json!({"operation":job.operation,"phase":if job.phase=="Downloading post…" && views.iter().filter(|t|job.wanted.contains_key(&t.id)&&t.progress<1.0).all(|t|t.peers==0){"Waiting for peers…"}else{job.phase.as_str()},"error":job.error,"retry_at":job.retry_at,"verified":totals.0,"total":totals.1});}}view["sources"]=json!(app.sources());let transfer_views=transfers(v)?.into_iter().map(|mut t|{app.retention.decorate(&mut t);t}).collect::<Vec<_>>();view["transfers"]=json!(transfer_views);view["library_posts"]=POSTS.with(|p|resources::query(&app,&p.borrow(),transfers(v)?,BTreeMap::new(),resources::Query::Library))?["value"].clone();Ok::<_,anyhow::Error>(view)})?,
-        "app_query"=>APP.with(|app|POSTS.with(|p|resources::query(&app.borrow(),&p.borrow(),transfers(v)?,serde_json::from_value(v["data"].clone())?,serde_json::from_value(v["query"].clone())?)))?,
-        "app_job"=>APP.with(|app|app.borrow().job(s(v,"id")?,n(v,"operation")?,if v["remote"].is_null(){None}else{Some(v["remote"].clone())}))?,
-        "app_unlock"=>{CREDENTIALS.with(|c|{let c=c.borrow();let (vault,password)=c.get(&n(v,"operation")?).context("Publication credentials unavailable")?;drop(vault.unlock(password)?);Ok::<_,anyhow::Error>(())})?;Value::Null}
-        "app_sign"=>APP.with(|app|{let app=app.borrow();let operation=n(v,"operation")?;let id=s(v,"id")?;let f=app.library.posts.get(id).context("Own post not found")?;if f.pending.as_ref().is_none_or(|p|p.id!=operation){bail!("Publication canceled or replaced");}
-            CREDENTIALS.with(|c|{let credentials=c.borrow();let (vault,password)=credentials.get(&operation).context("Publication credentials unavailable")?;let seed=vault.unlock(password)?;let key=bep46::parse_magnet(&f.magnet)?;
-                let hash=unhex(s(v,"hash")?)?.try_into().map_err(|_|anyhow!("Invalid infohash"))?;
-                Ok::<_,anyhow::Error>(signed(bep46::TorrentPointer::sign(&Bep44Signer::from_seed(&seed),hash,s(v,"sequence")?.parse::<i64>()?,key.salt().to_vec())?.record()))
-            })})?,
-        "app_has_credentials"=>json!(CREDENTIALS.with(|c|c.borrow().contains_key(&n(v,"operation").unwrap_or(0)))),
-        "app_cleanup"=>APP.with(|app|{let app=app.borrow();json!(app.retention.jobs.values().map(|j|json!({"job":j,"candidates":j.remaining.iter().map(|id|json!({"id":id,"delete":app.retention.may_delete(j.id,id),"busy":app.retention.writer_busy(j.id,id,&serde_json::from_value::<BTreeSet<String>>(v["running"].clone()).unwrap_or_default())})).collect::<Vec<_>>()})).collect::<Vec<_>>())}),
-        "app_preview_removal"=>APP.with(|app|feedtorrent_core::retention::preview_value(&app.borrow().retention,&app.borrow().retention.preview(serde_json::from_value(v["target"].clone())?)?,&transfers(v)?))?,
-        "app_draft"=>APP.with(|app|{let app=app.borrow();if s(v,"owner_kind")?=="creation" {let d=feedtorrent_core::creation::get(&app.creation,app.draft_id(s(v,"id")?))?;Ok(json!({"draft":d.draft,"revision":d.revision}))}else{let p=app.library.posts.get(s(v,"id")?).context("Own post not found")?;Ok::<_,anyhow::Error>(json!({"draft":p.draft,"revision":p.revision}))}})?,
-        "image_torrent_source"=>{let source=feedtorrent_core::images::torrent_source(&transfers(v)?,s(v,"id")?,s(v,"path")?)?;match source{Some((index,name,length))=>json!({"state":"ready","index":index,"name":name,"length":length}),None=>json!({"state":"pending"})}}
-        "image_hash"=>{
-            let metainfo=data(v,"metainfo")?;
-            let catalog=Feed::from_metainfo(&metainfo)?;
-            if hex(&catalog.infohash())!=s(v,"id")?{bail!("Torrent identity mismatch")}
-            let path=s(v,"path")?;
-            let entry=catalog.entries().iter().find(|e|e.path().join("/")==path).context("Image attachment unavailable")?;
-            if entry.length()!=n(v,"length")?{bail!("Image attachment changed")}
-            json!(entry.sha1())
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feedtorrent_core::{publishing::PageRef, synchronization};
+
+    const ROOT: [u8; 20] = [23; 20];
+
+    fn recovering_post() -> Result<(State, String)> {
+        let signer = Bep44Signer::from_seed(&[47; 32]);
+        let key = MutableKey::new(signer.public_key(), vec![1])?;
+        let magnet = bep46::format_magnet(&key);
+        let pointer = bep46::TorrentPointer::sign(&signer, ROOT, 1, key.salt().to_vec())?;
+        let mut state = State::web();
+        state.library.vault = Some(Vault::create_with_entropy(
+            &Password("recovery test password".into()),
+            [47; 32],
+            [19; 28],
+        )?);
+        state.library = ownership::prepare(
+            &state.library,
+            magnet.clone(),
+            "Post".into(),
+            Some(SignedRecord::from_record(pointer.record())),
+        )?;
+        let id = hex(&key.target());
+        state
+            .library
+            .recoveries
+            .get_mut(&id)
+            .unwrap()
+            .begin(&magnet, None)?;
+        Ok((state, id))
+    }
+
+    #[test]
+    fn web_restoration_rejects_a_stale_transaction_after_reconciliation() -> Result<()> {
+        let (state, id) = recovering_post()?;
+        let mut app = Application::new();
+        app.state = state;
+        let old = restore_job(&app.state, &id)?;
+        let post = &app.state.library.posts[&id];
+        let key = bep46::parse_magnet(&post.magnet)?;
+        let mut manager = PostManager::new();
+        manager.follow(&post.magnet, Config::default(), 0)?;
+        let next = bep46::TorrentPointer::sign(
+            &Bep44Signer::from_seed(&[47; 32]),
+            [24; 20],
+            2,
+            key.salt().to_vec(),
+        )?;
+        manager.receive_record(&id, next.record().clone(), 1)?;
+        app.state.reconcile(&manager, &[], 2)?;
+        let current = restore_job(&app.state, &id)?;
+        assert_ne!(old["operation"], current["operation"]);
+        assert_eq!(current["synchronization"], false);
+        assert_eq!(app.state.library.recoveries[&id].record.sequence, 2);
+        let late = json!({"id":id, "revision":old["revision"], "operation":old["operation"],
+            "action":"error", "error":"Late failure", "now":3});
+        let err = app
+            .prepare_restore(&late, &Capabilities::web())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Post changed during recovery");
+        assert_eq!(current, restore_job(&app.state, &id)?);
+        assert_eq!(app.state.library.posts[&id].published_revision, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn web_restoration_remembers_a_conflicting_lookup_after_a_reader_update() -> Result<()> {
+        let (state, id) = recovering_post()?;
+        let mut app = Application::new();
+        app.state = state;
+        let signer = Bep44Signer::from_seed(&[47; 32]);
+        let left = bep46::TorrentPointer::sign(&signer, [24; 20], 2, vec![1])?;
+        let right = bep46::TorrentPointer::sign(&signer, [25; 20], 2, vec![1])?;
+        assert!(synchronization::observe(
+            &mut app.state.library,
+            &id,
+            SignedRecord::from_record(left.record())
+        )?);
+        let old = restore_job(&app.state, &id)?;
+        let begin = json!({"id":id, "revision":old["revision"], "operation":old["operation"],
+            "action":"begin", "record":feedtorrent_core::application::public_record(&SignedRecord::from_record(right.record()))});
+        let candidate = app.prepare_restore(&begin, &Capabilities::web())?;
+        app.commit(&candidate)?;
+        let view = feedtorrent_core::publishing::summary(&app.state.library, String::new());
+        assert_eq!(view.renewal_floor[&id], 3);
+        assert_eq!(app.state.library.recoveries[&id].record.sequence, 1);
+        assert_ne!(old["operation"], restore_job(&app.state, &id)?["operation"]);
+        assert_eq!(app.state.library.posts[&id].published_revision, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn web_view_keeps_sync_operations_and_local_catalogs() -> Result<()> {
+        let (mut state, id) = recovering_post()?;
+        let root = hex(&ROOT);
+        state.retention.pin(&root)?;
+        let post = state.library.posts.get_mut(&id).unwrap();
+        let magnet = post.magnet.clone();
+        let mut manager = PostManager::new();
+        manager.follow(&magnet, Config::default(), 0)?;
+        post.state = "Published".into();
+        post.signed_revision = post.revision;
+        post.published_revision = post.revision;
+        post.published_sequence = Some(1);
+        post.pages.insert(
+            1,
+            PageRef {
+                hash: root.clone(),
+                fingerprint: String::new(),
+            },
+        );
+        let next =
+            bep46::TorrentPointer::sign(&Bep44Signer::from_seed(&[47; 32]), [24; 20], 2, vec![1])?;
+        assert!(synchronization::observe(
+            &mut state.library,
+            &id,
+            SignedRecord::from_record(next.record())
+        )?);
+        let job = &state.library.recoveries[&id];
+        assert!(job.is_synchronization());
+        assert!(state.view()["publishing"]["posts"][0]
+            .get("restoration")
+            .is_none());
+        let transfer = Transfer {
+            id: root.clone(),
+            ..Default::default()
+        };
+        let view = app_view(
+            &state,
+            &manager.views(),
+            vec![transfer.clone()],
+            &Capabilities::web(),
+        );
+        let post = &view["publishing"]["posts"][0];
+        assert_eq!(post["restoration"]["operation"], job.operation);
+        assert!(post["synchronization"].is_object());
+        assert_eq!(view["transfers"][0]["pinned"], true);
+        assert_eq!(view["editable_posts"], json!([id]));
+        assert_eq!(view["library_posts"][0]["representative"], root);
+
+        APP.with_borrow_mut(|app| app.state = state);
+        POSTS.set(manager);
+        let mut expected = crate::dispatch(json!({"op":"state"}))?;
+        expected["domain"] = crate::dispatch(json!({"op":"app_view", "transfers":[transfer]}))?;
+        assert_eq!(expected["domain"], view);
+        assert_eq!(
+            crate::dispatch(json!({"op":"app_snapshot", "transfers":[transfer]}))?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_incomplete_recovery_downloads_can_wait_for_peers() -> Result<()> {
+        let (state, id) = recovering_post()?;
+        let operation = state.library.recoveries[&id].operation;
+        APP.with_borrow_mut(|app| app.state = state);
+        let transfer = |verified, peers| Transfer {
+            id: hex(&ROOT),
+            verified,
+            total: 100,
+            progress: verified as f64 / 100.0,
+            peers,
+            ..Default::default()
+        };
+        for (verified, peers, phase) in [
+            (50, 0, "Waiting for peers…"),
+            (50, 2, "Downloading post…"),
+            (100, 2, "Downloading post…"),
+            (100, 0, "Downloading post…"),
+        ] {
+            let view = super::dispatch(
+                "app_view",
+                &json!({"transfers":[transfer(verified, peers)]}),
+            )?
+            .unwrap();
+            let status = &view["publishing"]["posts"][0]["restoration"];
+            assert_eq!(status["operation"], operation);
+            assert_eq!(status["verified"], verified);
+            assert_eq!(status["total"], 100);
+            assert_eq!(status["phase"], phase);
         }
-        "app_image_source"=>APP.with(|app|{let app=app.borrow();let p=app.library.posts.get(s(v,"id")?).context("Own post not found")?;if p.revision!=n(v,"revision")?{bail!("Draft changed; reload it before continuing");}Ok::<_,anyhow::Error>(json!(feedtorrent_core::images::draft_source(&p.draft,n(v,"page")?,s(v,"path")?)?))})?,
-        "app_backup"=>{
-            if v["full"].as_bool()==Some(true){bail!("Author backups are only supported by the native app");}
-            APP.with(|app|Ok::<_,anyhow::Error>(json!(hex(&feedtorrent_core::backup::archive::export_keys(&app.borrow().library)?))))?
-        }
-        "app_read_backup"=>json!(feedtorrent_core::backup::archive::keys_header(&unhex(s(v,"archive")?)?)?),
-        "image_mime"=>{feedtorrent_core::images::relative(s(v,"path")?)?;json!(feedtorrent_core::images::mime(&data(v,"data")?))},
-        "preview_content"=>{let bytes=data(v,"data")?;let meta=inspect(&bytes)?;let description=feedtorrent_core::content::Description{id:s(&meta,"id")?.into(),name:s(&meta,"name")?.into(),total:n(&meta,"total")?,error:String::new(),is_private:false,creation_date:meta["creation_date"].as_u64(),files:super::describe_metadata(&meta).context("Invalid torrent")?.files};feedtorrent_core::content::preview(&bytes,description)?},
-        _=>return Ok(None)
-    }))
+        Ok(())
+    }
 }

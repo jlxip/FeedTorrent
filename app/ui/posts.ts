@@ -4,12 +4,13 @@ import { capabilities } from './services.js';
 import { isPostReading } from './post-read.js';
 import { SourcePreview, type PreviewTitle } from './source-preview.js';
 import { navigateFromMagnet } from './magnet-url.js';
-import { ReadingVersion, withQuery } from './post-version.js';
+import { ReadingVersion, postRoot, torrentRoute } from './post-version.js';
 import { torrentImages } from './images.js';
 import type { MarkdownNode } from './markdown.js';
 import {
   plainClick,
   postTitle,
+  uniqueLink,
   resolvingPost,
   ReaderHistory,
   type Crumb,
@@ -19,7 +20,7 @@ import {
   ContentReader,
   ContentPage,
   PostHistory,
-  torrentRoute,
+  entryTorrentLink,
   type ContentHost,
 } from './content.js';
 import type {
@@ -67,6 +68,21 @@ const emptyPostDraft = (): PostDraft => ({
   limit: '8',
   unlimited: false,
 });
+const entryKey = (post: string, catalog: string, index: number) =>
+  post + '/' + catalog + '/' + index;
+type ReadReceipt = {
+  command: Extract<Command, { type: 'mark_catalog_read' }>;
+  sending: boolean;
+  error: string;
+};
+const catalogVisit = () => ({
+  lookups: new Map<string, symbol>(),
+  reads: new Map<string, ReadReceipt>(),
+  childConfirmed: false,
+  pageError: '',
+  error: '',
+});
+
 export class PostsUI {
   private state: Snapshot | null = null;
   private connected = false;
@@ -82,24 +98,20 @@ export class PostsUI {
   private pendingTrail: Crumb[] | null = null;
   private body: MarkdownNode | null = null;
   private bodyLoaded = false;
-  private busy = new Set<number>();
+  private visit = catalogVisit();
+  private busy = new Set<string>();
   private page: CatalogPage | null = null;
   private request = 0;
   private signature = '';
-  private viewRoute = '';
+  // Post operations survive a newly discovered catalog on the same route.
+  private route = { hash: '', error: '' };
   private initialRoute = '';
-  private readKey = '';
-  private readPending = new Map<
-    string,
-    { post: string; catalog: string; sequence: string | null }
-  >();
-  private readSending = new Set<string>();
-  private readError = '';
+  private readPending = new Set<ReadReceipt>();
   private copyContext = '';
   private copyRequest = 0;
   private copying = false;
   private editButton = button('Edit', () => void this.edit(), 'outline');
-  private editing = false;
+  private editing?: { id: string; instance?: string };
   private linkedExisting: ((source: InspectedSource) => Promise<string | null>) | null = null;
   private followRequest = 0;
   private preview: SourcePreview;
@@ -129,8 +141,7 @@ export class PostsUI {
     );
     $('post-copy').onclick = () => void this.copyMagnet();
     $('post-refresh').onclick = () => {
-      this.readKey = '';
-      this.readError = '';
+      this.clearActionError();
       void this.run({ type: 'refresh_post', id: this.postId });
     };
     $<HTMLInputElement>('post-unlimited').onchange = () => {
@@ -167,7 +178,11 @@ export class PostsUI {
       limit: $<HTMLInputElement>('post-limit').value,
       unlimited: $<HTMLInputElement>('post-unlimited').checked,
     };
-    this.draft = draft;
+    const fields = Object.keys(draft) as (keyof PostDraft)[];
+    if (fields.some((key) => this.draft[key] !== draft[key])) {
+      this.draft = draft;
+      ++this.followRequest;
+    }
   }
   private fillDraft(draft: PostDraft) {
     this.fill(draft.uri, {
@@ -214,6 +229,8 @@ export class PostsUI {
     submit.disabled = true;
     const request = this.followRequest,
       existing = this.linkedExisting;
+    const current = () =>
+      request === this.followRequest && $<HTMLDialogElement>('post-dialog').open;
     try {
       const unlimited = $<HTMLInputElement>('post-unlimited').checked;
       const mib = Number($<HTMLInputElement>('post-limit').value);
@@ -234,6 +251,7 @@ export class PostsUI {
         { type: 'inspect_source', uri },
         false,
       )) as InspectedSource;
+      if (!current()) return;
       if (inspected.kind !== 'post') {
         $<HTMLInputElement>('post-magnet').setAttribute('aria-invalid', 'true');
         throw Error('Enter a BEP 46 post magnet');
@@ -241,7 +259,7 @@ export class PostsUI {
       const id = inspected.id;
       if (existing) {
         const route = await existing(inspected);
-        if (request !== this.followRequest || !$<HTMLDialogElement>('post-dialog').open) return;
+        if (!current()) return;
         if (route) {
           this.draft = emptyPostDraft();
           this.fillDraft(this.draft);
@@ -253,7 +271,7 @@ export class PostsUI {
       if (!this.state?.posts.some((f) => f.id === id)) {
         await this.host.call({ type: 'follow_post', uri, config });
       }
-      if (request !== this.followRequest || !$<HTMLDialogElement>('post-dialog').open) return;
+      if (!current()) return;
       this.host.followed();
       this.draft = emptyPostDraft();
       this.fillDraft(this.draft);
@@ -261,19 +279,24 @@ export class PostsUI {
       this.signature = '';
       navigateFromMagnet(`#/posts/${id}`, isPostReading());
     } catch (e) {
+      if (!current()) return;
       $('follow-error').textContent = String(e);
       if (/BEP 46|InvalidMagnet|InvalidKey|magnet link|infohash/i.test(String(e)))
         $('post-magnet').setAttribute('aria-invalid', 'true');
     } finally {
       this.submitting = false;
-      submit.disabled = !this.connected;
+      submit.disabled = !this.connected || !this.state?.ready;
     }
   }
-  private showError(message: string) {
-    const error = $('post-error');
-    if (error.firstElementChild!.textContent !== message)
-      error.firstElementChild!.textContent = message;
-    error.hidden = !message;
+  private clearActionError() {
+    if (!this.route.error && !this.visit.error) return;
+    this.route.error = this.visit.error = '';
+    this.draw();
+  }
+  private actionError() {
+    const messages = new Set([this.route.error, this.visit.error]);
+    for (const { error } of this.visit.reads.values()) if (error) messages.add(error);
+    return [...messages].filter(Boolean).join('\n');
   }
   private post() {
     return this.state?.posts.find((f) => f.id === this.postId);
@@ -325,55 +348,99 @@ export class PostsUI {
   }
   private async edit() {
     const id = this.postId,
-      route = location.hash;
+      visit = this.route,
+      instance = this.state?.publishing.posts.find((p) => p.id === this.postId)?.instance;
+    const current = () =>
+      this.current(visit) &&
+      (instance === undefined ||
+        this.state?.publishing.posts.find((p) => p.id === id)?.instance === instance);
     if (!id || this.editing) return;
-    this.editing = true;
+    this.clearActionError();
+    const editing = { id, instance };
+    this.editing = editing;
     this.editButton.disabled = true;
     try {
-      const result = await this.host.call({ type: 'prepare_post_edit', id });
-      if (this.postId === id && location.hash === route) location.hash = `#/own/${result.id}`;
+      const result = await this.host.call({ type: 'prepare_post_edit', id, instance });
+      if (current()) location.hash = `#/own/${result.id}`;
     } catch (error) {
-      if (this.postId === id && location.hash === route) this.showError(String(error));
+      if (current()) {
+        visit.error = String(error);
+        this.draw();
+      }
     } finally {
-      this.editing = false;
-      this.editButton.disabled = !this.connected;
+      if (this.editing === editing) {
+        this.editing = undefined;
+        this.editButton.disabled = !this.connected;
+      }
     }
   }
   private async run(command: Command) {
+    const visit = this.visit,
+      owner = command.type === 'refresh_post' ? this.route : visit;
     try {
       await this.host.call(command);
+      if (!this.current(visit) || command.type !== 'refresh_post') return;
+      visit.reads.delete(this.catalogId);
       this.signature = '';
       this.render(this.state, this.connected);
     } catch (e) {
-      this.showError(String(e));
+      if (this.current(owner)) {
+        owner.error = String(e);
+        this.draw();
+      }
     }
   }
-  private markRead(post: string, catalog: string, sequence: string | null) {
-    const key = `${post}/${catalog}/${sequence || ''}`;
-    if (this.readKey !== key) {
-      this.readKey = key;
-      this.readPending.set(key, { post, catalog, sequence });
+  private markRead(
+    post: string,
+    catalog: string,
+    sequence: string | null,
+    observed: string | null | undefined,
+  ) {
+    const previous = this.visit.reads.get(catalog);
+    if (previous) {
+      // The version can resolve after dispatch. Keep the same receipt for
+      // retries and for explicit links to that revision.
+      if (sequence !== null && previous.command.sequence === null)
+        previous.command = { ...previous.command, sequence };
+      return;
     }
+    const through = sequence === null ? (observed ?? undefined) : undefined;
+    if (sequence === null && through === undefined) return;
+    const receipt = [...this.readPending].find(
+      ({ command: c }) =>
+        c.post === post &&
+        c.catalog === catalog &&
+        (sequence === null ? c.through === through : c.sequence === sequence),
+    ) ?? {
+      command: { type: 'mark_catalog_read' as const, post, catalog, sequence, through },
+      sending: false,
+      error: '',
+    };
+    this.visit.reads.set(catalog, receipt);
+    this.readPending.add(receipt);
     this.flushRead();
   }
   private flushRead() {
     if (!this.connected || !this.state?.ready) return;
-    for (const [key, intent] of this.readPending) {
-      if (this.readSending.has(key)) continue;
-      this.readSending.add(key);
-      void this.host
-        .call({ type: 'mark_catalog_read', ...intent })
-        .then(() => {
-          this.readPending.delete(key);
-          this.readError = '';
-        })
-        .catch((e) => {
-          this.readError = `Could not save reading state: ${e}`;
-          this.showError(this.readError);
-        })
-        .finally(() => {
-          this.readSending.delete(key);
-        });
+    for (const receipt of this.readPending) if (!receipt.sending) void this.sendReceipt(receipt);
+  }
+  private async sendReceipt(receipt: ReadReceipt) {
+    const { command, error } = receipt;
+    receipt.sending = true;
+    try {
+      await this.host.call(command);
+      this.readPending.delete(receipt);
+      receipt.error = '';
+    } catch (e) {
+      receipt.error = `Could not save reading state: ${e}`;
+    } finally {
+      receipt.sending = false;
+      if (
+        error !== receipt.error &&
+        this.route.hash === location.hash &&
+        this.visit.reads.get(command.catalog) === receipt
+      )
+        this.draw();
     }
   }
   openInitial(id: string) {
@@ -381,12 +448,33 @@ export class PostsUI {
     this.initialRoute = location.hash;
     return true;
   }
+  private resetCatalog(id: string) {
+    this.catalogId = id;
+    this.visit = catalogVisit();
+    this.request++;
+    this.loading = false;
+    this.signature = '';
+    this.page = null;
+    this.body = null;
+    this.bodyLoaded = false;
+  }
+  private current(visit: typeof this.route | typeof this.visit) {
+    return (this.route === visit || this.visit === visit) && this.route.hash === location.hash;
+  }
   render(state: Snapshot | null, connected: boolean) {
     if (location.hash !== this.initialRoute) this.initialRoute = '';
     this.state = state;
     this.connected = connected;
+    if (
+      this.editing &&
+      state?.publishing.posts.find((p) => p.id === this.editing?.id)?.instance !==
+        this.editing.instance
+    )
+      this.editing = undefined;
     this.flushRead();
-    const route = location.hash.split('/'),
+    const root = postRoot(),
+      route = root.split('/'),
+      nested = torrentRoute(),
       active = route[1] === 'posts';
     const isLibrary = !active && !isPostReading() && route[1] !== 'own' && route[1] !== 'new';
     $('transfer-view').hidden = !isLibrary;
@@ -400,42 +488,32 @@ export class PostsUI {
         state?.editable_posts?.includes(this.postId) ||
         state?.publishing.posts.some((p) => p.id === this.postId)
       );
-    this.editButton.disabled = !connected || this.editing;
-    for (const id of ['post-submit', 'post-refresh'])
-      $<HTMLButtonElement>(id).disabled = !connected || !state?.ready;
-    this.localHistory.update(
-      'followed',
-      active && !torrentRoute() ? this.postId : null,
-      state,
-      connected,
-    );
+    this.editButton.disabled = !connected || !!this.editing;
+    const unavailable = !connected || !state?.ready;
+    $<HTMLButtonElement>('post-submit').disabled = unavailable || this.submitting;
+    $<HTMLButtonElement>('post-refresh').disabled = unavailable;
+    this.localHistory.update('followed', active && !nested ? this.postId : null, state, connected);
     if (!active) {
       this.version.update(null, connected);
       this.content.leave();
       this.position.leave();
-      if (this.viewRoute) {
-        this.viewRoute = '';
-        this.request++;
-        this.loading = false;
+      if (this.route.hash) {
+        this.route = { hash: '', error: '' };
+        this.resetCatalog('');
       }
       $('post-help').hidden = true;
       return;
     }
-    if (this.viewRoute !== location.hash) {
-      const previous = this.viewRoute,
+    if (this.route.hash !== location.hash) {
+      const previous = this.route.hash,
         departing = this.content.crumbs(),
-        descended = !!previous && location.hash.startsWith(previous + '/torrent/');
+        // A link can acquire the resolved sequence while its parent keeps
+        // the original URL in browser history.
+        descended =
+          !!previous && (nested?.base === previous || nested?.base === this.version.href(previous));
       const priorTrail = descended ? (departing.length ? departing : this.trail) : [];
-      this.viewRoute = location.hash;
-      this.request++;
-      this.loading = false;
-      this.signature = '';
-      this.catalogId = '';
-      this.readKey = '';
-      this.readError = '';
-      this.page = null;
-      this.body = null;
-      this.bodyLoaded = false;
+      this.route = { hash: location.hash, error: '' };
+      this.resetCatalog('');
       this.position.enter();
       const saved = this.position.saved();
       this.offset = saved?.offset || 0;
@@ -448,17 +526,14 @@ export class PostsUI {
     }
     const f = this.post();
     if (!f) {
+      if (this.catalogId) this.resetCatalog('');
+      $('catalog-pages').hidden = true;
       this.reader.dates(null);
       this.version.update(null, connected);
       this.content.leave();
       this.reader.content('unavailable', null);
       this.reader.breadcrumbs([]);
-      this.reader.header.update({
-        title: state?.ready ? 'Post unavailable' : resolvingPost,
-        resolving: !state?.ready,
-        connected,
-        noTorrent: true,
-      });
+      this.draw();
       this.reader.entries([], !!state);
       $('post-new-version').hidden = true;
       return;
@@ -470,32 +545,25 @@ export class PostsUI {
       this.initialRoute && !this.bodyLoaded ? '' : this.catalogId || this.position.saved()?.catalog;
     const target = route[3] || pinned || f.available || f.head || '';
     if (f.available || this.bodyLoaded) this.initialRoute = '';
-    if (target !== this.catalogId) {
-      this.request++;
-      this.loading = false;
-      this.readError = '';
-      this.catalogId = target;
-      this.signature = '';
-      this.bodyLoaded = false;
-      this.body = null;
-      this.page = null;
-      this.readKey = '';
-    }
-    this.version.update(
+    if (target !== this.catalogId) this.resetCatalog(target);
+    const headSequence = f.head_sequence ?? f.sequence;
+    const selection = this.version.update(
       {
         post: f.id,
         catalog: target,
-        sequence: route[4] && route[4] !== 'torrent' ? route[4] : undefined,
+        through: f.sequence,
+        sequence: route[4] || undefined,
       },
       connected,
-      target === f.head ? f.sequence : undefined,
+      target === f.head ? headSequence : undefined,
     );
     const c = f.catalogs.find((c) => c.id === target);
     if (target && (c || /^\d+$/.test(route[4] || '')))
-      this.markRead(f.id, target, /^\d+$/.test(route[4] || '') ? route[4] : null);
-    if (!this.trail.length) this.trail = [{ name, href: location.hash.split('/torrent/')[0] }];
+      this.markRead(f.id, target, selection, this.version.through);
+    if (!this.trail.length) this.trail = [{ name, href: root }];
     else this.trail[0].name = name;
-    if (this.trail.length > 1 && c?.name) this.trail[this.trail.length - 1].name = c.name;
+    const last = this.trail[this.trail.length - 1];
+    if (this.trail.length > 1 && c?.name && !last.href.includes('/torrent/')) last.name = c.name;
     this.position.patch({ catalog: target, offset: this.offset, trail: this.trail });
     const age =
       f.last_checked_ms === null
@@ -516,8 +584,7 @@ export class PostsUI {
     ]
       .filter(Boolean)
       .join(' · ');
-    const nested = torrentRoute(),
-      latest = this.newerCatalog(target);
+    const latest = this.newerCatalog(target);
     $('post-new-version').hidden = !latest;
     $('post-version-status').textContent = latest?.ready
       ? 'New version available'
@@ -526,25 +593,41 @@ export class PostsUI {
         : '';
     $<HTMLButtonElement>('post-open-latest').disabled = !connected || !latest?.ready;
     $('post-open-latest').onclick = () => {
-      if (latest?.ready) this.go(latest.id, name, true, f.sequence);
+      if (latest?.ready) this.go(latest.id, name, true, headSequence);
     };
     if (nested) {
+      // The child can have become a published root since its parent opened.
+      // Keep the child's own bound on Back and reload, even while loading.
+      const nestedThrough = this.position.saved()?.nestedThrough ?? f.sequence ?? undefined;
+      this.position.patch({ nestedThrough });
       $('post-history').hidden = true;
       $('catalog-pages').hidden = true;
       const catalog = f.catalogs.find((c) => c.id === nested.id);
-      const crumbs = this.trail.length
-          ? [...this.trail]
-          : [{ name, href: `#/posts/${f.id}/${target}` }],
+      const markChild = () => {
+        if (catalog && catalog.id !== target) this.markRead(f.id, catalog.id, null, nestedThrough);
+      };
+      // A link in the reader already identifies the child. Direct URLs must
+      // wait for read_content to confirm the parent's reference.
+      const entryKind = this.position.saved()?.entryKind;
+      if (entryKind === 'catalog' || this.visit.childConfirmed) markChild();
+      // Keep the immediate parent's original URL for Back. Earlier levels
+      // must use the selection in the link, even while it is still loading.
+      const crumbs = this.trail.filter((c) => !c.href.includes('/torrent/')),
+        parents = this.trail.slice(crumbs.length),
         parts = location.hash.split('/');
-      for (let i = 4; i < parts.length - 1; i++)
-        if (
-          /^[0-9a-f]{40}$/.test(parts[i]) &&
-          !crumbs.some((c) => c.href === parts.slice(0, i + 1).join('/'))
-        )
-          crumbs.push({
-            name: state?.transfers.find((t) => t.id === parts[i])?.name || 'Catalog',
-            href: parts.slice(0, i + 1).join('/'),
-          });
+      if (parents.length && crumbs.length)
+        crumbs[crumbs.length - 1] = { ...crumbs[crumbs.length - 1], href: root };
+      let depth = 0;
+      for (let i = 4; i < parts.length - 1; i++) {
+        const id = parts[i];
+        if (parts[i - 1] !== 'torrent' || !/^[0-9a-f]{40}$/.test(id)) continue;
+        const parent = parents[depth++],
+          href = parts.slice(0, i + 1).join('/');
+        crumbs.push({
+          name: parent?.name || state?.transfers.find((t) => t.id === id)?.name || 'Catalog',
+          href: parent && href === nested.base ? parent.href : href,
+        });
+      }
       this.content.render({
         id: nested.id,
         parent: nested.parent,
@@ -564,8 +647,10 @@ export class PostsUI {
         catalogState: catalog?.state,
         otherApproval: latest?.id !== nested.id ? this.otherApproval(latest?.id) : undefined,
         error: catalog?.error || latest?.error || f.error || state?.post_error,
+        actionError: () => this.actionError(),
+        entryPending: (catalog, index) => this.entryPending(catalog, index),
         link: (href) => this.version.href(href),
-        historyLink: (id) => withQuery('#/library/' + id, new URLSearchParams({ post: f.id })),
+        historyPost: f.id,
         entryDownload: f.catalogs.some((c) => c.id === nested.id)
           ? (e) =>
               this.downloadContent(e.infohash!, {
@@ -575,11 +660,12 @@ export class PostsUI {
                 index: e.index,
               })
           : undefined,
-        shown: async (data) => {
-          const catalog = f.catalogs.find((c) => c.id === data.id),
-            key = f.id + '/' + data.id;
-          if (data.kind === 'catalog' && catalog && this.readKey !== key)
-            this.markRead(f.id, data.id, null);
+        shown: (data) => {
+          // A history pointer can share a hash with an ordinary torrent row.
+          if (entryKind !== 'torrent' && data.kind === 'catalog') {
+            this.visit.childConfirmed = true;
+            markChild();
+          }
         },
         download: async (data) => {
           if (
@@ -654,14 +740,12 @@ export class PostsUI {
         this.bodyLoaded = true;
         this.draw();
       }
+      this.visit.pageError = '';
       if (page.catalog.ready && this.bodyLoaded) {
         this.position.restore();
       }
     } catch (e) {
-      if (current()) {
-        this.readError = String(e);
-        this.showError(this.readError);
-      }
+      if (current()) this.visit.pageError = String(e);
     } finally {
       if (current()) {
         this.loading = false;
@@ -679,20 +763,31 @@ export class PostsUI {
     const t = this.state?.transfers.find((t) => t.id === id);
     return t?.state === 'Awaiting approval' && t.files.length ? t.id : undefined;
   }
+  // A local redraw must not request a new page or submit reading receipts.
   private draw() {
-    if (torrentRoute()) return;
+    const f = this.post();
+    if (!f) {
+      this.reader.header.update({
+        title: this.state?.ready ? 'Post unavailable' : resolvingPost,
+        error: this.actionError(),
+        resolving: !this.state?.ready,
+        connected: this.connected,
+        noTorrent: true,
+      });
+      return;
+    }
+    if (torrentRoute()) return this.content.draw();
     const page = this.page,
-      f = this.post(),
-      c = f?.catalogs.find((c) => c.id === this.catalogId),
+      c = f.catalogs.find((c) => c.id === this.catalogId),
       t = this.state?.transfers.find((t) => t.id === this.catalogId);
     const latest = this.newerCatalog(this.catalogId);
-    const name = f ? postTitle(f) : 'Post unavailable';
+    const name = postTitle(f);
     const title = this.trail.length > 1 ? c?.name || name : name;
     const status = this.catalogId
       ? c?.state || page?.catalog.state || 'Waiting for metadata'
       : resolvingPost;
     const age =
-      f?.last_checked_ms == null
+      f.last_checked_ms == null
         ? 'Not checked yet'
         : `${Math.floor(Math.max(0, (this.state?.post_time_ms || 0) - f.last_checked_ms) / 60000)} min since check`;
     this.reader.header.update({
@@ -709,21 +804,25 @@ export class PostsUI {
         !title &&
         !this.catalogId &&
         this.connected &&
-        !f?.error &&
+        !f.error &&
         !this.state?.post_error &&
-        !this.readError,
+        !this.visit.pageError,
       otherApproval: this.otherApproval(latest?.id),
       connected: this.connected,
       total: c?.total,
-      error: f?.error || this.state?.post_error || c?.error || latest?.error || this.readError,
+      error: [
+        f.error || this.state?.post_error || c?.error || latest?.error,
+        this.visit.pageError,
+        this.actionError(),
+      ]
+        .filter(Boolean)
+        .join('\n'),
       source: name,
-      info: f
-        ? `${{ current_catalog: 'Follow new', mirror_catalogs: 'Mirror old', latest_recursive_mirror: 'Latest recursive mirror', mirror_all: 'Full recursive mirror' }[f.mode]} · ${age} · ${this.version.text}`
-        : '',
+      info: `${{ current_catalog: 'Follow new', mirror_catalogs: 'Mirror old', latest_recursive_mirror: 'Latest recursive mirror', mirror_all: 'Full recursive mirror' }[f.mode]} · ${age} · ${this.version.text}`,
       action: (cmd) => this.host.call(cmd),
       remove: () => this.host.remove(this.catalogId),
       download:
-        !t && f && this.catalogId
+        !t && this.catalogId
           ? () => this.host.call({ type: 'open_catalog', post: f.id, id: this.catalogId })
           : undefined,
     });
@@ -756,7 +855,7 @@ export class PostsUI {
             : undefined,
       },
     );
-    const entries = (page?.entries || []).map((e) => this.entry(e));
+    const entries = page?.entries.map((e) => this.entry(page, e, 'row')) || [];
     this.reader.entries(entries, !!page?.catalog.ready && this.bodyLoaded);
     const pager = $('catalog-pages');
     pager.hidden = !page || page.total <= 100;
@@ -777,7 +876,17 @@ export class PostsUI {
     $('catalog-previous').onclick = () => move(Math.max(0, this.offset - 100));
     $('catalog-next').onclick = () => move(this.offset + 100);
   }
-  private entry(e: PostEntry): ReaderEntry {
+  private entryPending(catalog: string, index: number) {
+    return this.busy.has(entryKey(this.postId, catalog, index));
+  }
+  private entry(page: CatalogPage, e: PostEntry, origin: 'row' | 'link'): ReaderEntry {
+    const disabled =
+      !this.connected || !this.page?.catalog.ready || this.entryPending(this.catalogId, e.index);
+    const action = (run: () => Promise<void>) => () => {
+      // A link already cleared the previous alert when the lookup started.
+      if (origin === 'row') this.clearActionError();
+      void run();
+    };
     const registered = !!e.infohash && !!this.state?.transfers.some((t) => t.id === e.infohash);
     const item: ReaderEntry = {
       key: String(e.index),
@@ -785,40 +894,51 @@ export class PostsUI {
       kind: e.kind,
       size: e.total ?? (e.kind === 'file' ? e.length : null),
       error: e.error,
-      disabled: !this.connected || !this.page?.catalog.ready || this.busy.has(e.index),
+      disabled,
     };
     if ((e.kind === 'catalog' || e.kind === 'torrent') && e.infohash) {
       item.libraryTarget = { kind: 'torrent', id: e.infohash };
-      item.href = this.version.href(
-        (location.hash.split('/')[3] ? location.hash : `#/posts/${this.postId}/${this.catalogId}`) +
-          `/torrent/${e.infohash}`,
-      );
+      const base = location.hash.split('/')[3]
+        ? location.hash
+        : `#/posts/${this.postId}/${this.catalogId}`;
+      item.href = this.version.href(entryTorrentLink(e, page, base));
       item.disabled = false;
       item.prepare = () => {
+        this.position.follow(item.href!, e.kind);
         this.pendingTrail = [...this.trail];
       };
       item.label = registered ? undefined : 'Download';
-      item.actionDisabled = !this.connected || !this.page?.catalog.ready || this.busy.has(e.index);
-      item.action = () => void this.download(e);
+      item.actionDisabled = disabled;
+      item.action = action(() => this.download(e));
     } else if (e.post_magnet) {
       item.href = '#/open?magnet=' + encodeURIComponent(e.post_magnet);
     } else if (e.kind === 'file') {
       item.label = capabilities()?.file_action === 'download' ? 'Download file' : 'Show in Folder';
-      item.action = () =>
-        void this.run({ type: 'reveal_entry', catalog: this.catalogId, index: e.index });
+      item.action = action(() =>
+        this.run({ type: 'reveal_entry', catalog: this.catalogId, index: e.index }),
+      );
     }
     return item;
   }
-  private downloadContent(id: string, c: Command) {
-    return this.host.download ? this.host.download(id, c) : this.host.call(c);
+  private async downloadContent(id: string, c: Command) {
+    const send = () => (this.host.download ? this.host.download(id, c) : this.host.call(c));
+    if (c.type !== 'download_entry') return send();
+    // A row, a Markdown link and a nested header can submit the same entry.
+    // The request survives navigation, its error belongs to the original visit.
+    const key = entryKey(c.post, c.catalog, c.index);
+    if (this.busy.has(key) || this.state?.transfers.some((t) => t.id === id)) return;
+    this.busy.add(key);
+    try {
+      this.draw();
+      return await send();
+    } finally {
+      this.busy.delete(key);
+      if (this.postId === c.post && this.route.hash === location.hash) this.draw();
+    }
   }
   private async download(e: PostEntry) {
-    if (this.busy.has(e.index)) return;
-    const route = location.hash;
-    this.busy.add(e.index);
-    this.draw();
+    const visit = this.visit;
     try {
-      if (e.infohash && this.state?.transfers.some((t) => t.id === e.infohash)) return;
       await this.downloadContent(e.infohash!, {
         type: 'download_entry',
         post: this.postId,
@@ -826,41 +946,67 @@ export class PostsUI {
         index: e.index,
       });
     } catch (error) {
-      if (location.hash === route) this.showError(String(error));
-    } finally {
-      this.busy.delete(e.index);
-      if (location.hash === route) this.draw();
+      if (this.current(visit)) {
+        visit.error = String(error);
+        this.draw();
+      }
     }
   }
   private async relative(target: string) {
-    const route = location.hash,
+    const visit = this.visit,
       post = this.postId,
-      catalog = this.catalogId;
+      catalog = this.catalogId,
+      state = this.state;
+    const lookup = Symbol();
+    visit.lookups.set(target, lookup);
+    const current = () => this.current(visit) && visit.lookups.get(target) === lookup;
+    this.clearActionError();
     try {
       const name = decodeURIComponent(target).replace(/^\.\//, '');
       if (!name || name.startsWith('/') || name.split('/').includes('..'))
         throw Error('Link unavailable');
-      let page = this.page;
+      const page = this.page;
       if (!page) return;
-      let entry = page.entries.find((e) => (e.source_name || e.name) === name);
-      for (let offset = 0; !entry && offset < page.total; offset += 100) {
-        if (offset === page.offset) continue;
-        const next = (await this.host.call(
-          { type: 'catalog_page', post, catalog, offset },
-          false,
-        )) as CatalogPage;
-        if (location.hash !== route) return;
-        entry = next.entries.find((e) => (e.source_name || e.name) === name);
+      // Followed catalog entries depend on the subscription's source.
+      // Check every page of that same visit before acting on the match.
+      let entry: PostEntry | undefined;
+      for (let offset = 0; offset < page.total; offset += 100) {
+        const next =
+          offset === page.offset
+            ? page
+            : ((await this.host.call(
+                { type: 'catalog_page', post, catalog, offset },
+                false,
+              )) as CatalogPage);
+        if (!current()) return;
+        if (
+          !this.page?.catalog.ready ||
+          this.post()?.catalogs.find((c) => c.id === catalog)?.ready === false ||
+          next.catalog.id !== catalog ||
+          !next.catalog.ready ||
+          next.offset !== offset ||
+          next.total !== page.total ||
+          next.entries.length !== Math.min(100, page.total - offset)
+        )
+          throw Error('Link unavailable');
+        entry = uniqueLink(next.entries, (e) => (e.source_name || e.name) === name, entry);
       }
       if (!entry) throw Error('Link unavailable');
-      const item = this.entry(entry);
+      const item = this.entry(page, entry, 'link');
       if (item.disabled) return;
-      if (entry.kind === 'torrent' && !this.state?.transfers.some((t) => t.id === entry!.infohash))
-        item.action?.();
-      else if (item.href) location.hash = item.href;
-      else item.action?.();
+      if (entry.kind === 'torrent' && !state?.transfers.some((t) => t.id === entry!.infohash)) {
+        if (!item.actionDisabled) item.action?.();
+      } else if (item.href) {
+        item.prepare?.();
+        location.hash = item.href;
+      } else item.action?.();
     } catch (e) {
-      if (location.hash === route) this.showError(String(e));
+      if (current()) {
+        visit.error = String(e);
+        this.draw();
+      }
+    } finally {
+      if (visit.lookups.get(target) === lookup) visit.lookups.delete(target);
     }
   }
 }

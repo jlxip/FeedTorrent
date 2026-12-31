@@ -1,3 +1,5 @@
+import { draftBackup } from './creation-fixture.js';
+import { controlNotifications } from './snapshot-fixture.js';
 import { sourceEntries } from './helpers.mjs';
 import { expect, test } from '@playwright/test';
 import { createServer } from 'node:http';
@@ -178,6 +180,173 @@ test('Markdown images show attachments and require HTTP consent, with session-sc
     await page.getByRole('button', { name: 'Public view', exact: true }).click();
     await expect(x.row('Attached photo').locator('img')).toBeVisible();
     expect(errors).toEqual([]);
+  } finally {
+    await finish(x);
+  }
+});
+
+for (const value of ['ask', 'inherit'] as const)
+  test(
+    'a saved ' + value + ' stops automatic requests even if the next snapshot fails',
+    async ({ page }) => {
+      const x = await fixture(page);
+      try {
+        const notify = await controlNotifications(page);
+        const { draft, revision } = await x.app.api('/api/publishing', {
+          action: 'get_post',
+          id: x.id,
+        });
+        // A cached image on the first page must not hide an unauthorized request.
+        draft.pages[1].body = draft.pages[1].body.replace('/one', '/child');
+        await x.app.api('/api/publishing', { action: 'save_draft', id: x.id, draft, revision });
+        await x.app.command({
+          type: 'set_image_preferences',
+          update: { scope: 'post', id: x.id, policy: 'always' },
+        });
+        const global = (automatic: boolean) =>
+          x.app.command({ type: 'set_image_preferences', update: { scope: 'global', automatic } });
+        if (value === 'inherit') await global(true);
+        await x.open();
+        await expect(x.row('External one').locator('img')).toBeVisible();
+        // Both views arrive after the reply, with the older one matching our choice.
+        const policy = (policy: string | null) =>
+          x.app.command({
+            type: 'set_image_preferences',
+            update: { scope: 'post', id: x.id, policy },
+          });
+        await policy(value === 'ask' ? 'ask' : null);
+        const matching = await x.app.api();
+        await policy('always');
+        const earlier = await x.app.api();
+        if (value === 'inherit') await global(false);
+        await page.route('**/api/snapshot', (route) =>
+          route.fulfill({ status: 503, json: { error: 'No updated view' } }),
+        );
+        await settings(page);
+        await page.locator('#reader-image-policy').selectOption(value);
+        await expect(page.locator('#reader-settings-error')).toContainText('No updated view');
+        const saved = await x.app.api();
+        expect(saved.image_preferences.posts[x.id] ?? 'inherit').toBe(value);
+        await notify(matching);
+        await notify(earlier);
+        await closeSettings(page);
+        await page
+          .locator('.reader-body')
+          .getByRole('link', { name: 'Child', exact: true })
+          .click();
+        const child = x.row('Child photo');
+        const load = child.getByRole('button', { name: 'Load image', exact: true });
+        await expect(child.locator('img,button').first()).toBeVisible();
+        expect(await child.locator('img').count()).toBe(0);
+        await expect(load).toBeVisible();
+        await notify(saved);
+        expect(x.requests.filter((r) => r.path === '/child')).toHaveLength(0);
+        await load.click();
+        await expect(child.locator('img')).toBeVisible();
+        expect(x.requests.filter((r) => r.path === '/child')).toHaveLength(1);
+      } finally {
+        await finish(x);
+      }
+    },
+  );
+
+test('a Settings receipt never grants image access to an older reader view', async ({ page }) => {
+  const x = await fixture(page);
+  try {
+    const notify = await controlNotifications(page);
+    await x.open();
+    const previous = await x.app.api();
+    const remote = x.row('External one').locator('img');
+    await expect(x.row('External one')).toBeVisible();
+    await expect(remote).toHaveCount(0);
+    await x.app.command({
+      type: 'set_image_preferences',
+      update: { scope: 'post', id: x.id, policy: 'ask' },
+    });
+    await x.app.command({
+      type: 'set_image_preferences',
+      update: { scope: 'global', automatic: true },
+    });
+    await page.route('**/api/snapshot', (route) =>
+      route.fulfill({ status: 503, json: { error: 'No reader snapshot' } }),
+    );
+    const open = page.locator('#settings-open');
+    await open.click();
+    await page.locator('#seed-by-default').uncheck();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    await notify(previous);
+    expect(await remote.count()).toBe(0);
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+    await open.click();
+    await expect(page.locator('#external-images-automatic')).toBeChecked();
+    await notify(await x.app.api());
+    expect(await remote.count()).toBe(0);
+    expect(x.requests).toEqual([]);
+    await x.app.command({
+      type: 'set_image_preferences',
+      update: { scope: 'post', id: x.id, policy: null },
+    });
+    await notify(await x.app.api());
+    await expect(remote).toBeVisible();
+  } finally {
+    await finish(x);
+  }
+});
+
+test('a later Settings receipt cannot lift an image restriction without a new reader view', async ({
+  page,
+}) => {
+  const x = await fixture(page);
+  try {
+    const notify = await controlNotifications(page);
+    const global = (automatic: boolean) =>
+      x.app.command({ type: 'set_image_preferences', update: { scope: 'global', automatic } });
+    await global(true);
+    await page.goto(x.app.url + '/#/library');
+    await page.locator('#settings-open').click();
+    const previous = await x.app.api();
+    await page.route('**/api/snapshot', (route) =>
+      route.fulfill({ status: 503, json: { error: 'No reader snapshot' } }),
+    );
+    await page.locator('#external-images-automatic').uncheck();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    await x.app.command({
+      type: 'set_image_preferences',
+      update: { scope: 'post', id: x.id, policy: 'ask' },
+    });
+    await global(true);
+    await page.locator('#seed-by-default').uncheck();
+    await expect(page.locator('#settings-save-status')).toHaveText('Saved');
+    await page.locator('#settings-dialog [data-close]').click();
+    await page.evaluate((id) => {
+      location.hash = '#/own/' + id + '/read/1';
+    }, x.id);
+    await expect(x.row('Attached photo').locator('img')).toBeVisible();
+    const remote = x.row('External one');
+    const blocked = async () => {
+      await expect(remote.getByRole('button', { name: 'Load image', exact: true })).toBeVisible();
+      await expect(remote.locator('img')).toHaveCount(0);
+      expect(x.requests).toEqual([]);
+    };
+    await blocked();
+    await notify(previous);
+    await blocked();
+    await page.locator('#settings-open').click();
+    await expect(page.locator('#external-images-automatic')).toBeChecked();
+    await expect(page.locator('#seed-by-default')).not.toBeChecked();
+    await page.locator('#settings-dialog [data-close]').click();
+    await expect(page.locator('#network-warning')).toContainText('No reader snapshot');
+    await notify(await x.app.api());
+    await expect(page.locator('#network-warning')).not.toContainText('No reader snapshot');
+    await blocked();
+    await x.app.command({
+      type: 'set_image_preferences',
+      update: { scope: 'post', id: x.id, policy: null },
+    });
+    await notify(await x.app.api());
+    await expect(remote.locator('img')).toBeVisible();
+    expect(x.requests.some((r) => r.path === '/one')).toBe(true);
   } finally {
     await finish(x);
   }
@@ -486,5 +655,118 @@ test('late image responses cannot replace another page and a new draft version a
     release();
     releaseAttachment();
     await finish(x);
+  }
+});
+
+for (const failedRead of [false, true])
+  for (const separate of [false, true])
+    test(
+      'an unavailable post stops loading images ' +
+        (failedRead ? 'after failed reload ' : '') +
+        'when settings change ' +
+        (separate ? 'later' : 'in the same snapshot'),
+      async ({ page }) => {
+        const x = await fixture(page);
+        try {
+          const push = await controlNotifications(page);
+          await x.open();
+          await expect(x.row('External one')).toBeVisible();
+          expect(x.requests).toEqual([]);
+          if (failedRead) {
+            await page.route('**/api/publishing', async (route) => {
+              if (route.request().postDataJSON().action === 'get_post')
+                return route.fulfill({ status: 400, json: { error: 'Reload unavailable' } });
+              await route.continue();
+            });
+            const current = await x.app.api('/api/publishing', { action: 'get_post', id: x.id });
+            const saved = await x.app.api('/api/publishing', {
+              action: 'save_draft',
+              id: x.id,
+              revision: current.revision,
+              draft: {
+                ...current.draft,
+                pages: current.draft.pages.map((p) => ({ ...p, title: p.title + ' changed' })),
+              },
+            });
+            await expect
+              .poll(
+                async () =>
+                  (await x.app.api()).publishing.posts.find((p) => p.id === x.id)?.revision,
+              )
+              .toBe(saved.revision);
+            await push(await x.app.api());
+            await expect(page.locator('#own-error')).toContainText('Reload unavailable');
+          }
+          await x.app.deletePost('own', x.id);
+          await expect.poll(async () => (await x.app.api()).publishing.posts.length).toBe(0);
+          if (separate) await push(await x.app.api());
+          await x.app.command({
+            type: 'set_image_preferences',
+            update: { scope: 'global', automatic: true },
+          });
+          await expect.poll(async () => (await x.app.api()).image_preferences.automatic).toBe(true);
+          await push(await x.app.api());
+          await expect(page.locator('#own-unavailable')).toBeVisible();
+          await expect(page.locator('#own-preview .markdown-image')).toHaveCount(0);
+          expect(x.requests).toEqual([]);
+        } finally {
+          await finish(x);
+        }
+      },
+    );
+
+test('the earlier copy of an own attachment has a distinct request', async ({ page }) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const password = 'own restore local test';
+    const api = (c: object) => app!.api('/api/publishing', c);
+    await api({ action: 'create_key', password, confirmation: password });
+    const { id } = await api({ action: 'create_post', title: 'Photos' });
+    const current = async () => (await app!.api()).publishing.posts.find((p: any) => p.id === id);
+    await expect.poll(current).toBeTruthy();
+    const restore = await draftBackup(app, password);
+    const edit = async (size: number) => {
+      const folder = join(root, 'src' + size);
+      await mkdir(folder);
+      const path = join(folder, 'photo.png');
+      const bytes = png(size, size);
+      await writeFile(path, bytes);
+      const { draft, revision } = await api({ action: 'get_post', id });
+      draft.pages[0].body = '![Local](photo.png)';
+      draft.pages[0].entries = (await sourceEntries([path])).entries;
+      const saved = await api({ action: 'save_draft', id, revision, draft });
+      await expect.poll(async () => (await current())?.revision).toBe(saved.revision);
+      return bytes;
+    };
+    const read = async () => {
+      const photo = page.waitForResponse(
+        (r) =>
+          r.url().includes('/api/image?') &&
+          r.url().includes('context=own') &&
+          !r.url().includes('inspect='),
+      );
+      await page.goto(app!.url + '/#/own/' + id + '/read');
+      const r = await photo;
+      return { url: r.url(), body: await r.body() };
+    };
+    const first = await edit(8),
+      original = await read();
+    expect(original.body.equals(first)).toBe(true);
+    await page.goto('about:blank');
+    await app.deletePost('own', id);
+    await expect.poll(current).toBeFalsy();
+    await restore();
+    await expect.poll(current).toBeTruthy();
+    const second = await edit(16);
+    const late = await fetch(original.url, { headers: { cookie: app.cookie } });
+    const content = Buffer.from(await late.arrayBuffer());
+    const replacement = await read();
+    expect(replacement.body.equals(second)).toBe(true);
+    expect(late.ok).toBe(false);
+    expect(replacement.url).not.toBe(original.url);
+  } finally {
+    await cleanup(root, app);
   }
 });

@@ -89,6 +89,86 @@ pub(crate) fn read_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+// Keep the name short even for maximum-length catalog entries. A distinct
+// numeric stem avoids staging on top of the target and lets the author
+// transaction journal recognize interrupted writes.
+pub(crate) fn staging_path(dir: &Path, target: &Path, extension: &str) -> std::path::PathBuf {
+    let stem = if target.file_stem().is_some_and(|s| s == "0") {
+        "1"
+    } else {
+        "0"
+    };
+    dir.join(format!("{stem}.{extension}"))
+}
+
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_from(
+        path.parent()
+            .ok_or_else(|| io::Error::other("Missing parent"))?,
+        path,
+        data,
+    )
+}
+
+// On Unix a directory can allow replacement without allowing it to be
+// opened for syncing. Acquire that handle before exposing the new contents.
+fn prepare_sync(dir: &Path) -> io::Result<impl FnOnce() -> io::Result<()> + '_> {
+    #[cfg(unix)]
+    {
+        let handle = File::open(dir)?;
+        Ok(move || handle.sync_all())
+    }
+    #[cfg(windows)]
+    {
+        Ok(move || sync_dir(dir))
+    }
+}
+
+/// Keep unfinished writes outside directories whose contents are a manifest.
+pub(crate) fn atomic_write_from(staging: &Path, path: &Path, data: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing parent"))?;
+    let sync_parent = prepare_sync(parent)?;
+    let sync_staging = (staging != parent)
+        .then(|| prepare_sync(staging))
+        .transpose()?;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    // A previous process may have stopped before replacing the destination.
+    let (tmp, mut file) = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = staging_path(staging, path, &format!("tmp-{number}"));
+        match private_file(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.write_all(data)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        drop(file);
+        replace(&tmp, path)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    sync_parent()?;
+    if let Some(sync) = sync_staging {
+        sync()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn append_file(path: &Path, create: bool) -> io::Result<File> {
     if create {
         return private_file(path);
@@ -108,4 +188,24 @@ pub(crate) fn append_file(path: &Path, create: bool) -> io::Result<File> {
         return Err(io::Error::other("Unsafe partial copy"));
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_never_reuses_or_extends_a_catalog_filename() {
+        for name in ["payload.tmp-1", "0.TMP-1", "1.tmp-1", &"x".repeat(255)] {
+            let path = Path::new("catalog").join(name);
+            for extension in ["tmp-1", "copy-0123456789abcdef0123456789abcdef"] {
+                let staged = staging_path(path.parent().unwrap(), &path, extension);
+                let storage = Path::new("storage");
+                let temp = staging_path(storage, &storage.join(&path), extension);
+                assert_eq!(temp.parent(), Some(storage));
+                assert!(!staged.as_os_str().eq_ignore_ascii_case(path.as_os_str()));
+                assert!(staged.file_name().unwrap().len() <= 255);
+            }
+        }
+    }
 }

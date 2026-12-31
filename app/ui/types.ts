@@ -54,6 +54,7 @@ export interface Transfer {
   files: TorrentFile[];
   save_path: string;
   held: boolean;
+  can_resume?: boolean;
   approval_size: number | null;
   kind: string;
   post: string | null;
@@ -65,7 +66,12 @@ export type InspectedSource =
   | { ok: true; kind: 'post'; magnet: string; id: string }
   | { ok: true; kind: 'torrent'; uri: string; id: string };
 export type SourceOrigin =
-  { kind: 'own'; id: string } | { kind: 'catalog'; parent: string; index?: number };
+  | { kind: 'own'; id: string; instance?: string }
+  | { kind: 'catalog'; parent: string; index?: number };
+export interface PostOrigin {
+  subscription?: string;
+  instance?: string;
+}
 export type RemovalTarget =
   | { kind: 'post'; post_kind: 'own' | 'followed'; id: string }
   | { kind: 'unpin'; id: string }
@@ -128,6 +134,9 @@ export interface Capabilities {
   application_update: boolean;
 }
 export interface Snapshot {
+  snapshot_epoch?: string;
+  subscriptions?: Record<string, string>;
+  snapshot_serial?: number;
   initial_post?: string | null;
   editable_posts?: string[];
   application_version: string;
@@ -179,28 +188,45 @@ export interface ContentData {
   previous?: string | null;
   archive?: string | null;
 }
+export type HistoryPointer = 'previous' | 'archive';
 export type Command =
   | { type: 'read_catalog_entry'; id: string; path: string }
   | { type: 'read_link_targets'; id: string; post?: string; paths: string[] }
   | { type: 'set_publisher_name'; key: string; name: string }
   | { type: 'recover_profile' }
-  | { type: 'prepare_post_edit'; id: string }
+  | { type: 'prepare_post_edit'; id: string; instance?: string }
   | { type: 'take_initial_post' }
   | { type: 'read_post_version'; post: string; catalog: string; sequence?: string | null }
   | { type: 'read_post_history'; post_kind: 'own' | 'followed'; id: string }
   | { type: 'read_peers'; id: string }
   | {
       type: 'set_image_preferences';
+      include_settings?: boolean;
+      instance?: string;
+      subscription?: string;
+      expected?: { policy: 'always' | 'ask' | null; owned: boolean };
       update:
         | { scope: 'global'; automatic: boolean }
         | { scope: 'post'; id: string; policy: 'always' | 'ask' | null };
     }
-  | { type: 'preview_removal'; target: RemovalTarget }
-  | { type: 'delete_post'; post_kind: 'own' | 'followed'; id: string; revision: string }
+  | ({ type: 'preview_removal'; target: RemovalTarget } & PostOrigin)
+  | (PostOrigin & {
+      type: 'delete_post';
+      post_kind: 'own' | 'followed';
+      id: string;
+      revision: string;
+    })
   | { type: 'set_pin'; id: string; pinned: boolean; revision?: string }
   | { type: 'retry_cleanup'; id: number }
   | PostCommand
-  | { type: 'read_content'; id: string; parent?: string; index?: number; offset: number }
+  | {
+      type: 'read_content';
+      id: string;
+      parent?: string;
+      index?: number;
+      pointer?: HistoryPointer;
+      offset: number;
+    }
   | {
       type: 'add_magnet';
       uri: string;
@@ -240,8 +266,11 @@ export type Command =
   | { type: 'storage_open' | 'storage_delete'; id: string }
   | {
       type: 'configure';
+      include_settings?: boolean;
       settings: Settings;
+      expected?: Settings;
       move_existing?: boolean;
+      move_revision?: string;
     };
 
 export type PostMode =
@@ -272,6 +301,7 @@ export interface Post {
   mode: PostMode;
   automatic_limit: number | null;
   sequence: string | null;
+  head_sequence?: string;
   head: string | null;
   available: string | null;
   state: string;
@@ -304,7 +334,13 @@ export interface CatalogPage {
 }
 export type PostCommand =
   | { type: 'news_page'; offset: number; anchor: string | null; hide_read?: boolean }
-  | { type: 'mark_catalog_read'; post: string; catalog: string; sequence: string | null }
+  | {
+      type: 'mark_catalog_read';
+      post: string;
+      catalog: string;
+      sequence: string | null;
+      through?: string;
+    }
   | { type: 'read_catalog_body'; post: string; catalog: string }
   | {
       type: 'inspect_source';
@@ -317,6 +353,8 @@ export type PostCommand =
     }
   | {
       type: 'configure_post';
+      subscription?: string;
+      expected?: Partial<PostConfig>;
       id: string;
       config: PostConfig;
     }

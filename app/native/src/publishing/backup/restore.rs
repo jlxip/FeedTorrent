@@ -266,6 +266,7 @@ pub(in crate::publishing) fn import_reader(
         bail!("Unexpected or unreferenced backup files");
     }
     let mut candidate = feedtorrent_core::backup::merge(current, incoming.library, password)?;
+    check_restores(dir, current, &candidate)?;
     let mut install = packages::install(dir, packages)?;
     author::install(dir, &mut candidate, &mut creation, &incoming.assets)?;
     install.committed = true;

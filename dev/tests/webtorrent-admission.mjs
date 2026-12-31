@@ -18,10 +18,53 @@ import {
 import { evidencePath } from './runtime.mjs';
 import { signaling, completeNodeIce } from './webtorrent-fixture.mjs';
 import WebSocketTracker from 'bittorrent-tracker/websocket-tracker';
+// The last updates at timeout can be far newer than the only offer.
+// Keep the first exchange and the receiver's progress for this download.
+export function traceDownload(tracker) {
+  const started = performance.now(),
+    first = tracker.announces.length,
+    sent = tracker.deliveries.length;
+  const phasesMs = {};
+  let ice;
+  const observe = (emitter, events) => {
+    for (const event of events)
+      emitter.once(event, () => {
+        phasesMs[event] ??= Math.round(performance.now() - started);
+      });
+  };
+  const signals = (messages, offset) =>
+    messages
+      .slice(offset)
+      .filter((m) => m.offers || m.offer || m.answer)
+      .slice(0, 4);
+  return {
+    peer(peer) {
+      observe(peer, ['signal', 'connect', 'close']);
+      peer.on('iceStateChange', (connection, gathering) => {
+        ice = { connection, gathering };
+      });
+    },
+    torrent(torrent) {
+      observe(torrent, ['wire', 'metadata', 'ready', 'done']);
+    },
+    report() {
+      return {
+        phasesMs,
+        ice,
+        announced: signals(tracker.announces, first),
+        forwarded: signals(tracker.deliveries, sent),
+      };
+    },
+  };
+}
+
 export async function admissionRegression() {
+  let attempt;
   const createPeer = WebSocketTracker.prototype._createPeer;
   WebSocketTracker.prototype._createPeer = function (opts) {
-    return completeNodeIce(createPeer.call(this, opts));
+    const peer = completeNodeIce(createPeer.call(this, opts));
+    attempt?.peer(peer);
+    return peer;
   };
   const root = await temporary(),
     oldCAs = getCACertificates('default'),
@@ -109,6 +152,7 @@ export async function admissionRegression() {
       // fill the native concurrent-negotiation limit with orphaned attempts.
       let requested = false;
       const before = tr.announces.length;
+      attempt = traceDownload(tr);
       const dest = join(root, label),
         torrent = receiver.client.add('magnet:?xt=urn:btih:' + id, {
           path: dest,
@@ -119,6 +163,7 @@ export async function admissionRegression() {
             return { numwant };
           },
         });
+      attempt.torrent(torrent);
       // This checks admission without reannounces, not a four-second throughput
       // guarantee on a shared CI machine. Keep the suite's normal wait budget.
       await wait(() => torrent.done, label + ' exact WebRTC download');
@@ -126,6 +171,7 @@ export async function admissionRegression() {
       assert.equal(hash(bytes), hash(expected));
       await receiver.stop();
       receiver = undefined;
+      attempt = undefined;
       const offers = tr.announces
         .slice(before)
         .filter((m) => !Buffer.from(m.peer, 'hex').toString().startsWith('-LT'))
@@ -240,6 +286,7 @@ export async function admissionRegression() {
           done: t.done,
           wires: t.wires.map((w) => w.type),
         })),
+        negotiation: attempt?.report(),
         announces: tr?.announces.slice(-15),
         appLogs: app?.logs,
       }),

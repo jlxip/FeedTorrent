@@ -1,5 +1,7 @@
 import WebTorrent, { prepareOffers } from './webtorrent.js';
+import { webTorrentOptions } from './webtorrent-options.js';
 import { attachDhtBridge } from './dht-bridge.js';
+import { waitFor } from './wait.js';
 
 const IDLE_TIMEOUT = 5 * 60_000;
 const DISCOVERY_TIMEOUT = 15_000;
@@ -26,6 +28,12 @@ function unavailable(message = 'No DHT bridge available') {
   return Object.assign(Error(message), { transient: true });
 }
 
+async function fetchControlTorrent(signal) {
+  const response = await fetch(new URL('./dht-control.torrent', import.meta.url), { signal });
+  if (!response.ok) throw unavailable('DHT control torrent unavailable');
+  return response.arrayBuffer();
+}
+
 export class DhtDiscovery {
   constructor(settings) {
     this.settings = settings;
@@ -46,35 +54,40 @@ export class DhtDiscovery {
     }
   }
 
+  async controlTorrent(signal) {
+    if (this.metainfo) return this.metainfo;
+    // A canceled lookup releases its own wait without interrupting other readers.
+    if (!this.loading) {
+      const controller = new AbortController();
+      this.loading = { controller, promise: fetchControlTorrent(controller.signal), users: 0 };
+    }
+    const load = this.loading;
+    ++load.users;
+    try {
+      this.metainfo = await waitFor(load.promise, signal);
+      return this.metainfo;
+    } finally {
+      if (--load.users === 0) {
+        this.loading = null;
+        if (!this.metainfo) load.controller.abort();
+      }
+    }
+  }
+
   async open(signal) {
     signal?.throwIfAborted();
     const { webtorrent_trackers: announce, webtorrent_stun_server: stun } = this.settings();
     if (!announce?.length) throw unavailable('No WebRTC trackers configured');
-    this.metainfo ??= fetch(new URL('./dht-control.torrent', import.meta.url))
-      .then((response) => {
-        if (!response.ok) throw unavailable('DHT control torrent unavailable');
-        return response.arrayBuffer();
-      })
-      .catch((error) => {
-        this.metainfo = null;
-        throw error;
-      });
-    const metainfo = new Uint8Array(await this.metainfo);
+    const metainfo = new Uint8Array(await this.controlTorrent(signal));
     signal?.throwIfAborted();
     if (this.client) return;
-    const client = new WebTorrent({
-      dht: false,
-      lsd: false,
-      webSeeds: false,
-      maxConns: MAX_CONNECTIONS,
-      tracker: {
-        rtcConfig: { iceServers: stun ? [{ urls: 'stun:' + stun }] : [] },
-        getAnnounceOpts: () => ({
-          dhtControl: true,
-          dhtSearching: this.waiting.size > 0 || (this.active > 0 && this.providers.size < 2),
-        }),
-      },
+    const options = webTorrentOptions(stun);
+    options.maxConns = MAX_CONNECTIONS;
+    options.tracker.getAnnounceOpts = () => ({
+      dhtControl: true,
+      dhtSearching: this.waiting.size > 0 || (this.active > 0 && this.providers.size < 2),
     });
+    const client = new WebTorrent(options);
     this.client = client;
     const fail = (error) => {
       if (this.client === client) this.reset(error);

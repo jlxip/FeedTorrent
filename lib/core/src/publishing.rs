@@ -4,9 +4,14 @@ use feedtorrent_bep::valid_id;
 use feedtorrent_bep::{
     bep44::{select_mutable, MutableKey},
     bep46::{self, TorrentPointer},
+    bep49::Feed,
 };
 use feedtorrent_keys::{Password, Vault};
-use feedtorrent_posts::{hex, publishing::Draft, unhex, SignedRecord};
+use feedtorrent_posts::{
+    hex,
+    publishing::{Draft, Entry, Previous, StoredMetainfo},
+    unhex, SignedRecord,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +26,9 @@ pub struct View {
     pub public_key: String,
     pub profile_magnet: Option<String>,
     pub posts: Vec<OwnView>,
+    // A failed collection leaves the saved library usable, unlike a storage error.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cleanup_warnings: BTreeMap<String, String>,
     pub error: String,
     #[serde(skip)]
     pub retention: BTreeMap<String, BTreeSet<String>>,
@@ -31,12 +39,74 @@ pub struct View {
     #[serde(skip)]
     pub records: BTreeMap<String, SignedRecord>,
     #[serde(skip)]
+    pub observed: BTreeMap<String, SignedRecord>,
+    #[serde(skip)]
+    pub renewal_floor: BTreeMap<String, u64>,
+    #[serde(skip)]
     pub local_records: BTreeMap<String, SignedRecord>,
     #[serde(skip)]
     pub recovery_ids: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
     pub recovery_operations: BTreeMap<String, u64>,
 }
+
+impl View {
+    pub fn require_instance(&self, id: &str, expected: &str) -> Result<()> {
+        if !self
+            .posts
+            .iter()
+            .any(|post| post.id == id && post.instance.as_deref() == Some(expected))
+        {
+            bail!("Post changed; reload it before continuing");
+        }
+        Ok(())
+    }
+
+    /// Filter subscription notifications before sending them to the author.
+    /// The receiving actor checks again against its current library.
+    pub fn needs_observation(&self, post: &OwnView, record: &SignedRecord) -> bool {
+        let local = self.records.get(&post.id);
+        if post.restoration.is_none() && post.published_revision == 0 && !post.awaiting_observation
+        {
+            return synchronization::relevant_to_first(
+                local,
+                post.unconfirmed_through,
+                post.operation.is_some(),
+                record,
+            );
+        }
+        let observed = self.observed.get(&post.id);
+        // A second value at an unsupported sequence proves a fork, even
+        // while a keys-only restore is still downloading an older catalog.
+        if [observed, post.pending_catalog.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|known| synchronization::conflicts(known, record))
+        {
+            return true;
+        }
+        if let Some(job) = &post.restoration {
+            return job.reference.needs_observation(record);
+        }
+        let Some(known) = observed.or(local) else {
+            return false;
+        };
+        // Pausing the author does not stop the reader from renewing.
+        // Once disputed, neither branch needs to be delivered again.
+        if self
+            .renewal_floor
+            .get(&post.id)
+            .is_some_and(|floor| (record.sequence as u64) < *floor)
+        {
+            return false;
+        }
+        let recovering =
+            post.awaiting_observation && post.operation.is_none() && observed.is_none();
+        record.sequence > known.sequence
+            || record.sequence == known.sequence && (recovering || record.value != known.value)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SynchronizationView {
     pub sequence: String,
@@ -48,6 +118,15 @@ pub struct SynchronizationView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct OwnView {
+    // The native publisher stamps each live post after projecting the library.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(skip)]
+    pub awaiting_observation: bool,
+    #[serde(skip)]
+    unconfirmed_through: Option<i64>,
+    #[serde(skip)]
+    pub pending_catalog: Option<SignedRecord>,
     pub id: String,
     pub title: String,
     pub magnet: String,
@@ -72,22 +151,50 @@ pub struct OwnView {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct RestorationView {
+    #[serde(skip)]
+    pub reference: crate::restoration::Reference,
     pub phase: String,
     pub error: String,
     pub retry_at: u64,
     pub verified: u64,
     pub total: u64,
 }
+/// The infohash identifies a payload. An optional digest selects the exact
+/// saved .torrent on this page. Older callers expect the first match.
+pub fn reader_torrent<'a>(
+    draft: &'a Draft,
+    page: u64,
+    infohash: &str,
+    sha256: Option<&str>,
+) -> Result<&'a StoredMetainfo> {
+    let page = draft
+        .pages
+        .iter()
+        .find(|p| p.id == page)
+        .context("Page unavailable")?;
+    page.entries
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::StoredTorrent { data, .. }
+                if data.infohash == infohash && sha256.is_none_or(|sha| sha == data.sha256) =>
+            {
+                Some(data)
+            }
+            _ => None,
+        })
+        .context("Torrent is not referenced by this draft page")
+}
+
 // Derived response data only; never part of the saved draft or signed catalogs.
 pub fn reader_torrent_ids(draft: &Draft) -> Vec<serde_json::Value> {
     let mut ids = Vec::new();
     for page in &draft.pages {
         for (index, entry) in page.entries.iter().enumerate() {
-            if let feedtorrent_posts::publishing::Entry::StoredTorrent { data, .. } = entry {
+            if let Entry::StoredTorrent { data, .. } = entry {
                 ids.push(
                     serde_json::json!({"page":page.id,"index":index,"infohash":data.infohash}),
                 );
-            } else if let feedtorrent_posts::publishing::Entry::Torrent { data, .. } = entry {
+            } else if let Entry::Torrent { data, .. } = entry {
                 if let feedtorrent_bep::bep49::ItemContent::Torrent(t) =
                     feedtorrent_bep::bep49::inspect_item(data)
                 {
@@ -127,6 +234,68 @@ pub struct Owned {
     #[serde(default)]
     pub pending: Option<Pending>,
 }
+impl Owned {
+    fn observed(&self) -> Option<&SignedRecord> {
+        let sync = &self.synchronization;
+        sync.unreadable.as_ref().or(sync.target.as_ref())
+    }
+
+    // A higher unsupported signature and a lower pending catalog can
+    // both be disputed. The original backup is not a pending update.
+    pub(crate) fn fallback_catalog<'a>(
+        &'a self,
+        job: Option<&'a crate::restoration::Job>,
+    ) -> Option<&'a SignedRecord> {
+        self.synchronization.unreadable.as_ref()?;
+        self.synchronization.target.as_ref().or_else(|| {
+            let recovery = job?;
+            (recovery.observed == Some(true)).then_some(&recovery.record)
+        })
+    }
+
+    /// Do not renew an old pointer after signing an update. A missing ACK
+    /// or a fork does not make the older signature current again. This floor
+    /// never authorizes the reader to publish the unconfirmed signature.
+    pub fn renewal_floor(&self) -> Option<u64> {
+        // Sequences are nonnegative i64. The minimum admissible sequence
+        // above a disputed i64::MAX must exclude even that last value.
+        if let Some([a, _]) = &self.synchronization.disputed {
+            return Some(a.sequence as u64 + 1);
+        }
+        if self.published_revision == 0 && !self.synchronization.awaiting_observation {
+            return self
+                .synchronization
+                .unreadable
+                .as_ref()
+                .or(self.synchronization.before_ack.as_ref())
+                .map(|r| r.sequence as u64);
+        }
+        let signed = self.record.as_ref().map(|record| record.sequence);
+        let observed = self.observed().map(|record| record.sequence);
+        self.published_sequence
+            .max(signed)
+            .max(observed)
+            .map(|seq| seq as u64)
+    }
+
+    /// Keep the first GET as the baseline for the final check, including
+    /// on the native worker's private copy of the pending operation.
+    pub fn remember_lookup(&mut self, record: SignedRecord) -> Result<()> {
+        let pending = self.pending.as_ref().context("No publication pending")?;
+        if preflight(self, pending, Some(&record))?
+            .observation
+            .is_some()
+        {
+            if self.published_revision == 0 && !self.synchronization.awaiting_observation {
+                self.synchronization.before_ack = Some(record);
+            } else {
+                self.synchronization.target = Some(record);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Published {
@@ -178,6 +347,25 @@ pub struct PageRef {
     pub fingerprint: String,
     pub hash: String,
 }
+
+/// The builder returns the whole edition, including unchanged pages.
+/// Its catalog list only contains the packages that must be written.
+pub fn page_refs(pages: BTreeMap<u64, Previous>) -> Result<BTreeMap<u64, PageRef>> {
+    pages
+        .into_iter()
+        .map(|(id, page)| {
+            let hash = hex(&Feed::from_metainfo(&page.metainfo)?.infohash());
+            Ok((
+                id,
+                PageRef {
+                    hash,
+                    fingerprint: page.fingerprint,
+                },
+            ))
+        })
+        .collect()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Library {
@@ -305,6 +493,35 @@ pub struct Pending {
     pub prepared_at: Option<u64>,
 }
 impl Pending {
+    pub fn for_draft(f: &Owned, id: u64, now: u64) -> Self {
+        Self {
+            id,
+            revision: f.revision,
+            draft: f.draft.clone(),
+            snapshot: true,
+            phase: "Queued".into(),
+            retry_at: None,
+            signed: None,
+            pages: BTreeMap::new(),
+            prepared_at: Some(now / 1000),
+        }
+    }
+
+    // Reannounce the signed edition even if the editor now contains another draft.
+    fn for_reannouncement(f: &Owned, id: u64) -> Self {
+        Self {
+            id,
+            revision: f.signed_revision,
+            draft: Draft::new("Published".into()),
+            snapshot: false,
+            phase: "Queued".into(),
+            retry_at: None,
+            signed: f.record.clone(),
+            pages: f.pages.clone(),
+            prepared_at: None,
+        }
+    }
+
     pub fn validate(&self, f: &Owned, next: u64, used: &mut BTreeSet<u64>) -> Result<()> {
         if self.id == 0 || self.id >= next || !used.insert(self.id) || self.revision > f.revision {
             bail!("Invalid publication operation or revision")
@@ -358,37 +575,24 @@ pub fn allocate(lib: &mut Library) -> Result<u64> {
     Ok(id)
 }
 pub fn pending(f: &Owned, id: u64, signed: bool, now: u64) -> Pending {
-    Pending {
-        prepared_at: (!signed).then_some(now / 1000),
-        id,
-        revision: if signed {
-            f.signed_revision
-        } else {
-            f.revision
-        },
-        draft: if signed {
-            Draft::new("Published".into())
-        } else {
-            f.draft.clone()
-        },
-        snapshot: !signed,
-        phase: "Queued".into(),
-        retry_at: None,
-        signed: signed.then(|| f.record.clone()).flatten(),
-        pages: if signed {
-            f.pages.clone()
-        } else {
-            BTreeMap::new()
-        },
+    if signed {
+        Pending::for_reannouncement(f, id)
+    } else {
+        Pending::for_draft(f, id, now)
     }
 }
-pub fn recover(lib: &mut Library, now: u64) -> Result<bool> {
+pub fn recover(lib: &mut Library, _now: u64) -> Result<bool> {
     let mut changed = lib.version != 2;
     let old = lib.version == 1;
     lib.version = 2;
     let mut next = lib.next_operation;
     for f in lib.posts.values_mut() {
         changed |= recover_published_sequence(f)?;
+        // A restarted lookup must respect the same signed floor as the
+        // previous worker. Only the post stores it in the checkpoint.
+        if let Some(job) = lib.recoveries.get_mut(&f.id) {
+            job.restore_observations(f);
+        }
         if old
             && f.pending.is_none()
             && f.state == "Publication pending"
@@ -406,7 +610,7 @@ pub fn recover(lib: &mut Library, now: u64) -> Result<bool> {
                 f.synchronization.uncertain_revision = Some(f.revision);
                 f.synchronization.forget_baseline();
             }
-            f.pending = Some(pending(f, id, true, now));
+            f.pending = Some(Pending::for_reannouncement(f, id));
             changed = true;
         }
         if let Some(p) = &mut f.pending {
@@ -525,6 +729,36 @@ pub fn validate(lib: &Library) -> Result<()> {
     }
     Ok(())
 }
+impl Library {
+    /// Compare a lookup with the pending catalog, or with the confirmed
+    /// record while it remains eligible for renewal.
+    pub fn pending_catalog(&self, id: &str) -> Option<&SignedRecord> {
+        self.posts
+            .get(id)?
+            .synchronization
+            .target
+            .as_ref()
+            .or_else(|| self.recoveries.get(id).map(|job| &job.record))
+            .or_else(|| {
+                let post = self.posts.get(id)?;
+                let record = post.record.as_ref()?;
+                (post.published_sequence == Some(record.sequence)
+                    && post.synchronization.blocked_through().is_none())
+                .then_some(record)
+            })
+    }
+
+    /// A recovery may have a newer signed lookup than the draft. It
+    /// constrains renewal immediately, without confirming a publication.
+    pub fn renewal_floor(&self, id: &str) -> Option<u64> {
+        self.posts.get(id)?.renewal_floor().max(
+            self.recoveries
+                .get(id)
+                .map(|job| job.record.sequence as u64),
+        )
+    }
+}
+
 pub fn view(lib: &Library, error: String) -> View {
     let entries = lib
         .posts
@@ -546,6 +780,11 @@ pub fn view(lib: &Library, error: String) -> View {
 }
 
 pub fn summary(lib: &Library, error: String) -> View {
+    let profile = lib
+        .vault
+        .as_ref()
+        .and_then(|v| profile_key(&v.public_key).ok())
+        .map(|key| (hex(&key.target()), bep46::format_magnet(&key)));
     let retention = lib
         .posts
         .iter()
@@ -561,6 +800,15 @@ pub fn summary(lib: &Library, error: String) -> View {
             }
             if let Some(p) = &p.pending {
                 hashes.extend(p.pages.values().map(|p| p.hash.clone()));
+            }
+            if let Some(job) = lib.recoveries.get(id) {
+                // A restored author can need a local catalog before it has
+                // pages, even while lookup is pending or the torrent is paused.
+                if job.wanted.is_empty() {
+                    hashes.extend(job.root(&p.magnet));
+                } else {
+                    hashes.extend(job.wanted.keys().filter(|h| valid_id(h)).cloned());
+                }
             }
             (id.clone(), hashes)
         })
@@ -585,6 +833,16 @@ pub fn summary(lib: &Library, error: String) -> View {
             .iter()
             .filter_map(|(id, p)| p.record.clone().map(|r| (id.clone(), r)))
             .collect(),
+        observed: lib
+            .posts
+            .iter()
+            .filter_map(|(id, post)| Some((id.clone(), post.observed()?.clone())))
+            .collect(),
+        renewal_floor: lib
+            .posts
+            .keys()
+            .filter_map(|id| Some((id.clone(), lib.renewal_floor(id)?)))
+            .collect(),
         local_records: lib.local_records.clone(),
         recovery_operations: lib
             .recoveries
@@ -596,41 +854,48 @@ pub fn summary(lib: &Library, error: String) -> View {
             .iter()
             .map(|(id, j)| (id.clone(), j.wanted.keys().cloned().collect()))
             .collect(),
-        profile_magnet: lib
-            .vault
-            .as_ref()
-            .and_then(|v| profile_key(&v.public_key).ok())
-            .map(|key| bep46::format_magnet(&key)),
+        profile_magnet: profile.as_ref().map(|(_, uri)| uri.clone()),
         has_key: lib.vault.is_some(),
         public_key: lib
             .vault
             .as_ref()
             .map(|v| v.public_key.clone())
             .unwrap_or_default(),
+        cleanup_warnings: BTreeMap::new(),
         error,
         posts: lib
             .posts
             .values()
             .map(|f| OwnView {
+                instance: None,
+                awaiting_observation: f.synchronization.awaiting_observation,
+                unconfirmed_through: f.synchronization.unconfirmed_through(),
+                pending_catalog: lib.pending_catalog(&f.id).cloned(),
                 id: f.id.clone(),
-                synchronization: f.synchronization.target.as_ref().map(|record| {
-                    let job = lib.recoveries.get(&f.id);
-                    SynchronizationView {
-                        sequence: record.sequence.to_string(),
-                        conflict: !synchronization::clean(f),
-                        downloading: job.is_some_and(|job| job.explicit),
-                        waiting: job.is_some_and(|job| job.waiting()),
-                        error: job
-                            .filter(|job| !job.waiting())
-                            .map(|job| job.error.clone())
-                            .unwrap_or_default(),
-                    }
-                }),
+                synchronization: f
+                    .synchronization
+                    .target
+                    .as_ref()
+                    .filter(|_| f.pending.is_none())
+                    .map(|record| {
+                        let job = lib.recoveries.get(&f.id);
+                        SynchronizationView {
+                            sequence: record.sequence.to_string(),
+                            conflict: !synchronization::clean(f),
+                            downloading: job.is_some_and(|job| job.explicit),
+                            waiting: job.is_some_and(|job| job.waiting()),
+                            error: job
+                                .filter(|job| !job.waiting())
+                                .map(|job| job.error.clone())
+                                .unwrap_or_default(),
+                        }
+                    }),
                 restoration: lib
                     .recoveries
                     .get(&f.id)
                     .filter(|job| !job.is_synchronization())
                     .map(|job| RestorationView {
+                        reference: job.reference(f),
                         phase: job.phase.clone(),
                         error: job.error.clone(),
                         retry_at: job.retry_at,
@@ -638,7 +903,11 @@ pub fn summary(lib: &Library, error: String) -> View {
                         total: 0,
                     }),
                 title: f.title.clone(),
-                magnet: f.magnet.clone(),
+                // A restored profile can use an equivalent magnet spelling.
+                magnet: profile
+                    .as_ref()
+                    .filter(|(id, _)| id == &f.id)
+                    .map_or_else(|| f.magnet.clone(), |(_, uri)| uri.clone()),
                 revision: f.revision,
                 published_revision: f.published_revision,
                 changed_at_us: f.changed_at_us,
@@ -697,6 +966,10 @@ impl Drop for Controller {
         self.entropy.zeroize();
     }
 }
+pub fn preview(body: &str) -> Result<Value> {
+    Ok(serde_json::json!({"body":feedtorrent_posts::markdown::parse(body)?}))
+}
+
 pub fn command(
     library: &Library,
     command: Command,
@@ -716,6 +989,8 @@ pub fn command(
             bail!("Wait for post recovery before editing or publishing");
         }
     }
+    // The controller owns the only candidate. An error discards both the
+    // updated library and its effects, even if the final validation fails.
     let mut controller = Controller {
         lib: library.clone(),
         effects: Vec::new(),
@@ -740,13 +1015,13 @@ impl Controller {
                 title,
                 record,
             } => {
-                *lib = crate::ownership::prepare(
+                let id = crate::ownership::prepare_candidate(
                     lib,
-                    magnet.clone(),
+                    &magnet,
                     title,
                     record.map(|raw| serde_json::from_str(&raw)).transpose()?,
                 )?;
-                Ok(serde_json::json!({"id":hex(&bep46::parse_magnet(&magnet)?.target())}))
+                Ok(serde_json::json!({"id":id}))
             }
             Command::CreateFromDraft {
                 token,
@@ -759,18 +1034,19 @@ impl Controller {
                     bail!("Invalid draft identity");
                 }
                 draft.validate()?;
-                let mut c = lib.clone();
-                if c.vault.is_none() {
+                let mut new_vault = None;
+                let v = if let Some(vault) = &lib.vault {
+                    vault
+                } else {
                     if password.0 != confirmation.0 {
                         bail!("Passwords do not match");
                     }
-                    c.vault = Some(Vault::create_with_entropy(
+                    new_vault.insert(Vault::create_with_entropy(
                         &password,
                         self.entropy[..32].try_into().unwrap(),
                         self.entropy[32..60].try_into().unwrap(),
-                    )?);
-                }
-                let v = c.vault.as_ref().context("No publishing key")?;
+                    )?)
+                };
                 drop(v.unlock(&password)?);
                 let key = if profile {
                     profile_key(&v.public_key)?
@@ -783,16 +1059,16 @@ impl Controller {
                     )?
                 };
                 let id = hex(&key.target());
-                if c.posts.contains_key(&id) {
+                if lib.posts.contains_key(&id) {
                     if profile {
                         bail!("A profile already exists locally");
                     }
-                    if c.posts[&id].draft != draft {
+                    if lib.posts[&id].draft != draft {
                         bail!("The post already has different content; both drafts were preserved")
                     }
-                    return Ok(serde_json::json!({"id":id,"revision":c.posts[&id].revision}));
+                    return Ok(serde_json::json!({"id":id,"revision":lib.posts[&id].revision}));
                 }
-                if c.posts.len() >= 256 {
+                if lib.posts.len() >= 256 {
                     bail!("Publishing library has 256 posts");
                 }
                 let title = draft
@@ -802,7 +1078,11 @@ impl Controller {
                     .context("Root unavailable")?
                     .title
                     .clone();
-                c.posts.insert(
+                // An idempotent bind above must leave the entire library unchanged.
+                if let Some(vault) = new_vault {
+                    lib.vault = Some(vault);
+                }
+                lib.posts.insert(
                     id.clone(),
                     Owned {
                         synchronization: Default::default(),
@@ -825,13 +1105,9 @@ impl Controller {
                         pending: None,
                     },
                 );
-
-                *lib = c;
                 Ok(serde_json::json!({"id":id,"revision":1}))
             }
-            Command::Preview { body } => {
-                Ok(serde_json::json!({"body":feedtorrent_posts::markdown::parse(&body)?}))
-            }
+            Command::Preview { body } => preview(&body),
             Command::CreateKey {
                 password,
                 confirmation,
@@ -842,14 +1118,11 @@ impl Controller {
                 if password.0 != confirmation.0 {
                     bail!("Passwords do not match")
                 };
-                let mut candidate = lib.clone();
-                candidate.vault = Some(Vault::create_with_entropy(
+                lib.vault = Some(Vault::create_with_entropy(
                     &password,
                     self.entropy[..32].try_into().unwrap(),
                     self.entropy[32..60].try_into().unwrap(),
                 )?);
-
-                *lib = candidate;
                 Ok(serde_json::json!({"ok":true}))
             }
             Command::ChangePassword {
@@ -869,10 +1142,7 @@ impl Controller {
                         &password,
                         self.entropy[32..60].try_into().unwrap(),
                     )?;
-                let mut c = lib.clone();
-                c.vault = Some(changed);
-
-                *lib = c;
+                lib.vault = Some(changed);
                 Ok(serde_json::json!({"ok":true}))
             }
             Command::CreatePost { title } => {
@@ -914,22 +1184,15 @@ impl Controller {
                     error: String::new(),
                     pending: None,
                 };
-                let mut c = lib.clone();
-                c.posts.insert(id.clone(), f);
-
-                *lib = c;
+                lib.posts.insert(id.clone(), f);
                 Ok(serde_json::json!({"id":id}))
             }
             Command::RemovePost { id } => {
-                let f = lib.posts.get(&id).context("Own post not found")?;
-                let operation = f.pending.as_ref().map(|p| p.id);
-                let mut candidate = lib.clone();
-                candidate.posts.remove(&id);
-                candidate.recoveries.remove(&id);
-                candidate.local_records.remove(&id);
-                // Commit before canceling: a failed write preserves the draft and job.
-
-                *lib = candidate;
+                let post = lib.posts.remove(&id).context("Own post not found")?;
+                let operation = post.pending.as_ref().map(|p| p.id);
+                lib.recoveries.remove(&id);
+                lib.local_records.remove(&id);
+                // The host cancels only after saving the removal.
                 self.effects.push(CommandEffect::Cancel { id, operation });
                 Ok(serde_json::json!({"ok":true}))
             }
@@ -939,7 +1202,7 @@ impl Controller {
                 draft,
             } => {
                 draft.validate()?;
-                let f = lib.posts.get(&id).context("Own post not found")?;
+                let f = lib.posts.get_mut(&id).context("Own post not found")?;
                 let adopted = f
                     .synchronization
                     .adopted_from
@@ -951,8 +1214,6 @@ impl Controller {
                 if f.draft == draft {
                     return Ok(serde_json::json!({"revision": f.revision}));
                 }
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).unwrap();
                 if synchronization::clean(f) && f.synchronization.baseline.is_none() {
                     f.synchronization.baseline = Some(f.draft.fingerprint());
                 }
@@ -974,8 +1235,7 @@ impl Controller {
                     .checked_add(1)
                     .context("Draft revision exhausted")?;
                 let revision = f.revision;
-                synchronization::saved(&mut c, &id)?;
-                *lib = c;
+                synchronization::saved(lib, &id)?;
                 Ok(serde_json::json!({"revision":revision}))
             }
             Command::SynchronizePost {
@@ -984,46 +1244,40 @@ impl Controller {
                 sequence,
                 discard,
             } => {
-                let mut candidate = lib.clone();
-                synchronization::request(&mut candidate, &id, revision, &sequence, discard)?;
-                *lib = candidate;
+                synchronization::request(lib, &id, revision, &sequence, discard)?;
                 Ok(serde_json::json!({"ok":true}))
             }
             Command::SetActive { id, active } => {
-                if active
-                    && lib
-                        .posts
-                        .get(&id)
-                        .is_some_and(|post| post.synchronization.target.is_some())
-                {
-                    bail!("Synchronize this post before publishing");
+                if active {
+                    let post = lib.posts.get(&id).context("Own post not found")?;
+                    check_publishable(post)?;
+                    if post.synchronization.before_ack.is_some() {
+                        bail!("A later signed revision was found. Publish the draft again.");
+                    }
                 }
                 if lib.posts.get(&id).is_some_and(|f| f.pending.is_some())
                     || self.running.contains(&id)
                 {
                     bail!("Wait for the current publication")
                 }
-                let mut c = lib.clone();
-                let f = c.posts.get(&id).context("Own post not found")?;
+                let f = lib.posts.get(&id).context("Own post not found")?;
                 let recovery = if active && f.state == "Error" {
                     if f.record.is_none() {
                         bail!("Publish the draft before reactivating this post")
                     }
-                    Some(allocate(&mut c)?)
+                    Some(allocate(lib)?)
                 } else {
                     None
                 };
-                let f = c.posts.get_mut(&id).unwrap();
+                let f = lib.posts.get_mut(&id).unwrap();
                 f.active = active;
                 if let Some(operation) = recovery {
                     // Reannounce only the durable signature; newer draft edits
                     // still require an explicit Publish and its password.
-                    f.pending = Some(pending(f, operation, true, self.now_us / 1000));
+                    f.pending = Some(Pending::for_reannouncement(f, operation));
                     f.state = "Queued".into();
                     f.error.clear();
                 }
-
-                *lib = c;
                 Ok(serde_json::json!({"ok":true}))
             }
             Command::Publish {
@@ -1032,9 +1286,7 @@ impl Controller {
                 password,
             } => {
                 let f = lib.posts.get(&id).context("Own post not found")?;
-                if f.synchronization.target.is_some() {
-                    bail!("Synchronize this post before publishing");
-                }
+                check_publishable(f)?;
                 if f.pending.is_some() {
                     bail!("Publication busy; wait or cancel the current operation")
                 }
@@ -1045,15 +1297,12 @@ impl Controller {
                     bail!("Enter a password between 1 and 4096 bytes")
                 }
                 let vault = lib.vault.clone().context("No publishing key")?;
-                let mut c = lib.clone();
-                let operation = allocate(&mut c)?;
-                let f = c.posts.get_mut(&id).unwrap();
-                f.pending = Some(pending(f, operation, false, self.now_us / 1000));
+                let operation = allocate(lib)?;
+                let f = lib.posts.get_mut(&id).unwrap();
+                f.pending = Some(Pending::for_draft(f, operation, self.now_us / 1000));
                 f.active = true;
                 f.state = "Queued".into();
                 f.error.clear();
-
-                *lib = c;
                 self.effects.push(CommandEffect::Credentials {
                     operation,
                     vault,
@@ -1062,8 +1311,7 @@ impl Controller {
                 Ok(serde_json::json!({"operation":operation}))
             }
             Command::RetryPublication { id, operation } => {
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).context("Own post not found")?;
+                let f = lib.posts.get_mut(&id).context("Own post not found")?;
                 let p = f
                     .pending
                     .as_mut()
@@ -1076,13 +1324,10 @@ impl Controller {
                 p.phase = "Queued".into();
                 f.state = "Queued".into();
                 f.error.clear();
-
-                *lib = c;
                 Ok(serde_json::json!({"ok":true}))
             }
             Command::CancelPublication { id, operation } => {
-                let mut c = lib.clone();
-                let f = c.posts.get_mut(&id).context("Own post not found")?;
+                let f = lib.posts.get_mut(&id).context("Own post not found")?;
                 let p = f
                     .pending
                     .as_ref()
@@ -1097,8 +1342,7 @@ impl Controller {
                 f.pending = None;
                 f.active = false;
                 f.state = "Canceled".into();
-
-                *lib = c;
+                synchronization::schedule(lib, &id, false, false)?;
                 self.effects.push(CommandEffect::Cancel {
                     id,
                     operation: Some(operation),
@@ -1124,6 +1368,35 @@ pub struct Finished {
     pub complete: bool,
     pub renew_at: Option<u64>,
 }
+impl Finished {
+    // A verified update can retire an otherwise retryable operation.
+    // Hosts must release its credentials and use the final retry decision.
+    pub fn observe(&mut self, id: &str, record: SignedRecord) -> Result<()> {
+        // A matching recheck may accompany a failed local write. Remember
+        // both in this completion, without reviving errors on later GETs.
+        let failure = self
+            .library
+            .posts
+            .get(id)
+            .filter(|post| {
+                post.state == "Error"
+                    && post
+                        .record
+                        .as_ref()
+                        .is_some_and(|known| known.value == record.value)
+            })
+            .map(|post| post.error.clone());
+        if synchronization::observe(&mut self.library, id, record)? {
+            let post = self.library.posts.get_mut(id).unwrap();
+            if let Some(message) = failure.filter(|_| post.error.is_empty()) {
+                post.error = message;
+            }
+            self.complete = post.pending.is_none();
+            self.renew_at = None;
+        }
+        Ok(())
+    }
+}
 fn check_operation(library: &Library, id: &str, operation: u64) -> Result<()> {
     if library
         .posts
@@ -1135,10 +1408,21 @@ fn check_operation(library: &Library, id: &str, operation: u64) -> Result<()> {
     }
     Ok(())
 }
-pub fn phase(library: &Library, id: &str, operation: u64, state: String) -> Result<Library> {
+pub fn phase(
+    library: &Library,
+    id: &str,
+    operation: u64,
+    state: String,
+    observation: Option<SignedRecord>,
+) -> Result<Library> {
     check_operation(library, id, operation)?;
     let mut c = library.clone();
     let f = c.posts.get_mut(id).unwrap();
+    if let Some(record) = observation {
+        // A newer signature of the same catalog permits preparation above
+        // it. Keep it through cancellation, failed preparation and restart.
+        f.remember_lookup(record)?;
+    }
     let p = f.pending.as_mut().unwrap();
     p.phase = state.clone();
     p.retry_at = None;
@@ -1181,9 +1465,20 @@ pub fn signed(
     if let Some(previous) = &f.record {
         select_mutable(Some(&previous.verify(&key)?), verified)?;
     }
+    if let Some(observed) = f
+        .synchronization
+        .target
+        .take()
+        .or_else(|| f.synchronization.before_ack.take())
+    {
+        if record.sequence <= observed.sequence {
+            return Err(ExternalRevision(observed).into());
+        }
+    }
     p.signed = Some(record.clone());
     p.pages = pages.clone();
     p.phase = "Publishing".into();
+    f.synchronization.awaiting_observation = false;
     f.record = Some(record.clone());
     c.local_records.insert(id.to_owned(), record);
     f.signed_revision = p.revision;
@@ -1237,7 +1532,15 @@ pub fn finished(
                 f.published_revision = p.revision;
                 f.published_sequence = Some(record.sequence);
                 f.synchronization.adopted_from = None;
-                f.synchronization.externally_adopted = false;
+                f.synchronization.awaiting_observation = false;
+                // Acknowledging a replay confirms the recovered edition,
+                // but cannot establish who originally signed it.
+                f.synchronization.externally_adopted =
+                    c.local_records.get(&id).is_none_or(|local| {
+                        local.sequence != record.sequence
+                            || local.value != record.value
+                            || local.signature != record.signature
+                    });
             }
             f.pending = None;
             f.state = "Published".into();
@@ -1259,13 +1562,35 @@ pub fn finished(
         }
     }
     let complete = f.pending.is_none();
+    if complete && f.synchronization.target.is_some() {
+        synchronization::schedule(&mut c, &id, false, false)?;
+    }
     Ok(Finished {
         library: c,
         complete,
         renew_at,
     })
 }
+fn check_publishable(post: &Owned) -> Result<()> {
+    if post.synchronization.disputed.is_some() {
+        bail!("Conflicting signed post updates");
+    }
+    if post.synchronization.unreadable.is_some() {
+        bail!("A newer signed post update is unsupported");
+    }
+    if post.synchronization.target.is_some() {
+        bail!("Synchronize this post before publishing");
+    }
+    Ok(())
+}
 pub const PROFILE_OCCUPIED: &str = "This profile already has a published revision";
+pub(crate) fn occupied(key: &MutableKey) -> &'static str {
+    if key.salt().is_empty() {
+        PROFILE_OCCUPIED
+    } else {
+        "Post identity already has a published revision"
+    }
+}
 
 pub fn profile_key(public_key: &str) -> Result<MutableKey> {
     Ok(MutableKey::new(
@@ -1285,15 +1610,43 @@ impl std::fmt::Display for ExternalRevision {
 }
 impl std::error::Error for ExternalRevision {}
 
-pub fn preflight(
+/// Called at actual DHT admission, including after a busy destination or a
+/// browser storage write. The reader may have advanced since the last GET.
+pub fn competing_revision(
+    manager: &feedtorrent_posts::PostManager,
+    record: &feedtorrent_bep::bep44::MutableRecord,
+) -> Result<Option<SignedRecord>> {
+    let id = hex(&record.key().target());
+    if !manager.followed(&id) {
+        return Ok(None);
+    }
+    Ok(manager.latest_record(&id)?.filter(|known| {
+        known.sequence > record.sequence()
+            || (known.sequence == record.sequence() && known.value != record.value().as_bytes())
+    }))
+}
+
+#[derive(Debug)]
+pub struct Preflight<'a> {
+    pub known: Option<feedtorrent_bep::bep44::MutableRecord>,
+    pub observation: Option<&'a SignedRecord>,
+}
+pub fn preflight<'a>(
     f: &Owned,
     pending: &Pending,
-    remote: Option<&SignedRecord>,
-) -> Result<Option<feedtorrent_bep::bep44::MutableRecord>> {
+    remote: Option<&'a SignedRecord>,
+) -> Result<Preflight<'a>> {
     let key = bep46::parse_magnet(&f.magnet)?;
-    let known = f.record.as_ref().map(|r| r.verify(&key)).transpose()?;
-    if let Some(r) = remote {
-        let record = r;
+    let known = f
+        .synchronization
+        .target
+        .as_ref()
+        .or(f.synchronization.before_ack.as_ref())
+        .or(f.record.as_ref())
+        .map(|r| r.verify(&key))
+        .transpose()?;
+    let mut observation = None;
+    if let Some(record) = remote {
         let r = record.verify(&key)?;
         if let Some(k) = &known {
             if key.salt().is_empty()
@@ -1304,25 +1657,59 @@ pub fn preflight(
                 bail!(PROFILE_OCCUPIED);
             }
             if r.sequence() >= k.sequence() {
-                select_mutable(Some(k), r.clone())?;
+                if f.published_revision > 0
+                    || f.synchronization.awaiting_observation
+                    || f.synchronization.target.is_some()
+                {
+                    select_mutable(Some(k), r.clone())
+                        .with_context(|| ExternalRevision(record.clone()))?;
+                } else {
+                    select_mutable(Some(k), r.clone())?;
+                }
             }
-            if r.sequence() > k.sequence() && r.value() != k.value() {
-                return Err(ExternalRevision(record.clone()).into());
+            if r.sequence() > k.sequence() {
+                // A changed catalog or an exhausted sequence cannot be superseded here.
+                if r.value() != k.value() || r.sequence() == i64::MAX {
+                    return Err(ExternalRevision(record.clone()).into());
+                }
+                if pending.signed.is_none() {
+                    observation = Some(record);
+                }
             }
         } else {
-            if key.salt().is_empty() {
-                bail!(PROFILE_OCCUPIED);
-            }
-            bail!("Post identity already has a published revision");
+            bail!(occupied(&key));
         }
     }
     if let Some(record) = &pending.signed {
         let signed = record.verify(&key)?;
-        if remote.is_some_and(|r| r.sequence > signed.sequence()) {
-            bail!("Newer external revision; republication blocked");
+        if let Some(newer) = &f.synchronization.before_ack {
+            return Err(ExternalRevision(newer.clone()).into());
+        }
+        if let Some(remote) = remote.filter(|r| r.sequence > signed.sequence()) {
+            return Err(ExternalRevision(remote.clone()).into());
         }
     }
-    Ok(known)
+    Ok(Preflight { known, observation })
+}
+pub fn needs_publication_recheck(f: &Owned, key: &MutableKey) -> bool {
+    key.salt().is_empty() || f.record.is_some() || f.published_revision > 0
+}
+/// Compare with the last known record before the new signature replaces it.
+/// A writer may have updated the same post while its catalogs were being built.
+pub fn check_prepared(
+    f: &Owned,
+    pending: &Pending,
+    latest: Option<&SignedRecord>,
+    prepared: &SignedRecord,
+) -> Result<()> {
+    preflight(f, pending, latest)?;
+    if let Some(record) = latest.filter(|r| {
+        r.sequence > prepared.sequence
+            || r.sequence == prepared.sequence && r.value != prepared.value
+    }) {
+        return Err(ExternalRevision(record.clone()).into());
+    }
+    Ok(())
 }
 pub fn next_sequence(known: Option<i64>, remote: Option<i64>) -> Result<i64> {
     known
@@ -1343,11 +1730,67 @@ pub fn next_job(library: &Library, running: &BTreeSet<String>, now: u64) -> Opti
             f.pending
                 .as_ref()
                 .filter(|p| p.retry_at.is_none_or(|at| at <= now))
-                .map(|p| (p.id, f.id.clone()))
+                .map(|p| (p.id, &f.id))
         })
         .min()
-        .map(|(_, id)| id)
+        .map(|(_, id)| id.clone())
 }
+
+fn renewable(f: &Owned) -> bool {
+    f.active
+        && f.synchronization.target.is_none()
+        && f.synchronization.unreadable.is_none()
+        && f.synchronization.disputed.is_none()
+        && f.pending.is_none()
+        && f.state == "Published"
+        && f.record.is_some()
+}
+
+fn due_renewal(
+    library: &Library,
+    running: &BTreeSet<String>,
+    due: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if running.len() >= MAX_PARALLEL_PUBLICATIONS {
+        return None;
+    }
+    library
+        .posts
+        .values()
+        .find(|f| renewable(f) && !running.contains(&f.id) && due(&f.id))
+        .map(|f| f.id.clone())
+}
+
+pub fn next_renewal(
+    library: &Library,
+    running: &BTreeSet<String>,
+    due: &BTreeSet<String>,
+) -> Option<String> {
+    due_renewal(library, running, |id| due.contains(id))
+}
+
+/// Ready jobs take precedence over starting a new renewal. Only the
+/// host knows which renewals are due on its clock, or if they are paused.
+pub fn next_publication(
+    library: &Library,
+    running: &BTreeSet<String>,
+    now: u64,
+    renewals: Option<impl Fn(&str) -> bool>,
+) -> Option<String> {
+    next_job(library, running, now).or_else(|| due_renewal(library, running, renewals?))
+}
+
+pub fn queue_renewal(library: &mut Library, id: &str) -> Result<()> {
+    if !library.posts.get(id).is_some_and(renewable) {
+        bail!("Post cannot be renewed")
+    }
+    let operation = allocate(library)?;
+    let post = library.posts.get_mut(id).unwrap();
+    post.pending = Some(Pending::for_reannouncement(post, operation));
+    post.state = "Queued".into();
+    Ok(())
+}
+
 pub fn preparing(library: &Library, id: &str) -> Result<Library> {
     let mut next = library.clone();
     let p = next
@@ -1362,60 +1805,98 @@ pub fn preparing(library: &Library, id: &str) -> Result<Library> {
     Ok(next)
 }
 
+/// Building a new edition needs every catalog of the last signed one.
+pub fn previous_pages(
+    f: &Owned,
+    load: impl Fn(&PageRef) -> Result<Previous>,
+) -> Result<BTreeMap<u64, Previous>> {
+    f.pages
+        .iter()
+        .map(|(&id, page)| Ok((id, load(page)?)))
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct ReaderPost {
+    pub post: Value,
+    previous: BTreeMap<u64, Previous>,
+}
+
+/// Readers use only the confirmed edition. An unavailable catalog still
+/// reserves its page ID and leaves its dates unknown.
+pub fn reader_post(f: &Owned, load: impl Fn(&PageRef) -> Result<Previous>) -> ReaderPost {
+    let published = confirmed(f);
+    let mut previous = BTreeMap::new();
+    let mut dates = BTreeMap::new();
+    if let Some(edition) = &published {
+        for (&id, page) in &edition.pages {
+            let package = load(page).ok();
+            dates.insert(id, package.as_ref().and_then(|p| p.dates));
+            if let Some(package) = package {
+                previous.insert(id, package);
+            }
+        }
+    }
+    ReaderPost {
+        post: project_draft(f, published.as_ref(), &previous, dates),
+        previous,
+    }
+}
+
 pub fn reader_draft(
     f: &Owned,
-    previous: &BTreeMap<u64, feedtorrent_posts::publishing::Previous>,
+    previous: &BTreeMap<u64, Previous>,
     dates: BTreeMap<u64, Option<feedtorrent_posts::dates::Dates>>,
 ) -> Result<Value> {
-    let Some(published) = confirmed(f) else {
-        return Ok(
-            serde_json::json!({"draft":f.draft,"revision":f.revision,"torrent_ids":reader_torrent_ids(&f.draft),"published_dates":{},"draft_differs":false}),
-        );
-    };
-    let matches = if f.draft.pages.iter().any(|p| {
-        p.entries.iter().any(|e| {
-            matches!(
-                e,
-                feedtorrent_posts::publishing::Entry::Files { .. }
-                    | feedtorrent_posts::publishing::Entry::StoredTorrent { .. }
-            )
-        })
-    }) {
-        synchronization::clean(f)
-    } else {
-        bep46::parse_magnet(&f.magnet)
-            .ok()
-            .and_then(|key| f.draft.preview(&key, previous).ok())
-            .is_some_and(|built| hex(&built.root) == published.root)
-    };
-    Ok(
-        serde_json::json!({"draft":f.draft,"revision":f.revision,"torrent_ids":reader_torrent_ids(&f.draft),"published_dates":dates,"draft_differs":!matches}),
-    )
+    Ok(project_draft(f, confirmed(f).as_ref(), previous, dates))
 }
 
-pub fn next_renewal(
-    library: &Library,
-    running: &BTreeSet<String>,
-    due: &BTreeSet<String>,
-) -> Option<String> {
-    if running.len() >= MAX_PARALLEL_PUBLICATIONS {
-        return None;
+fn project_draft(
+    f: &Owned,
+    published: Option<&Published>,
+    previous: &BTreeMap<u64, Previous>,
+    dates: BTreeMap<u64, Option<feedtorrent_posts::dates::Dates>>,
+) -> Value {
+    let mut view = serde_json::json!({
+        "draft": f.draft,
+        "revision": f.revision,
+        "torrent_ids": reader_torrent_ids(&f.draft),
+        "published_dates": {},
+        "draft_differs": false,
+    });
+    // Publication can still refer to a page removed from a newer draft.
+    // Keep its ID distinct without advertising an unacknowledged date.
+    let mut reserved: BTreeSet<_> = f.pages.keys().copied().collect();
+    if let Some(job) = f.pending.as_ref().filter(|p| p.snapshot) {
+        reserved.extend(job.draft.pages.iter().map(|page| page.id));
     }
-    library
-        .posts
-        .values()
-        .find(|f| {
-            f.active
-                && f.synchronization.target.is_none()
-                && f.pending.is_none()
-                && f.state == "Published"
-                && f.record.is_some()
-                && !running.contains(&f.id)
-                && due.contains(&f.id)
-        })
-        .map(|f| f.id.clone())
+    for page in &f.draft.pages {
+        reserved.remove(&page.id);
+    }
+    reserved.retain(|id| !dates.contains_key(id));
+    if !reserved.is_empty() {
+        view["reserved_page_ids"] = serde_json::json!(reserved);
+    }
+    let Some(published) = published else {
+        return view;
+    };
+    let needs_sources = f.draft.pages.iter().any(|p| {
+        p.entries
+            .iter()
+            .any(|e| matches!(e, Entry::Files { .. } | Entry::StoredTorrent { .. }))
+    });
+    // The streaming and in-memory builders use different page fingerprints.
+    // Prefer the confirmed draft. Older posts may only have catalog evidence.
+    let matches = synchronization::matches_published_draft(f)
+        || (!needs_sources
+            && bep46::parse_magnet(&f.magnet)
+                .ok()
+                .and_then(|key| f.draft.preview(&key, previous).ok())
+                .is_some_and(|built| hex(&built.root) == published.root));
+    view["published_dates"] = serde_json::json!(dates);
+    view["draft_differs"] = serde_json::json!(!matches);
+    view
 }
-
 #[cfg(test)]
 mod renewal_tests;
 

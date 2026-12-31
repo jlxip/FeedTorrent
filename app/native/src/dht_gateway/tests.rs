@@ -577,6 +577,75 @@ async fn shared_signed_candidates_stream_while_foreign_work_is_busy_without_stea
 }
 
 #[tokio::test]
+async fn coalescing_deferred_streams_does_not_repeat_their_last_candidate() {
+    let record = Bep44Signer::from_seed(&[19; 32])
+        .sign(BencodedValue::bytestring(b"a").unwrap(), 41, vec![1])
+        .unwrap();
+    for json_first in [false, true] {
+        let mut g = Gateway::new(Handle::current());
+        let mut native = Backend {
+            busy: true,
+            shared: Some(Ok(record.clone())),
+            ..Backend::default()
+        };
+        let request = DhtRequest::GetMutable(record.key().clone());
+        let (_stop, stopped) = watch::channel(false);
+        let mut streams = vec![];
+        let mut json = None;
+        for i in 0..3 {
+            let (reply, result) = oneshot::channel();
+            let stream = if i == if json_first { 0 } else { 2 } {
+                json = Some(result);
+                None
+            } else {
+                let (updates, stream) = watch::channel(Update::Waiting);
+                streams.push(stream);
+                Some(updates)
+            };
+            g.tx.try_send(Job {
+                request: request.clone(),
+                reply,
+                stopped: stopped.clone(),
+                stream,
+                observed: None,
+            })
+            .unwrap();
+        }
+        let mut json = json.unwrap();
+        g.tick(&mut native);
+        for stream in &mut streams {
+            assert!(
+                matches!(&*stream.borrow_and_update(), Update::Record(v) if v["sequence"] == "41")
+            );
+        }
+        native.busy = false;
+        native.observation = Some(Ok(record.clone()));
+        g.tick(&mut native);
+        assert_eq!(native.started, 1);
+        for stream in &streams {
+            assert!(
+                !stream.has_changed().unwrap(),
+                "duplicate after admission, json_first={json_first}"
+            );
+        }
+        assert!(matches!(
+            json.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        g.event(&DhtEvent {
+            id: DhtRequestId(1),
+            result: Ok(DhtOutcome::Mutable(Some(record.clone()))),
+        });
+        assert_eq!(json.await.unwrap().unwrap()["sequence"], "41");
+        for stream in &mut streams {
+            assert!(
+                matches!(&*stream.borrow_and_update(), Update::Done(Ok(v)) if v["sequence"] == "41")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn shared_wrong_identity_or_foreign_errors_do_not_publish_or_complete_a_read() {
     let mut g = Gateway::new(Handle::current());
     let mut native = Backend {

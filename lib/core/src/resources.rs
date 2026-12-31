@@ -1,9 +1,11 @@
 use crate::{
     application::State,
-    content::{Backend, Description, Reader, Snapshot},
+    content::{Backend, Description, FileLayout, Reader, Snapshot},
+    publishing::{self, PageRef},
     transfer::{TorrentFile, Transfer},
 };
 use anyhow::{bail, Context, Result};
+use feedtorrent_bep::bep49::{EntryKind, Feed};
 use feedtorrent_posts::{publishing::Previous, PostManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,10 +45,16 @@ pub(crate) fn materialize_body(
             .context("Invalid body resource")?
             .parse::<usize>()?;
         match native.read_file(id, index, feedtorrent_posts::publishing::MAX_BODY) {
-            Ok(bytes) => {
-                let text = std::str::from_utf8(&bytes).context("Markdown must be UTF-8")?;
-                value["body"] = json!(feedtorrent_posts::markdown::parse(text)?);
-            }
+            Ok(bytes) => match std::str::from_utf8(&bytes)
+                .context("Markdown must be UTF-8")
+                .and_then(crate::publishing::preview)
+            {
+                Ok(mut parsed) => value["body"] = parsed["body"].take(),
+                Err(error) => {
+                    value["body_state"] = json!("error");
+                    value["body_error"] = json!(format!("{error:#}"));
+                }
+            },
             Err(error) => {
                 value["body_state"] = json!("pending");
                 value["body_error"] = json!(error.to_string());
@@ -98,36 +106,6 @@ impl Materialized<'_> {
             .context("Transfer not found")
     }
 }
-fn describe(meta: Value) -> Result<Description> {
-    Ok(Description {
-        id: meta["id"]
-            .as_str()
-            .context("Missing torrent identity")?
-            .into(),
-        name: meta["name"].as_str().context("Missing name")?.into(),
-        total: meta["total"].as_u64().context("Missing total")?,
-        error: String::new(),
-        is_private: meta["is_private"].as_bool().unwrap_or(false),
-        creation_date: meta["creation_date"].as_u64(),
-        files: meta["entries"]
-            .as_array()
-            .context("Missing file entries")?
-            .iter()
-            .map(|e| {
-                Ok(feedtorrent_posts::FileDescription {
-                    name: e["path"]
-                        .as_array()
-                        .context("Missing path")?
-                        .iter()
-                        .map(|p| p.as_str().unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    length: e["length"].as_u64().context("Missing file length")?,
-                })
-            })
-            .collect::<Result<_>>()?,
-    })
-}
 impl Backend for Materialized<'_> {
     fn reference_start(&self, parent: &str) -> usize {
         // A hash-only lookup keeps just the current candidate between rounds.
@@ -164,19 +142,34 @@ impl Backend for Materialized<'_> {
             .cloned()
             .context("File unavailable")
     }
-    fn file_by_name(&self, id: &str, name: &str) -> Result<TorrentFile> {
-        self.transfer(id)?
-            .files
-            .iter()
-            .find(|f| f.name == name)
-            .cloned()
-            .context("File unavailable")
-    }
-    fn description(&self, id: &str) -> Result<Description> {
-        describe(self.meta(id)?)
+    fn file_layout<'a>(
+        &self,
+        transfer: &'a Transfer,
+        catalog: Option<&Feed>,
+    ) -> Result<FileLayout<'a>> {
+        let slot = |index: usize| transfer.files.get(index).map(|file| (index, file));
+        if let Some(feed) = catalog {
+            return Ok(FileLayout {
+                creation_date: None,
+                files: feed
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.kind() != EntryKind::Padding)
+                    .filter_map(|entry| slot(entry.index()))
+                    .collect(),
+            });
+        }
+        let meta = self.meta(&transfer.id)?;
+        let files = crate::metadata::payload_entries(&meta)?
+            .filter_map(|(index, _)| slot(index))
+            .collect();
+        Ok(FileLayout {
+            creation_date: meta["creation_date"].as_u64(),
+            files,
+        })
     }
     fn inspect(&self, data: &[u8]) -> Result<Description> {
-        describe(crate::metadata::inspect(data)?)
+        crate::metadata::describe(&crate::metadata::inspect(data)?)
     }
     fn read_file(&self, id: &str, index: usize, limit: usize) -> Result<Vec<u8>> {
         if let Some(read) = self.read {
@@ -193,19 +186,15 @@ impl Backend for Materialized<'_> {
         }
         Ok(data.to_vec())
     }
-    fn resource(&self, id: &str, name: &str) -> Result<String> {
-        let t = self.transfer(id)?;
-        let index = t
-            .files
-            .iter()
-            .position(|f| f.name == name)
-            .context("File unavailable")?;
-        Ok(Need::File {
-            id: id.into(),
-            index,
-            limit: feedtorrent_posts::publishing::MAX_BODY,
-        }
-        .key())
+    fn body_resource(&self, id: &str, index: usize, file: &TorrentFile) -> Result<Option<String>> {
+        Ok((file.verified == file.length).then(|| {
+            Need::File {
+                id: id.into(),
+                index,
+                limit: feedtorrent_posts::publishing::MAX_BODY,
+            }
+            .key()
+        }))
     }
 }
 #[derive(Deserialize)]
@@ -221,6 +210,7 @@ pub enum Query {
         id: String,
         parent: Option<String>,
         index: Option<usize>,
+        pointer: Option<crate::content::HistoryPointer>,
         #[serde(default)]
         offset: usize,
     },
@@ -233,6 +223,7 @@ pub enum Query {
         paths: Vec<String>,
     },
     Body {
+        post: String,
         id: String,
     },
     Dates {
@@ -253,9 +244,22 @@ pub enum Query {
 pub fn query(
     state: &State,
     manager: &PostManager,
+    transfers: Vec<Transfer>,
+    data: BTreeMap<String, Data>,
+    query: Query,
+) -> Result<Value> {
+    query_with_projection(state, manager, transfers, data, query, false)
+}
+
+/// The editor consumes only the final post view. Keep the confirmed
+/// catalogs local while resolving its metadata and dates.
+pub fn query_with_projection(
+    state: &State,
+    manager: &PostManager,
     mut transfers: Vec<Transfer>,
     data: BTreeMap<String, Data>,
     query: Query,
+    post_only: bool,
 ) -> Result<Value> {
     for transfer in &mut transfers {
         state.retention.decorate(transfer);
@@ -282,9 +286,20 @@ pub fn query(
         view: &view,
         native: &native,
     };
+    let load_previous = |page: &PageRef| -> Result<Previous> {
+        let dates = reader.catalog_dates(&page.hash);
+        let bytes = native.get(Need::Metainfo {
+            id: page.hash.clone(),
+        })?;
+        Ok(Previous {
+            fingerprint: page.fingerprint.clone(),
+            metainfo: bytes.to_vec(),
+            dates,
+        })
+    };
     let value = (|| -> Result<Value> {
         Ok(match query {
-            Query::Retention => json!({"edges":crate::retention::scan_catalogs(&reader)}),
+            Query::Retention => json!(crate::retention::scan_catalogs(&reader)),
             Query::Reference { parent, id, index } => {
                 reader.reference_source(&parent, &id, index)?;
                 json!({"ok":true})
@@ -293,15 +308,19 @@ pub fn query(
                 id,
                 parent,
                 index,
+                pointer,
                 offset,
             } => materialize_body(
                 &native,
                 &id,
-                reader.read_indexed_content(&id, parent.as_deref(), index, offset)?,
+                reader.read_selected_content(&id, parent.as_deref(), index, pointer, offset)?,
             )?,
             Query::Entry { id, path } => json!(reader.entry_by_path(&id, &path)?),
             Query::LinkTargets { id, paths } => json!(reader.link_targets(&id, &paths)?),
-            Query::Body { id } => materialize_body(&native, &id, reader.read_body_source(&id)?)?,
+            Query::Body { post, id } => {
+                manager.page(&post, &id, 0)?;
+                reader.read_catalog_body(&id)?
+            }
             Query::Dates { id } => {
                 let dates = reader.catalog_dates(&id);
                 json!({"created_at":dates.and_then(|d|d.created_at),"updated_at":dates.map(|d|d.updated_at)})
@@ -310,43 +329,20 @@ pub fn query(
             Query::Library => json!(crate::library::project(&view)),
             Query::OwnPrevious { id } => {
                 let f = state.library.posts.get(&id).context("Own post not found")?;
-                let mut previous = BTreeMap::new();
-                for (page, p) in &f.pages {
-                    let dates = reader.catalog_dates(&p.hash);
-                    let bytes = native.get(Need::Metainfo { id: p.hash.clone() })?;
-                    previous.insert(
-                        *page,
-                        Previous {
-                            fingerprint: p.fingerprint.clone(),
-                            metainfo: bytes.to_vec(),
-                            dates,
-                        },
-                    );
-                }
-                json!({"previous":previous})
+                json!({"previous":publishing::previous_pages(f, load_previous)?})
             }
             Query::OwnPost { id } => {
                 let f = state.library.posts.get(&id).context("Own post not found")?;
-                let mut previous = BTreeMap::new();
-                let mut dates = BTreeMap::new();
-                if let Some(published) = crate::publishing::confirmed(f) {
-                    for (page, p) in published.pages {
-                        let date = reader.catalog_dates(&p.hash);
-                        dates.insert(page, date);
-                        if let Ok(bytes) = native.get(Need::Metainfo { id: p.hash }) {
-                            previous.insert(
-                                page,
-                                Previous {
-                                    fingerprint: p.fingerprint,
-                                    metainfo: bytes.to_vec(),
-                                    dates: date,
-                                },
-                            );
-                        }
-                    }
+                let result = publishing::reader_post(f, load_previous);
+                if !post_only {
+                    serde_json::to_value(result)?
+                } else if native.pending() {
+                    Value::Null
+                } else {
+                    let mut view = json!({});
+                    view["post"] = result.post;
+                    view
                 }
-                // Return both the reader view and physical context used by the shared builder.
-                json!({"post":crate::publishing::reader_draft(f,&previous,dates)?,"previous":previous})
             }
         })
     })();
@@ -357,4 +353,165 @@ pub fn query(
         Err(error) => return Err(error),
     };
     Ok(json!({"value":value,"needs":needs}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feedtorrent_bep::bep49::{BuildEntry, FeedBuilder};
+
+    #[test]
+    fn unreadable_markdown_does_not_hide_other_files() {
+        for (body, expected) in [
+            (vec![255, 254, 253], "Markdown must be UTF-8"),
+            (
+                "> ".repeat(70).into_bytes(),
+                "Markdown structure exceeds presentation limits",
+            ),
+        ] {
+            let mut builder = FeedBuilder::new("Notes");
+            builder.entries = vec![
+                BuildEntry::file(vec!["metadata".into(), "body.md".into()], body.len() as u64),
+                BuildEntry::file(vec!["notes.txt".into()], 3),
+            ];
+            let items = [body.as_slice(), b"abc"];
+            let pack = builder
+                .build(|i| Ok(std::io::Cursor::new(items[i])))
+                .unwrap();
+            let id = feedtorrent_posts::hex(&pack.feed.infohash());
+            let meta = crate::metadata::inspect(&pack.metainfo).unwrap();
+            let transfer = Transfer {
+                id: id.clone(),
+                name: "Notes".into(),
+                files: crate::post_read::files(&meta).unwrap(),
+                ..Default::default()
+            };
+            let mut data = BTreeMap::from([(
+                format!("meta/{id}"),
+                Data {
+                    bytes: Some(pack.metainfo.clone()),
+                    error: None,
+                },
+            )]);
+            let request = |data| {
+                query(
+                    &State::web(),
+                    &PostManager::new(),
+                    vec![transfer.clone()],
+                    data,
+                    Query::Content {
+                        id: id.clone(),
+                        parent: None,
+                        index: None,
+                        pointer: None,
+                        offset: 0,
+                    },
+                )
+                .unwrap()
+            };
+            let mut pending = request(data.clone());
+            assert_eq!(pending["value"]["body_state"], "pending");
+            let needs: Vec<Need> = serde_json::from_value(pending["needs"].take()).unwrap();
+            assert!(needs.contains(&Need::File {
+                id: id.clone(),
+                index: 0,
+                limit: feedtorrent_posts::publishing::MAX_BODY,
+            }));
+            for need in needs {
+                let Need::File { index, .. } = need else {
+                    panic!("Unexpected resource")
+                };
+                let bytes = items[index];
+                data.insert(
+                    need.key(),
+                    Data {
+                        bytes: Some(bytes.to_vec()),
+                        error: None,
+                    },
+                );
+            }
+            let result = request(data);
+            let value = &result["value"];
+            assert_eq!(result["needs"], json!([]));
+            assert_eq!(value["body_state"], "error");
+            assert!(value["body_error"].as_str().unwrap().contains(expected));
+            assert_eq!(value.get("body"), Some(&Value::Null));
+            assert!(value.get("body_path").is_none());
+            assert_eq!(value["files"][0]["name"], "Notes/notes.txt");
+            assert_eq!(value["entries"][0]["name"], "notes.txt");
+            assert_eq!(value["entries"][0]["kind"], "file");
+            assert_eq!(value["entries"][0]["error"], "");
+
+            let local = crate::post_read::query(
+                pack.metainfo,
+                &id,
+                &transfer.name,
+                transfer.total,
+                transfer.files,
+                crate::post_read::Source::Local(&|index, _| Ok(items[index].to_vec())),
+                crate::post_read::Query::Page { offset: 0 },
+            )
+            .unwrap()
+            .into_json();
+            assert_eq!(local, result);
+        }
+    }
+
+    #[test]
+    fn retention_requests_verified_files_together_and_reports_unreadable_entries() {
+        let mut builder = FeedBuilder::new("Models");
+        for name in ["one", "two", "three"] {
+            builder.entries.push(BuildEntry::file(vec![name.into()], 3));
+        }
+        let pack = builder.build(|_| Ok(std::io::Cursor::new(b"abc"))).unwrap();
+        let id = feedtorrent_posts::hex(&pack.feed.infohash());
+        let meta = crate::metadata::inspect(&pack.metainfo).unwrap();
+        let transfer = Transfer {
+            id: id.clone(),
+            files: crate::post_read::files(&meta).unwrap(),
+            error: "Earlier connection failed".into(),
+            ..Default::default()
+        };
+        let request = |data| {
+            query(
+                &State::web(),
+                &PostManager::new(),
+                vec![transfer.clone()],
+                data,
+                Query::Retention,
+            )
+            .unwrap()
+        };
+        let mut data = BTreeMap::from([(
+            format!("meta/{id}"),
+            Data {
+                bytes: Some(pack.metainfo),
+                error: None,
+            },
+        )]);
+        let result = request(data.clone());
+        assert_eq!(result["needs"].as_array().unwrap().len(), 3);
+        for index in 0..3 {
+            data.insert(
+                format!("file/{id}/{index}"),
+                Data {
+                    bytes: Some(b"abc".to_vec()),
+                    error: None,
+                },
+            );
+        }
+        let available = request(data.clone());
+        assert_eq!(available["needs"], json!([]));
+        assert!(available["value"].get("unavailable").is_none());
+        data.insert(
+            format!("file/{id}/1"),
+            Data {
+                bytes: None,
+                error: Some("File busy".into()),
+            },
+        );
+        let busy = request(data);
+        assert_eq!(busy["needs"], json!([]));
+        assert_eq!(busy["value"]["unavailable"][&id], "File busy");
+    }
 }

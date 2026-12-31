@@ -1,7 +1,7 @@
 use crate::publishing::{Library, PageRef, Published};
 use anyhow::{bail, Context, Result};
 use feedtorrent_bep::{
-    bep44::select_mutable,
+    bep44::{select_mutable, ValidationError},
     bep46::{self, TorrentPointer},
     bep49::{self, EntryKind, Feed, MAX_METAINFO},
 };
@@ -23,6 +23,17 @@ pub struct Job {
     pub operation: u64,
     #[serde(default)]
     synchronization: bool,
+    // A verified lookup can seed the reader after restoration. A signature
+    // present only in a backup could belong to a canceled publication.
+    // Older checkpoints omitted the distinction between the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observed: Option<bool>,
+    // Retain the verified value so another reply at that sequence can
+    // prove a fork. The post owns the durable observation.
+    #[serde(skip)]
+    unsupported: Option<SignedRecord>,
+    #[serde(skip)]
+    blocked_through: Option<i64>,
     #[serde(default)]
     pub explicit: bool,
     #[serde(default)]
@@ -35,6 +46,25 @@ pub struct Job {
     pub wanted: BTreeMap<String, Option<Vec<u8>>>,
     pub catalogs: BTreeMap<String, Catalog>,
 }
+// Shared by the native prefilter and the authoritative comparison on
+// the current library. It is not a published record or a reader seed.
+#[derive(Clone, Debug)]
+pub struct Reference {
+    record: SignedRecord,
+    observed: bool,
+    blocked_through: Option<i64>,
+}
+
+impl Reference {
+    pub fn needs_observation(&self, incoming: &SignedRecord) -> bool {
+        self.blocked_through
+            .is_none_or(|seq| incoming.sequence > seq)
+            && (incoming.sequence > self.record.sequence
+                || incoming.sequence == self.record.sequence
+                    && (incoming.value != self.record.value || !self.observed))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Catalog {
     fingerprint: String,
@@ -65,6 +95,9 @@ pub fn discover(library: &Library, jobs: &mut BTreeMap<String, Job>) {
                 jobs.entry(id.clone()).or_insert_with(|| Job {
                     operation: 0,
                     synchronization: false,
+                    observed: Some(false),
+                    unsupported: p.synchronization.unreadable.clone(),
+                    blocked_through: p.synchronization.blocked_through(),
                     explicit: true,
                     discard: false,
                     revision: p.revision,
@@ -107,6 +140,9 @@ impl Job {
             explicit,
             discard,
             synchronization: true,
+            observed: Some(true),
+            unsupported: None,
+            blocked_through: None,
             phase: "Resolving update…".into(),
             error: String::new(),
             retry_at: 0,
@@ -125,6 +161,24 @@ impl Job {
 
     pub fn waiting(&self) -> bool {
         self.error == "Download update to continue"
+    }
+
+    pub fn record_failure(&mut self, error: String, now: u64) {
+        self.error = error;
+        self.phase = "Post recovery failed".into();
+        self.schedule_retry(now);
+    }
+
+    pub fn schedule_retry(&mut self, now: u64) {
+        let delay = if self.waiting() { 1_000 } else { 30_000 };
+        self.retry_at = now.saturating_add(delay);
+    }
+
+    pub fn next_catalog(&self) -> Option<(&str, Option<&[u8]>)> {
+        self.wanted
+            .iter()
+            .find(|(hash, _)| !self.catalogs.contains_key(*hash))
+            .map(|(hash, data)| (hash.as_str(), data.as_deref()))
     }
 
     pub(crate) fn can_finish(&self, post: &crate::publishing::Owned) -> bool {
@@ -168,15 +222,86 @@ impl Job {
         )?
         .infohash()))
     }
+    pub(crate) fn reference(&self, post: &crate::publishing::Owned) -> Reference {
+        Reference {
+            record: self.record.clone(),
+            observed: self.observed == Some(true)
+                || post.published_sequence == Some(self.record.sequence),
+            blocked_through: post.synchronization.blocked_through(),
+        }
+    }
+
+    pub(crate) fn restore_observations(&mut self, post: &crate::publishing::Owned) {
+        self.blocked_through = post.synchronization.blocked_through();
+        self.unsupported = post.synchronization.unreadable.clone();
+    }
+
+    pub(crate) fn restart(&mut self, operation: u64, post: &crate::publishing::Owned) {
+        self.operation = operation;
+        self.restore_observations(post);
+        self.error.clear();
+        self.retry_at = 0;
+        self.phase = "Resolving post…".into();
+    }
+
+    pub(crate) fn select_catalog(&mut self, record: SignedRecord, observed: Option<bool>) {
+        self.observed = observed;
+        self.unsupported = None;
+        self.blocked_through = None;
+        if record.sequence != self.record.sequence || record.value != self.record.value {
+            self.wanted.clear();
+            self.catalogs.clear();
+            self.record = record;
+        }
+    }
+
     pub fn begin(&mut self, magnet: &str, remote: Option<SignedRecord>) -> Result<()> {
-        let key = bep46::parse_magnet(magnet)?;
-        if let Some(remote) = remote.filter(|r| r.sequence >= self.record.sequence) {
-            let selected = select_mutable(Some(&self.record.verify(&key)?), remote.verify(&key)?)?;
-            if selected.sequence() != self.record.sequence {
-                self.record = SignedRecord::from_record(&selected);
-                self.wanted.clear();
-                self.catalogs.clear();
+        if let Some(other) = self.begin_lookup(magnet, remote)? {
+            if other.sequence == self.record.sequence {
+                bail!(ValidationError::Conflict);
             }
+            // A dispute about a newer unsupported value leaves the
+            // original catalog available to a standalone recovery.
+            self.begin_lookup(magnet, None)?;
+        }
+        Ok(())
+    }
+
+    /// A competing signed value must go back to the owner of the
+    /// checkpoint. A transient download error would lose it on retry.
+    pub fn begin_lookup(
+        &mut self,
+        magnet: &str,
+        remote: Option<SignedRecord>,
+    ) -> Result<Option<SignedRecord>> {
+        let key = bep46::parse_magnet(magnet)?;
+        if let (Some(unsupported), Some(incoming)) = (&self.unsupported, &remote) {
+            if crate::synchronization::conflicts(unsupported, incoming)
+                || (self.observed == Some(true)
+                    && crate::synchronization::conflicts(&self.record, incoming))
+            {
+                incoming.verify(&key)?;
+                return Ok(remote);
+            }
+        }
+        if let Some(remote) = remote.filter(|r| {
+            r.sequence >= self.record.sequence
+                && self.blocked_through.is_none_or(|seq| r.sequence > seq)
+        }) {
+            let selected =
+                match select_mutable(Some(&self.record.verify(&key)?), remote.verify(&key)?) {
+                    Err(ValidationError::Conflict) => return Ok(Some(remote)),
+                    next => next?,
+                };
+            if bep46::decode_payload(selected.value()).is_err() {
+                self.blocked_through = Some(remote.sequence);
+                self.unsupported = Some(remote);
+            } else {
+                self.select_catalog(remote, Some(true));
+            }
+        }
+        if self.blocked_through == Some(self.record.sequence) {
+            bail!(ValidationError::Conflict);
         }
         let root = self.root(magnet)?;
         self.wanted.entry(root).or_insert(None);
@@ -185,7 +310,7 @@ impl Job {
             self.error.clear();
         }
         self.retry_at = 0;
-        Ok(())
+        Ok(None)
     }
     pub fn catalog<R: Read>(
         &mut self,
@@ -342,17 +467,42 @@ impl Job {
         Ok(())
     }
     pub fn finish(&self, library: &mut Library, id: &str) -> Result<bool> {
-        if self.wanted.is_empty()
-            || self
-                .wanted
-                .keys()
-                .any(|hash| !self.catalogs.contains_key(hash))
-        {
-            return Ok(false);
-        }
         let post = library.posts.get_mut(id).context("Own post not found")?;
-        if !self.can_finish(post) {
+        if !self.can_finish(post)
+            || library
+                .recoveries
+                .get(id)
+                .is_some_and(|job| job.operation != self.operation)
+        {
             bail!("Post changed during recovery");
+        }
+        if let Some(record) = self.unsupported.as_ref().filter(|record| {
+            record.sequence > self.record.sequence
+                && post
+                    .synchronization
+                    .blocked_through()
+                    .is_none_or(|old| record.sequence > old)
+        }) {
+            let key = bep46::parse_magnet(&post.magnet)?;
+            let verified = record.verify(&key)?;
+            let error = bep46::decode_payload(verified.value())
+                .err()
+                .context("Expected a non-catalog record")?;
+            crate::synchronization::unsupported(post, record.clone(), error);
+        }
+        if let Some(blocked) = post.synchronization.blocked_through() {
+            if blocked == self.record.sequence {
+                bail!(ValidationError::Conflict);
+            }
+            if self.record.sequence > blocked {
+                post.synchronization.disputed = None;
+                post.synchronization.unreadable = None;
+                post.error.clear();
+                post.state = "Restored; publishing disabled".into();
+            }
+        }
+        if self.wanted.is_empty() || self.next_catalog().is_some() {
+            return Ok(false);
         }
         let root = self.root(&post.magnet)?;
         fn page(
@@ -432,26 +582,53 @@ impl Job {
             };
             post.synchronization.baseline = Some(post.draft.fingerprint());
             post.synchronization.target = None;
+        }
+        // An older job could only advance beyond its initial reference
+        // through a verified lookup. Otherwise a first PrepareEdit and
+        // an old keys-only backup can be indistinguishable. Follow the
+        // address without giving the reader a signature to announce.
+        let observed = self.observed.unwrap_or_else(|| {
+            post.record
+                .as_ref()
+                .is_some_and(|r| r.sequence < self.record.sequence)
+        });
+        if self.synchronization || observed {
+            post.synchronization.awaiting_observation = false;
             post.synchronization.externally_adopted = true;
             post.published_sequence = Some(self.record.sequence);
+        } else if self.observed.is_none()
+            && self.revision == 1
+            && post.signed_revision == 0
+            && post.published_revision == 0
+        {
+            post.synchronization.awaiting_observation = true;
         }
         post.record = Some(self.record.clone());
         post.signed_revision = post.revision;
-        post.published_revision = post.revision;
         post.pages = refs.clone();
         for page in refs.values() {
             if !post.history.contains(&page.hash) {
                 post.history.push(page.hash.clone());
             }
         }
-        post.published = Some(Published { root, pages: refs });
-        post.state = if self.synchronization {
-            "Published"
-        } else {
-            "Restored; publishing disabled"
+        // A keys-only backup can hold a canceled signature newer than
+        // its published edition. Rebuilding the draft proves its contents,
+        // but only the exact published sequence confirms this catalog.
+        if post.published_sequence == Some(self.record.sequence) {
+            post.published_revision = post.revision;
+            post.published = Some(Published { root, pages: refs });
         }
-        .into();
-        post.error.clear();
+        // An older readable catalog can finish while the author is still
+        // blocked by a later, unsupported signed record.
+        if post.synchronization.blocked_through().is_none() {
+            post.state = if self.synchronization {
+                "Published"
+            } else {
+                "Restored; publishing disabled"
+            }
+            .into();
+            post.error.clear();
+        }
         Ok(true)
     }
 }
@@ -592,6 +769,277 @@ mod tests {
             .collect();
         (library, id, packages, sources)
     }
+    fn recovered_editor(legacy: bool, advanced: bool) -> (Library, String, SignedRecord) {
+        let (mut library, id, packages, sources) = fixture();
+        library.vault = Some(
+            feedtorrent_keys::Vault::create_with_entropy(
+                &feedtorrent_keys::Password("synchronization fixture".into()),
+                [47; 32],
+                [19; 28],
+            )
+            .unwrap(),
+        );
+        let post = library.posts.get_mut(&id).unwrap();
+        let incoming = post.record.clone().unwrap();
+        let magnet = post.magnet.clone();
+        library.posts.clear();
+        library = crate::ownership::prepare(
+            &library,
+            magnet.clone(),
+            "Restored".into(),
+            Some(incoming.clone()),
+        )
+        .unwrap();
+        let mut job = library.recoveries.remove(&id).unwrap();
+        let incoming = if advanced {
+            let key = bep46::parse_magnet(&magnet).unwrap();
+            let root = TorrentPointer::from_record(&key, incoming.verify(&key).unwrap())
+                .unwrap()
+                .infohash();
+            let next = SignedRecord::from_record(
+                TorrentPointer::sign(
+                    &Bep44Signer::from_seed(&[47; 32]),
+                    root,
+                    incoming.sequence + 1,
+                    key.salt().to_vec(),
+                )
+                .unwrap()
+                .record(),
+            );
+            job.begin(&magnet, Some(next.clone())).unwrap();
+            next
+        } else {
+            incoming
+        };
+        library.recoveries.insert(id.clone(), job);
+        let mut saved = serde_json::to_value(&library).unwrap();
+        if legacy {
+            saved["recoveries"][&id]
+                .as_object_mut()
+                .unwrap()
+                .remove("observed")
+                .unwrap();
+        }
+        let mut library: Library = serde_json::from_value(saved).unwrap();
+        crate::publishing::recover(&mut library, 0).unwrap();
+        crate::publishing::validate(&library).unwrap();
+        let mut job = library.recoveries.remove(&id).unwrap();
+        job.begin(&magnet, None).unwrap();
+        let root = job.root(&magnet).unwrap();
+        let mut packages = packages;
+        packages
+            .sort_by_key(|p| hex(&Feed::from_metainfo(&p.metainfo).unwrap().infohash()) != root);
+        for package in packages {
+            job.catalog(&magnet, package, |f| Ok(Cursor::new(&sources[&f.source])))
+                .unwrap();
+        }
+        assert!(job.finish(&mut library, &id).unwrap());
+        crate::publishing::validate(&library).unwrap();
+        (library, id, incoming)
+    }
+    #[test]
+    fn a_recovered_profile_seeds_the_reader_when_subsequent_lookups_are_empty() {
+        for (legacy, advanced) in [(false, false), (true, true)] {
+            let (library, id, incoming) = recovered_editor(legacy, advanced);
+            let mut reader = feedtorrent_posts::PostManager::new();
+            crate::ownership::synchronize(
+                &crate::publishing::summary(&library, String::new()),
+                &mut reader,
+                0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                reader.latest_record(&id).unwrap().map(|r| r.sequence),
+                Some(incoming.sequence)
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_editor_resumes_following_without_announcing_an_ambiguous_signature() {
+        let (library, id, incoming) = recovered_editor(true, false);
+        let mut reader = feedtorrent_posts::PostManager::new();
+        crate::ownership::synchronize(
+            &crate::publishing::summary(&library, String::new()),
+            &mut reader,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(reader.followed(&id));
+        assert!(reader.latest_record(&id).unwrap().is_none());
+        assert!(crate::publishing::confirmed(&library.posts[&id]).is_none());
+        assert_eq!(library.posts[&id].published_sequence, None);
+        let mut reloaded: Library =
+            serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        crate::publishing::recover(&mut reloaded, 0).unwrap();
+        let mut bad = incoming.clone();
+        bad.signature[0] ^= 1;
+        assert!(crate::synchronization::observe(&mut reloaded, &id, bad).is_err());
+        assert_eq!(reloaded.posts[&id].published_sequence, None);
+        assert!(crate::synchronization::observe(&mut reloaded, &id, incoming.clone()).unwrap());
+        assert_eq!(
+            reloaded.posts[&id].published_sequence,
+            Some(incoming.sequence)
+        );
+        assert!(crate::synchronization::clean(&reloaded.posts[&id]));
+        assert!(reloaded.posts[&id].synchronization.externally_adopted);
+        assert!(!crate::synchronization::observe(&mut reloaded, &id, incoming.clone()).unwrap());
+
+        let key = bep46::parse_magnet(&library.posts[&id].magnet).unwrap();
+        let newer = SignedRecord::from_record(
+            TorrentPointer::sign(
+                &Bep44Signer::from_seed(&[47; 32]),
+                [42; 20],
+                incoming.sequence + 1,
+                key.salt().to_vec(),
+            )
+            .unwrap()
+            .record(),
+        );
+        for edited in [false, true] {
+            let mut state = library.clone();
+            if edited {
+                let post = state.posts.get_mut(&id).unwrap();
+                post.draft.pages[0].body = "My edits".into();
+                post.revision += 1;
+            }
+            assert!(crate::synchronization::observe(&mut state, &id, newer.clone()).unwrap());
+            assert_eq!(state.recoveries.contains_key(&id), !edited);
+            assert_eq!(state.posts[&id].published_sequence, None);
+            assert_eq!(
+                state.posts[&id]
+                    .synchronization
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .sequence,
+                newer.sequence
+            );
+            crate::publishing::validate(&state).unwrap();
+        }
+    }
+    #[test]
+    fn an_acknowledged_reactivation_finishes_a_legacy_edit() -> Result<()> {
+        use crate::publishing::{command, finished, signed, validate, Command, Failure};
+        let (library, id, original) = recovered_editor(true, false);
+        let mut reader = feedtorrent_posts::PostManager::new();
+        crate::ownership::synchronize(
+            &crate::publishing::summary(&library, String::new()),
+            &mut reader,
+            0,
+            0,
+        )?;
+        assert!(reader.followed(&id));
+        let post = &library.posts[&id];
+        let publish = Command::Publish {
+            id: id.clone(),
+            revision: post.revision,
+            password: feedtorrent_keys::Password("wrong".into()),
+        };
+        let attempt = command(&library, publish, Default::default(), 1000, [0; 64])?.library;
+        let operation = attempt.posts[&id].pending.as_ref().unwrap().id;
+        let failure = Failure {
+            message: "Incorrect password".into(),
+            transient: false,
+        };
+        let failed = finished(
+            &attempt,
+            id.clone(),
+            operation,
+            Err(failure),
+            false,
+            1001,
+            100,
+        )?
+        .library;
+        validate(&failed)?;
+        assert_eq!(failed.posts[&id].published_sequence, None);
+
+        let retry = command(
+            &failed,
+            Command::SetActive {
+                id: id.clone(),
+                active: true,
+            },
+            Default::default(),
+            2000,
+            [0; 64],
+        )?
+        .library;
+        let pending = retry.posts[&id].pending.as_ref().unwrap();
+        let sending = signed(
+            &retry,
+            &id,
+            pending.id,
+            original.clone(),
+            pending.pages.clone(),
+            vec![],
+        )?;
+        assert_eq!(sending.posts[&id].published_sequence, None);
+        let mut saved =
+            finished(&sending, id.clone(), pending.id, Ok(1), false, 2001, 100)?.library;
+        validate(&saved)?;
+        crate::publishing::recover(&mut saved, 3000)?;
+        let post = &saved.posts[&id];
+        assert!(!post.synchronization.awaiting_observation);
+        assert_eq!(post.published_sequence, Some(original.sequence));
+        assert!(post.pending.is_none());
+        crate::ownership::synchronize(
+            &crate::publishing::summary(&saved, String::new()),
+            &mut reader,
+            1,
+            1,
+        )?;
+        assert_eq!(
+            reader.latest_record(&id)?.map(|r| r.sequence),
+            Some(original.sequence)
+        );
+        assert_eq!(reader.news_unread(), 1);
+        Ok(())
+    }
+    #[test]
+    fn a_legacy_editor_can_export_a_keys_only_backup() -> Result<()> {
+        let (library, id, _) = recovered_editor(true, false);
+        let keys = crate::backup::export_library(&library, false)?;
+        assert_eq!(keys.posts[&id].published_sequence, None);
+        crate::publishing::validate(&keys)
+    }
+    #[test]
+    fn a_legacy_editor_does_not_choose_a_branch_after_a_signed_fork() {
+        let (mut library, id, original) = recovered_editor(true, false);
+        let key = bep46::parse_magnet(&library.posts[&id].magnet).unwrap();
+        let branch = SignedRecord::from_record(
+            TorrentPointer::sign(
+                &Bep44Signer::from_seed(&[47; 32]),
+                [42; 20],
+                original.sequence,
+                key.salt().to_vec(),
+            )
+            .unwrap()
+            .record(),
+        );
+        assert!(crate::synchronization::observe(&mut library, &id, branch).unwrap());
+        crate::publishing::validate(&library).unwrap();
+        let mut reloaded: Library =
+            serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        crate::publishing::recover(&mut reloaded, 0).unwrap();
+        assert!(!crate::synchronization::observe(&mut reloaded, &id, original.clone()).unwrap());
+        let post = &reloaded.posts[&id];
+        assert_eq!(post.published_sequence, None);
+        assert_eq!(post.renewal_floor(), Some(original.sequence as u64 + 1));
+    }
+
+    #[test]
+    fn a_legacy_editor_cannot_renew_older_records_while_waiting_for_a_reader() {
+        let (library, id, original) = recovered_editor(true, false);
+        assert_eq!(
+            library.posts[&id].renewal_floor(),
+            Some(original.sequence as u64)
+        );
+    }
+
     #[test]
     fn synchronization_commits_complete_versions_and_keeps_late_edits() {
         let (mut library, id, packages, sources) = fixture();
@@ -706,6 +1154,34 @@ mod tests {
         discard.catalogs.clone_from(&job.catalogs);
         assert!(discard.finish(&mut dirty, &id).unwrap());
 
+        // The last readable catalog can complete below a newer, unusable record.
+        let mut blocked = library.clone();
+        let update = signer
+            .sign(
+                feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad").unwrap(),
+                incoming.sequence + 1,
+                key.salt().to_vec(),
+            )
+            .unwrap();
+        assert!(crate::synchronization::observe(
+            &mut blocked,
+            &id,
+            SignedRecord::from_record(&update)
+        )
+        .unwrap());
+        let message = blocked.posts[&id].error.clone();
+        assert!(job.finish(&mut blocked, &id).unwrap());
+        blocked.recoveries.remove(&id);
+        let view = crate::publishing::view(&blocked, String::new());
+        assert_eq!(
+            view.posts[0].published_sequence,
+            Some(incoming.sequence.to_string())
+        );
+        assert!(!view.posts[0].active);
+        assert_eq!(view.posts[0].state, "Error");
+        assert!(!message.is_empty());
+        assert_eq!(view.posts[0].error, message);
+
         assert!(job.finish(&mut library, &id).unwrap());
         library.recoveries.remove(&id);
         assert_eq!(
@@ -741,6 +1217,476 @@ mod tests {
         assert!(!late.recoveries.contains_key(&id));
         job.revision = late.posts[&id].revision;
         assert!(job.finish(&mut late, &id).is_err());
+    }
+
+    #[test]
+    fn a_keys_only_backup_cannot_confirm_a_canceled_signature() {
+        for published in [None, Some(1)] {
+            let (mut library, id, mut packages, sources) = fixture();
+            let post = library.posts.get_mut(&id).unwrap();
+            post.published_sequence = published;
+            post.published_revision = if published.is_some() { 6 } else { 0 };
+            let magnet = post.magnet.clone();
+            let mut jobs = BTreeMap::new();
+            discover(&library, &mut jobs);
+            let mut job = jobs.remove(&id).unwrap();
+            job.begin(&magnet, None).unwrap();
+            let root = job.root(&magnet).unwrap();
+            packages.sort_by_key(|p| {
+                hex(&Feed::from_metainfo(&p.metainfo).unwrap().infohash()) != root
+            });
+            for package in packages {
+                job.catalog(&magnet, package, |f| Ok(Cursor::new(&sources[&f.source])))
+                    .unwrap();
+            }
+            assert!(job.finish(&mut library, &id).unwrap());
+            let post = &library.posts[&id];
+            assert_eq!(post.draft.pages[0].body, "# Exact body");
+            assert_eq!(post.published_sequence, published);
+            assert!(crate::publishing::confirmed(post).is_none());
+            assert!(!crate::synchronization::clean(post));
+            assert_eq!(
+                post.published_revision,
+                if published.is_some() { 6 } else { 0 }
+            );
+            assert!(!post.active);
+            let key = bep46::parse_magnet(&magnet).unwrap();
+            let signer = Bep44Signer::from_seed(&[47; 32]);
+            let newer = SignedRecord::from_record(
+                TorrentPointer::sign(
+                    &signer,
+                    [33; 20],
+                    job.record.sequence + 1,
+                    key.salt().to_vec(),
+                )
+                .unwrap()
+                .record(),
+            );
+            let observed = crate::synchronization::observe(&mut library, &id, newer).unwrap();
+            assert_eq!(observed, published.is_some());
+            if observed {
+                assert!(
+                    crate::publishing::summary(&library, String::new()).posts[0]
+                        .synchronization
+                        .as_ref()
+                        .unwrap()
+                        .conflict
+                );
+            }
+            assert!(!library.recoveries.contains_key(&id));
+            assert_eq!(library.posts[&id].draft.pages[0].body, "# Exact body");
+        }
+    }
+    fn restoring_keys() -> Result<Fixture> {
+        restoring_signature(true)
+    }
+
+    fn restoring_signature(published: bool) -> Result<Fixture> {
+        use crate::backup::{archive, import_keys, keys_manifest};
+        let (mut original, id, packages, sources) = fixture();
+        if !published {
+            let post = original.posts.get_mut(&id).unwrap();
+            post.published_sequence = None;
+            post.published_revision = 0;
+        }
+        let password = feedtorrent_keys::Password("restoration fixture".into());
+        original.vault = Some(feedtorrent_keys::Vault::create_with_entropy(
+            &password, [47; 32], [19; 28],
+        )?);
+        let header = archive::keys_header(&archive::export_keys(&original)?)?;
+        let mut library = import_keys(&Library::default(), keys_manifest(&header)?, &password)?;
+        let mut jobs = BTreeMap::new();
+        discover(&library, &mut jobs);
+        library.recoveries = jobs;
+        assign_operations(&mut library)?;
+        crate::publishing::validate(&library)?;
+        Ok((library, id, packages, sources))
+    }
+
+    fn edition(post: &Owned, offset: i64, root: Option<[u8; 20]>) -> Result<SignedRecord> {
+        let key = bep46::parse_magnet(&post.magnet)?;
+        let record = post.record.as_ref().unwrap();
+        let original = TorrentPointer::from_record(&key, record.verify(&key)?)?;
+        Ok(SignedRecord::from_record(
+            TorrentPointer::sign(
+                &Bep44Signer::from_seed(&[47; 32]),
+                root.unwrap_or_else(|| original.infohash()),
+                record.sequence + offset,
+                key.salt().to_vec(),
+            )?
+            .record(),
+        ))
+    }
+
+    #[test]
+    fn restoring_keys_follows_a_newer_subscription_before_lookup() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (mut library, id, mut packages, sources) = restoring_keys()?;
+        let mut stale = library.recoveries[&id].clone();
+        let first = stale.operation;
+        let magnet = library.posts[&id].magnet.clone();
+        let old = library.posts[&id].published_sequence;
+        let next = edition(&library.posts[&id], 1, None)?;
+        assert!(observe(&mut library, &id, next.clone())?);
+        // The original worker may even have finished the entire catalog
+        // before receiving its cancellation.
+        stale.begin(&magnet, None)?;
+        let root = stale.root(&magnet)?;
+        packages
+            .sort_by_key(|p| hex(&Feed::from_metainfo(&p.metainfo).unwrap().infohash()) != root);
+        for package in &packages {
+            stale.catalog(
+                &magnet,
+                Package {
+                    metainfo: package.metainfo.clone(),
+                    files: package.files.clone(),
+                },
+                |f| Ok(Cursor::new(&sources[&f.source])),
+            )?;
+        }
+        assert!(stale.finish(&mut library, &id).is_err());
+        let view = publishing::summary(&library, String::new());
+        assert!(view.posts[0].restoration.is_some());
+        assert!(view.posts[0].synchronization.is_none());
+        assert_eq!(library.posts[&id].published_sequence, old);
+        assert!(publishing::confirmed(&library.posts[&id]).is_none());
+        assert!(!observe(&mut library, &id, next.clone())?);
+        assert_eq!(
+            view.recovery_operations[&id],
+            library.recoveries[&id].operation
+        );
+        publishing::validate(&library)?;
+        let mut library: Library = serde_json::from_slice(&serde_json::to_vec(&library)?)?;
+        publishing::recover(&mut library, 0)?;
+        let mut job = library.recoveries.remove(&id).unwrap();
+        assert_ne!(job.operation, first);
+        assert!(!job.is_synchronization());
+        assert_eq!(job.record.sequence, next.sequence);
+        job.begin(&magnet, None)?;
+        assert_eq!(job.root(&magnet)?, root);
+        for package in packages {
+            job.catalog(&magnet, package, |f| Ok(Cursor::new(&sources[&f.source])))?;
+        }
+        assert!(job.finish(&mut library, &id)?);
+        let post = &library.posts[&id];
+        assert_eq!(post.draft.pages[1].body, "Nested body");
+        assert_eq!(post.published_sequence, Some(next.sequence));
+        assert_eq!(publishing::confirmed(post).unwrap().root, root);
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn restoring_keys_keeps_the_highest_lookup_while_downloading() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (mut library, id, _, _) = restoring_keys()?;
+        let post = &library.posts[&id];
+        let earlier = edition(post, 1, Some([21; 20]))?;
+        let latest = edition(post, 2, Some([22; 20]))?;
+        let job = library.recoveries.get_mut(&id).unwrap();
+        job.begin(&post.magnet, Some(latest.clone()))?;
+        let before = serde_json::to_vec(&library)?;
+        assert!(!observe(&mut library, &id, earlier)?);
+        assert!(!observe(&mut library, &id, latest.clone())?);
+        assert_eq!(serde_json::to_vec(&library)?, before);
+        let view = publishing::summary(&library, String::new());
+        assert_eq!(view.renewal_floor[&id], latest.sequence as u64);
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn restoring_keys_does_not_confirm_either_side_of_a_fork() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (mut library, id, _, _) = restoring_keys()?;
+        let post = &library.posts[&id];
+        let magnet = post.magnet.clone();
+        let left = edition(post, 2, Some([21; 20]))?;
+        let right = edition(post, 2, Some([22; 20]))?;
+        let later = edition(post, 3, None)?;
+        let job = library.recoveries.get_mut(&id).unwrap();
+        job.begin(&magnet, Some(left.clone()))?;
+        let first = job.operation;
+        let mut invalid = right.clone();
+        invalid.salt.push(0);
+        assert!(observe(&mut library, &id, invalid).is_err());
+        assert_eq!(library.recoveries[&id].operation, first);
+        assert!(observe(&mut library, &id, right.clone())?);
+        publishing::validate(&library)?;
+        let mut library: Library = serde_json::from_slice(&serde_json::to_vec(&library)?)?;
+        publishing::recover(&mut library, 0)?;
+        let view = publishing::summary(&library, String::new());
+        assert!(view.renewal_floor[&id] > left.sequence as u64);
+        assert_ne!(view.recovery_operations[&id], first);
+        assert!(library.posts[&id].synchronization.disputed.is_some());
+        for branch in [left, right] {
+            assert!(!observe(&mut library, &id, branch.clone())?);
+            let job = library.recoveries.get_mut(&id).unwrap();
+            job.begin(&magnet, Some(branch.clone()))?;
+            assert!(job.record.sequence < branch.sequence);
+        }
+        assert!(observe(&mut library, &id, later.clone())?);
+        assert_eq!(library.recoveries[&id].record.sequence, later.sequence);
+        assert!(library.posts[&id].synchronization.disputed.is_none());
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn restoring_keys_replaces_an_unsupported_barrier_with_a_later_fork() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (mut library, id, _, _) = restoring_keys()?;
+        let post = &library.posts[&id];
+        let magnet = post.magnet.clone();
+        let key = bep46::parse_magnet(&magnet)?;
+        let left = edition(post, 2, Some([21; 20]))?;
+        let right = edition(post, 2, Some([22; 20]))?;
+        let newer = edition(post, 3, None)?;
+        let unsupported = Bep44Signer::from_seed(&[47; 32]).sign(
+            feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad")?,
+            left.sequence - 1,
+            key.salt().to_vec(),
+        )?;
+        assert!(observe(
+            &mut library,
+            &id,
+            SignedRecord::from_record(&unsupported)
+        )?);
+        let mut job = library.recoveries.remove(&id).unwrap();
+        job.begin(&magnet, Some(left))?;
+        assert!(!job.finish(&mut library, &id)?);
+        library.recoveries.insert(id.clone(), job);
+        assert!(observe(&mut library, &id, right)?);
+        publishing::validate(&library)?;
+        assert!(library.posts[&id].synchronization.unreadable.is_none());
+        let mut job = library.recoveries.remove(&id).unwrap();
+        job.begin(&magnet, Some(newer))?;
+        assert!(!job.finish(&mut library, &id)?);
+        assert!(library.posts[&id].synchronization.disputed.is_none());
+        library.recoveries.insert(id.clone(), job);
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn a_mixed_fork_during_restore_reverts_to_the_original_catalog() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (initial, id, _, _) = restoring_keys()?;
+        let original = &initial.posts[&id];
+        let earlier = edition(original, 1, Some([21; 20]))?;
+        let pointer = edition(original, 2, Some([22; 20]))?;
+        let newer = edition(original, 3, None)?;
+        let bad = SignedRecord::from_record(&Bep44Signer::from_seed(&[47; 32]).sign(
+            feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad")?,
+            pointer.sequence,
+            pointer.salt.clone(),
+        )?);
+        for (first, second) in [(&pointer, &bad), (&bad, &pointer)] {
+            let mut library = initial.clone();
+            assert!(observe(&mut library, &id, earlier.clone())?);
+            assert!(observe(&mut library, &id, first.clone())?);
+            let stale = library.recoveries[&id].operation;
+            let view = publishing::summary(&library, String::new());
+            assert!(view.needs_observation(&view.posts[0], second));
+            let mut lookup = library.recoveries[&id].clone();
+            let other = lookup.begin_lookup(&original.magnet, Some(second.clone()))?;
+            assert_eq!(other.as_ref().map(|r| &r.value), Some(&second.value));
+            assert!(observe(&mut library, &id, second.clone())?);
+            let job = &library.recoveries[&id];
+            assert_ne!(job.operation, stale);
+            assert_eq!(
+                job.record.sequence,
+                original.record.as_ref().unwrap().sequence
+            );
+            assert_eq!(
+                library.posts[&id].renewal_floor(),
+                Some(pointer.sequence as u64 + 1)
+            );
+            publishing::validate(&library)?;
+            assert!(!observe(&mut library, &id, first.clone())?);
+            assert!(observe(&mut library, &id, newer.clone())?);
+            assert_eq!(library.recoveries[&id].record.sequence, newer.sequence);
+            publishing::validate(&library)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_keys_drops_a_disputed_download_below_a_newer_unsupported_record() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (initial, id, _, _) = restoring_keys()?;
+        let original = &initial.posts[&id];
+        let left = edition(original, 2, Some([21; 20]))?;
+        let right = edition(original, 2, Some([22; 20]))?;
+        let newer = edition(original, 5, None)?;
+        let bad = SignedRecord::from_record(&Bep44Signer::from_seed(&[47; 32]).sign(
+            feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad")?,
+            left.sequence + 2,
+            left.salt.clone(),
+        )?);
+        let mut library = initial.clone();
+        assert!(observe(&mut library, &id, left.clone())?);
+        assert!(observe(&mut library, &id, bad.clone())?);
+        let stale = library.recoveries[&id].clone();
+        assert_eq!(stale.record.sequence, left.sequence);
+        // Both lookup and subscription can discover the other signature.
+        let mut lookup = stale.clone();
+        let other = lookup.begin_lookup(&original.magnet, Some(right.clone()))?;
+        assert_eq!(other.as_ref().map(|r| &r.value), Some(&right.value));
+        let view = publishing::summary(&library, String::new());
+        assert!(observe(&mut library, &id, right.clone())?);
+        assert!(view.needs_observation(&view.posts[0], &right));
+        assert!(stale.finish(&mut library, &id).is_err());
+        assert_eq!(
+            library.recoveries[&id].record.sequence,
+            original.record.as_ref().unwrap().sequence
+        );
+        assert_eq!(
+            library.posts[&id].renewal_floor(),
+            Some(bad.sequence as u64)
+        );
+        assert!(!observe(&mut library, &id, left)?);
+        assert!(observe(&mut library, &id, newer.clone())?);
+        assert_eq!(library.recoveries[&id].record.sequence, newer.sequence);
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn restoring_keys_remembers_an_unsupported_lookup_after_an_initial_fork() -> Result<()> {
+        use crate::{publishing, synchronization::observe};
+        let (mut library, id, _, _) = restoring_keys()?;
+        let post = &library.posts[&id];
+        let magnet = post.magnet.clone();
+        let other = edition(post, 0, Some([21; 20]))?;
+        let newer = edition(post, 2, None)?;
+        let unsupported = Bep44Signer::from_seed(&[47; 32]).sign(
+            feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad")?,
+            other.sequence + 1,
+            other.salt.clone(),
+        )?;
+        let mut stale = library.recoveries[&id].clone();
+        stale.begin(&magnet, None)?;
+        assert!(observe(&mut library, &id, other)?);
+        assert!(stale.finish(&mut library, &id).is_err());
+        let mut job = library.recoveries.remove(&id).unwrap();
+        assert!(job.begin(&magnet, None).is_err());
+        job.begin(&magnet, Some(SignedRecord::from_record(&unsupported)))?;
+        assert!(!job.finish(&mut library, &id)?);
+        library.recoveries.insert(id.clone(), job);
+        publishing::validate(&library)?;
+        let mut library: Library = serde_json::from_slice(&serde_json::to_vec(&library)?)?;
+        publishing::recover(&mut library, 0)?;
+        assert_eq!(
+            library.posts[&id]
+                .synchronization
+                .unreadable
+                .as_ref()
+                .unwrap()
+                .sequence,
+            unsupported.sequence()
+        );
+        assert!(observe(&mut library, &id, newer.clone())?);
+        assert_eq!(library.recoveries[&id].record.sequence, newer.sequence);
+        publishing::validate(&library)
+    }
+
+    #[test]
+    fn a_restored_first_signature_can_advance_past_an_unreadable_update() -> Result<()> {
+        retry_restored_signature(false)
+    }
+
+    #[test]
+    fn a_restored_first_signature_can_advance_past_a_dispute() -> Result<()> {
+        retry_restored_signature(true)
+    }
+
+    fn retry_restored_signature(dispute: bool) -> Result<()> {
+        use crate::{
+            publishing::{self, Command},
+            synchronization::observe,
+        };
+        let (mut library, id, mut packages, sources) = restoring_signature(false)?;
+        let post = &library.posts[&id];
+        let magnet = post.magnet.clone();
+        let same = edition(post, 1, None)?;
+        let newer = edition(post, 2, None)?;
+        let next = newer.sequence + 1;
+        if dispute {
+            let left = edition(post, 1, Some([21; 20]))?;
+            let right = edition(post, 1, Some([22; 20]))?;
+            assert!(observe(&mut library, &id, left)?);
+            assert!(observe(&mut library, &id, right)?);
+        }
+        let mut job = library.recoveries.remove(&id).unwrap();
+        let response = if dispute {
+            None
+        } else {
+            let unsupported = Bep44Signer::from_seed(&[47; 32]).sign(
+                feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad")?,
+                same.sequence,
+                same.salt.clone(),
+            )?;
+            Some(SignedRecord::from_record(&unsupported))
+        };
+        job.begin(&magnet, response)?;
+        let root = job.root(&magnet)?;
+        packages
+            .sort_by_key(|p| hex(&Feed::from_metainfo(&p.metainfo).unwrap().infohash()) != root);
+        for package in packages {
+            job.catalog(&magnet, package, |f| Ok(Cursor::new(&sources[&f.source])))?;
+        }
+        assert!(job.finish(&mut library, &id)?);
+        publishing::validate(&library)?;
+        let keys = crate::backup::export_library(&library, false)?;
+        assert!(keys.posts[&id].synchronization.blocked_through().is_none());
+        let publish = |lib: &Library| {
+            publishing::command(
+                lib,
+                Command::Publish {
+                    id: id.clone(),
+                    revision: lib.posts[&id].revision,
+                    password: feedtorrent_keys::Password("restoration fixture".into()),
+                },
+                Default::default(),
+                1_800_000_000_000_000,
+                [7; 64],
+            )
+        };
+        assert!(publish(&library).is_err());
+        let view = publishing::summary(&library, String::new());
+        assert!(!view.needs_observation(&view.posts[0], &same));
+        assert!(!observe(&mut library, &id, same)?);
+        let different = edition(&library.posts[&id], 2, Some([22; 20]))?;
+        assert!(!view.needs_observation(&view.posts[0], &different));
+        assert!(!observe(&mut library, &id, different)?);
+        let mut invalid = newer.clone();
+        invalid.signature[0] ^= 1;
+        assert!(observe(&mut library, &id, invalid).is_err());
+        assert!(publish(&library).is_err());
+        assert!(view.needs_observation(&view.posts[0], &newer));
+        let mut reader = feedtorrent_posts::PostManager::new();
+        reader.follow(&magnet, Default::default(), 0)?;
+        reader.receive_record(&id, newer.verify(&bep46::parse_magnet(&magnet)?)?, 1)?;
+        let mut web = crate::application::State::web();
+        web.library = library;
+        assert!(web.reconcile(&reader, &[], 2)?);
+        assert!(!web.reconcile(&reader, &[], 3)?);
+        let library = web.library;
+        let view = publishing::summary(&library, String::new());
+        assert!(!view.needs_observation(&view.posts[0], &newer));
+        assert_eq!(view.renewal_floor[&id], newer.sequence as u64);
+        let mut library: Library = serde_json::from_slice(&serde_json::to_vec(&library)?)?;
+        publishing::validate(&library)?;
+        publishing::recover(&mut library, 0)?;
+        let post = &library.posts[&id];
+        assert_eq!(post.published_sequence, None);
+        assert_eq!(post.published_revision, 0);
+        assert!(!post.active);
+        assert_eq!(post.draft.pages[0].body, "# Exact body");
+        let retry = publish(&library)?.library;
+        let post = &retry.posts[&id];
+        let checked = publishing::preflight(post, post.pending.as_ref().unwrap(), None)?;
+        assert_eq!(
+            publishing::next_sequence(checked.known.map(|v| v.sequence()), None)?,
+            next
+        );
+        Ok(())
     }
 
     #[test]
@@ -990,6 +1936,94 @@ mod tests {
         library.posts.get_mut(&id).unwrap().revision += 1;
         assert!(job.finish(&mut library, &id).is_err());
     }
+    #[test]
+    fn a_newer_unsupported_record_does_not_replace_the_backup_pointer() {
+        let (mut library, id, packages, sources) = fixture();
+        library.vault = Some(
+            feedtorrent_keys::Vault::create_with_entropy(
+                &feedtorrent_keys::Password("synchronization fixture".into()),
+                [47; 32],
+                [19; 28],
+            )
+            .unwrap(),
+        );
+        let mut jobs = BTreeMap::new();
+        discover(&library, &mut jobs);
+        let mut job = jobs.remove(&id).unwrap();
+        let magnet = &library.posts[&id].magnet.clone();
+        let key = bep46::parse_magnet(magnet).unwrap();
+        let root = job.root(magnet).unwrap();
+        let incompatible = Bep44Signer::from_seed(&[47; 32])
+            .sign(
+                feedtorrent_bep::bep44::BencodedValue::parse(b"3:bad").unwrap(),
+                job.record.sequence + 1,
+                key.salt().to_vec(),
+            )
+            .unwrap();
+        job.begin(magnet, Some(SignedRecord::from_record(&incompatible)))
+            .unwrap();
+        assert_eq!(job.root(magnet).unwrap(), root);
+        assert!(job.wanted.contains_key(&root));
+        assert_eq!(job.observed, Some(false));
+        assert!(!job.finish(&mut library, &id).unwrap());
+        library.recoveries.insert(id.clone(), job);
+        assign_operations(&mut library).unwrap();
+        let mut library: Library =
+            serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
+        crate::publishing::validate(&library).unwrap();
+        crate::publishing::recover(&mut library, 0).unwrap();
+        let mut job = library.recoveries.remove(&id).unwrap();
+        let mut retry = job.clone();
+        let other = TorrentPointer::sign(
+            &Bep44Signer::from_seed(&[47; 32]),
+            [42; 20],
+            incompatible.sequence(),
+            key.salt().to_vec(),
+        )
+        .unwrap();
+        retry
+            .begin(magnet, Some(SignedRecord::from_record(other.record())))
+            .unwrap();
+        assert_eq!(retry.root(magnet).unwrap(), root);
+        assert_eq!(retry.observed, Some(false));
+        let newer = TorrentPointer::sign(
+            &Bep44Signer::from_seed(&[47; 32]),
+            [42; 20],
+            incompatible.sequence() + 1,
+            key.salt().to_vec(),
+        )
+        .unwrap();
+        retry
+            .begin(magnet, Some(SignedRecord::from_record(newer.record())))
+            .unwrap();
+        assert_eq!(retry.root(magnet).unwrap(), hex(&[42; 20]));
+        assert_eq!(retry.observed, Some(true));
+        let mut packages = packages;
+        while let Some(hash) = job
+            .wanted
+            .keys()
+            .find(|hash| !job.catalogs.contains_key(*hash))
+            .cloned()
+        {
+            let index = packages
+                .iter()
+                .position(|p| hex(&Feed::from_metainfo(&p.metainfo).unwrap().infohash()) == hash)
+                .unwrap();
+            job.catalog(magnet, packages.remove(index), |f| {
+                Ok(Cursor::new(&sources[&f.source]))
+            })
+            .unwrap();
+        }
+        assert!(job.finish(&mut library, &id).unwrap());
+        crate::publishing::validate(&library).unwrap();
+        let post = &library.posts[&id];
+        assert_eq!(post.draft.pages[0].body, "# Exact body");
+        assert_eq!(post.published_sequence, Some(job.record.sequence));
+        assert_eq!(post.renewal_floor(), Some(incompatible.sequence() as u64));
+        assert!(!post.active);
+        assert!(post.error.contains("Unsupported post update"));
+    }
+
     #[test]
     fn recovery_rejects_equivocation_and_foreign_signatures_without_rollback() {
         let (library, id, _, _) = fixture();

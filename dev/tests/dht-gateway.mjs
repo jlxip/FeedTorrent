@@ -368,6 +368,19 @@ try {
     await reader?.cancel().catch(() => {});
     reader?.releaseLock();
   }
+  // A malformed post checkpoint disables following, but other users still share the DHT.
+  await app.stop();
+  const postsFile = join(root, 'state/posts.json');
+  const posts = JSON.parse(await readFile(postsFile, 'utf8'));
+  posts.checkpoint = {};
+  await writeFile(postsFile, JSON.stringify(posts));
+  app = await startApp(root, f.args);
+  assert.match((await app.api()).post_error, /Post state:/);
+  const independent = await read(immutable, { signal: AbortSignal.timeout(30000) });
+  assert.equal(independent.status, 200);
+  assert.deepEqual(await independent.json(), { target: f.target, value: f.value });
+  assert.deepEqual(JSON.parse(await readFile(postsFile, 'utf8')).checkpoint, {});
+  pass('a disabled post manager preserves its checkpoint and still dispatches gateway replies');
   report.status = 'pass';
 } catch (error) {
   report.status = 'fail';

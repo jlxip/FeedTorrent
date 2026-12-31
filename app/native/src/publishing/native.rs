@@ -1,12 +1,17 @@
 use super::*;
-use feedtorrent_bep::bep44::{DhtBackend, DhtError, DhtEvent, DhtOptions, DhtOutcome, DhtRequest};
+use feedtorrent_bep::bep44::{
+    DhtError, DhtEvent, DhtOptions, DhtOutcome, DhtRequest, DhtRequestId,
+};
 // Public-network traversals include discovery and both address families.
 // These are application policy; the portable BEP44 default stays unchanged.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(120);
 const PUT_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Debug)]
 pub enum Failure {
-    Dht(DhtError),
+    // A verified value can outlive a failed GET. The failure still decides
+    // whether to retry; only the author can retire a superseded signature.
+    Dht(DhtError, Option<Box<SignedRecord>>),
+    External(feedtorrent_core::publishing::ExternalRevision),
     Other(String),
     Unavailable(String),
 }
@@ -21,7 +26,8 @@ impl Failure {
                         | DhtError::NotReady
                         | DhtError::Timeout
                         | DhtError::NoAcknowledgements
-                        | DhtError::Backend(_)
+                        | DhtError::Backend(_),
+                    _
                 )
         )
     }
@@ -29,7 +35,8 @@ impl Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dht(e) => write!(f, "{e}"),
+            Self::Dht(e, _) => write!(f, "{e}"),
+            Self::External(e) => write!(f, "{e}"),
             Self::Other(e) | Self::Unavailable(e) => f.write_str(e),
         }
     }
@@ -84,29 +91,36 @@ pub enum NativeReply {
 }
 pub struct NativeTask {
     pub command: Native,
+    pub deadline: Instant,
     pub reply: mpsc::Sender<std::result::Result<NativeReply, Failure>>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
+impl NativeTask {
+    pub(super) fn current(&self) -> bool {
+        !self.cancel.load(Ordering::Acquire) && Instant::now() < self.deadline
+    }
+}
 type NativeSender = mpsc::Sender<std::result::Result<NativeReply, Failure>>;
-type DhtPending = (
-    Option<MutableRecord>,
-    NativeSender,
-    Arc<std::sync::atomic::AtomicBool>,
-);
+#[derive(Clone)]
 struct Waiting {
     request: DhtRequest,
+    call_deadline: Instant,
     deadline: Instant,
     reply: NativeSender,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 struct Checking {
+    // When the caller expires, dropping its reply means Unavailable.
+    // The local verification deadline has its own failure semantics.
+    call_deadline: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    after_refresh: u64,
+    observed_refresh: u64,
     ids: Vec<String>,
     deadline: Instant,
     reply: mpsc::Sender<std::result::Result<NativeReply, Failure>>,
 }
 struct Recovering {
+    call_deadline: Instant,
     automatic: bool,
     post: String,
     operation: u64,
@@ -117,7 +131,7 @@ struct Recovering {
 }
 pub struct Bridge {
     rx: mpsc::Receiver<NativeTask>,
-    dht: BTreeMap<u64, DhtPending>,
+    dht: BTreeMap<u64, Waiting>,
     waiting: Vec<Waiting>,
     checking: Vec<Checking>,
     recovering: Vec<Recovering>,
@@ -132,57 +146,123 @@ impl Bridge {
             recovering: vec![],
         }
     }
-    pub fn event(&mut self, event: &DhtEvent, host: &mut posts::PostHost) -> bool {
-        let Some((record, reply, cancel)) = self.dht.remove(&event.id.0) else {
+    pub fn event(
+        &mut self,
+        event: &DhtEvent,
+        observation: Option<&MutableRecord>,
+        host: &mut posts::PostHost,
+        author: Option<&Client>,
+    ) -> bool {
+        let Some(Waiting {
+            request,
+            reply,
+            cancel,
+            call_deadline,
+            ..
+        }) = self.dht.remove(&event.id.0)
+        else {
             return false;
         };
-        if cancel.load(Ordering::Acquire) {
+        let record = observation.or(match &event.result {
+            Ok(DhtOutcome::Mutable(record)) => record.as_ref(),
+            _ => None,
+        });
+        if let Some(record) = record {
+            host.observe_followed(record.clone(), host.now());
+        }
+        let retired = || cancel.load(Ordering::Acquire) || Instant::now() >= call_deadline;
+        if retired() {
+            if let Some(client) = author {
+                client.observe_verified(None, record);
+            }
             return true;
         }
         let result = match &event.result {
-            Ok(DhtOutcome::Mutable(record)) => Ok(NativeReply::Record(
-                record.as_ref().map(SignedRecord::from_record),
-            )),
+            Ok(DhtOutcome::Mutable(record)) => {
+                if let Some(record) = record {
+                    host.manager.check_renewal(record);
+                }
+                Ok(NativeReply::Record(
+                    record.as_ref().map(SignedRecord::from_record),
+                ))
+            }
             Ok(DhtOutcome::Stored {
                 acknowledged_nodes, ..
             }) if *acknowledged_nodes > 0 => {
-                if let Some(record) = record {
-                    host.publish_record(record);
+                // An ACK for an abandoned call must not reopen a live topic.
+                if reply
+                    .send(Ok(NativeReply::Stored(*acknowledged_nodes)))
+                    .is_ok()
+                    && !retired()
+                {
+                    if let DhtRequest::PutMutable(record) = request {
+                        host.publish_record(record);
+                    }
                 }
-                Ok(NativeReply::Stored(*acknowledged_nodes))
+                return true;
             }
-            Ok(_) => Err(Failure::Dht(DhtError::NoAcknowledgements)),
-            Err(e) => Err(Failure::Dht(e.clone())),
+            Ok(_) => Err(Failure::Dht(DhtError::NoAcknowledgements, None)),
+            Err(e) => {
+                if matches!(e, DhtError::Conflict) {
+                    let key = match &request {
+                        DhtRequest::GetMutable(key) => Some(key),
+                        DhtRequest::PutMutable(record) => Some(record.key()),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        host.manager.invalidate_renewal(&hex(&key.target()));
+                    }
+                }
+                Err(Failure::Dht(
+                    e.clone(),
+                    observation.map(|record| Box::new(SignedRecord::from_record(record))),
+                ))
+            }
         };
-        let _ = reply.send(result);
+        if reply.send(result).is_err() {
+            if let Some(client) = author {
+                client.observe_verified(None, record);
+            }
+        }
         true
     }
     // A followed post can own the same DHT target on startup. Busy means
     // no traversal was started. Keep the publication in its original phase
     // and share the deadline between waiting for the target and the RPC.
-    fn admit(&mut self, native: &mut impl DhtBackend) {
+    fn admit(
+        &mut self,
+        mut start: impl FnMut(DhtRequest, DhtOptions) -> Result<DhtRequestId, DhtError>,
+        posts: Option<&feedtorrent_posts::PostManager>,
+    ) {
         self.waiting.retain_mut(|job| {
-            if job.cancel.load(Ordering::Acquire) {
+            if job.cancel.load(Ordering::Acquire) || Instant::now() >= job.call_deadline {
                 return false;
+            }
+            if let (DhtRequest::PutMutable(record), Some(manager)) = (&job.request, posts) {
+                use feedtorrent_core::publishing::{competing_revision, ExternalRevision};
+                let error = match competing_revision(manager, record) {
+                    Ok(None) => None,
+                    Ok(Some(other)) => Some(Failure::External(ExternalRevision(other))),
+                    Err(error) => Some(Failure::Other(error.to_string())),
+                };
+                if let Some(error) = error {
+                    let _ = job.reply.send(Err(error));
+                    return false;
+                }
             }
             let timeout = job.deadline.saturating_duration_since(Instant::now());
             let result = if timeout.is_zero() {
                 Err(DhtError::Timeout)
             } else {
-                native.start_dht(job.request.clone(), DhtOptions { timeout })
+                start(job.request.clone(), DhtOptions { timeout })
             };
             match result {
                 Err(DhtError::Busy) => return true,
                 Ok(id) => {
-                    let record = match &job.request {
-                        DhtRequest::PutMutable(record) => Some(record.clone()),
-                        _ => None,
-                    };
-                    self.dht
-                        .insert(id.0, (record, job.reply.clone(), job.cancel.clone()));
+                    self.dht.insert(id.0, job.clone());
                 }
                 Err(error) => {
-                    let _ = job.reply.send(Err(Failure::Dht(error)));
+                    let _ = job.reply.send(Err(Failure::Dht(error, None)));
                 }
             }
             false
@@ -191,9 +271,10 @@ impl Bridge {
     pub fn tick(&mut self, e: &mut Engine) {
         for _ in 0..8 {
             let Ok(task) = self.rx.try_recv() else { break };
-            if task.cancel.load(Ordering::Acquire) {
+            if !task.current() {
                 continue;
             }
+            let rpc_deadline = |budget| task.deadline.min(Instant::now() + budget);
             let reply = task.reply;
             let cancel = task.cancel;
             match task.command {
@@ -205,15 +286,6 @@ impl Bridge {
                     metainfo,
                 } => {
                     let result = (|| -> Result<()> {
-                        if !e.publication_view.as_ref().is_some_and(|v| {
-                            v.borrow()
-                                .recovery_ids
-                                .get(&post)
-                                .is_some_and(|ids| ids.contains(&hash))
-                                && v.borrow().recovery_operations.get(&post) == Some(&operation)
-                        }) {
-                            bail!("Post recovery canceled");
-                        }
                         if automatic {
                             let ready = e
                                 .store
@@ -236,20 +308,22 @@ impl Bridge {
                             Some(bytes) => (bytes, false),
                             None => (format!("magnet:?xt=urn:btih:{hash}").into_bytes(), true),
                         };
-                        let actual = e.reserve_source(
+                        e.reserve_source(
                             bytes,
                             magnet,
-                            Some(crate::lifecycle::SourceOrigin::Followed { id: post.clone() }),
+                            Some(crate::lifecycle::SourceOrigin::Recovery {
+                                id: post.clone(),
+                                operation,
+                                hash: hash.clone(),
+                            }),
                             "owned_catalog",
-                            true,
-                            true,
+                            crate::lifecycle::SourceMode::Publication,
                         )?;
-                        if actual != hash {
-                            bail!("Recovery catalog identity mismatch");
-                        }
-                        e.change_retention(|g| g.claim(&format!("own:{post}"), &hash, None))?;
                         Ok(())
                     })();
+                    if Instant::now() >= task.deadline {
+                        continue;
+                    }
                     match result {
                         Ok(()) => self.recovering.push(Recovering {
                             automatic,
@@ -258,6 +332,7 @@ impl Bridge {
                             hash,
                             reply,
                             cancel,
+                            call_deadline: task.deadline,
                             deadline: Instant::now() + Duration::from_secs(230),
                         }),
                         Err(error) => {
@@ -286,11 +361,8 @@ impl Bridge {
                             bail!("Publication canceled or replaced")
                         }
                         drop(view);
-                        let root = format!("own:{post}");
-                        if e.store.retention.blocked(&root) {
-                            bail!("Post is being deleted")
-                        }
                         e.change_retention(|g| {
+                            g.check_live_root(&format!("own:{post}"))?;
                             for child in children {
                                 g.link(&parent, &child)?;
                             }
@@ -316,8 +388,7 @@ impl Bridge {
                             operation,
                         }),
                         "owned_catalog",
-                        true,
-                        true,
+                        crate::lifecycle::SourceMode::Publication,
                     );
                     let _ = reply.send(
                         result
@@ -327,13 +398,15 @@ impl Bridge {
                 }
                 Native::Lookup(key) => self.waiting.push(Waiting {
                     request: DhtRequest::GetMutable(key),
-                    deadline: Instant::now() + LOOKUP_TIMEOUT,
+                    call_deadline: task.deadline,
+                    deadline: rpc_deadline(LOOKUP_TIMEOUT),
                     reply,
                     cancel,
                 }),
                 Native::Put(record) => self.waiting.push(Waiting {
                     request: DhtRequest::PutMutable(record),
-                    deadline: Instant::now() + PUT_TIMEOUT,
+                    call_deadline: task.deadline,
+                    deadline: rpc_deadline(PUT_TIMEOUT),
                     reply,
                     cancel,
                 }),
@@ -355,6 +428,9 @@ impl Bridge {
                             if cancel.load(Ordering::Acquire) {
                                 bail!("Publication canceled")
                             }
+                            if Instant::now() >= task.deadline {
+                                bail!("Transfer service stopped or timed out")
+                            }
                             let existing = e.record(&s.id)?.clone();
                             if existing.path != s.path {
                                 bail!("Catalog reservation changed")
@@ -366,15 +442,30 @@ impl Bridge {
                             {
                                 bail!("Catalog is paused or removed; restore it explicitly before publishing")
                             }
+                            // Another publication can be waiting on the same page.
+                            // Even a failed replacement can remove this handle.
+                            e.invalidate_transfer_view(&s.id);
                             e.native.remove(&s.id)?;
+                            // Resume and a second reservation must reopen this
+                            // record if writing the source or adding it fails.
+                            e.failures.insert(
+                                s.id.clone(),
+                                TransferFailure::Message("Transfer unavailable".into()),
+                            );
                             atomic(&storage::sidecar(&existing, "source")?, &s.metainfo)?;
-                            e.native.add(AddTransfer {
-                                id: &s.id,
-                                source: TorrentSource::Torrent(&s.metainfo),
-                                save_path: s.path.to_str().context("Non-UTF-8 catalog path")?,
-                                active: true,
-                                restore: true,
-                            })?;
+                            e.attach_transfer(
+                                AddTransfer {
+                                    id: &s.id,
+                                    source: TorrentSource::Torrent(&s.metainfo),
+                                    save_path: s.path.to_str().context("Non-UTF-8 catalog path")?,
+                                    active: true,
+                                    restore: true,
+                                },
+                                false,
+                                &[],
+                                None,
+                            )?;
+                            e.failures.remove(&s.id);
                             if let Some(record) = e.store.records.iter_mut().find(|r| r.id == s.id)
                             {
                                 record.seed = true;
@@ -386,12 +477,16 @@ impl Bridge {
                         }
                         Ok(ids)
                     })();
+                    if Instant::now() >= task.deadline {
+                        continue;
+                    }
                     match result {
                         Ok(ids) => self.checking.push(Checking {
                             cancel,
                             ids,
+                            call_deadline: task.deadline,
                             deadline: Instant::now() + Duration::from_secs(120),
-                            after_refresh: e.refresh_serial.wrapping_add(1),
+                            observed_refresh: e.refresh_serial,
                             reply,
                         }),
                         Err(err) => {
@@ -402,20 +497,36 @@ impl Bridge {
                 Native::Ready(ids) => self.checking.push(Checking {
                     cancel,
                     ids,
+                    call_deadline: task.deadline,
                     deadline: Instant::now() + Duration::from_secs(120),
-                    after_refresh: e.refresh_serial.wrapping_add(1),
+                    observed_refresh: e.refresh_serial,
                     reply,
                 }),
             }
         }
-        self.admit(&mut e.native);
+        self.admit(
+            |request, options| {
+                posts::start_post_dht(&mut e.native, e.publication_view.as_ref(), request, options)
+            },
+            e.posts.as_ref().map(|posts| &posts.manager),
+        );
         let mut pending = vec![];
         for c in self.checking.drain(..) {
-            if c.cancel.load(Ordering::Acquire) {
+            if c.cancel.load(Ordering::Acquire) || Instant::now() >= c.call_deadline {
                 continue;
             }
-            if e.refresh_serial < c.after_refresh && Instant::now() < c.deadline {
-                pending.push(c);
+            if !e.has_new_transfer_view(c.observed_refresh, &c.ids) {
+                let now = Instant::now();
+                if now >= c.call_deadline {
+                    continue;
+                }
+                if now < c.deadline {
+                    pending.push(c);
+                } else {
+                    let _ = c
+                        .reply
+                        .send(Err(Failure::Other("Catalog verification timed out".into())));
+                }
                 continue;
             }
             let mut complete = true;
@@ -442,7 +553,11 @@ impl Bridge {
                     }
                 }
             }
-            if error.is_none() && Instant::now() > c.deadline {
+            let now = Instant::now();
+            if now >= c.call_deadline {
+                continue;
+            }
+            if error.is_none() && now > c.deadline {
                 error = Some("Catalog verification timed out".into())
             }
             if let Some(err) = error {
@@ -456,7 +571,7 @@ impl Bridge {
         self.checking = pending;
         let mut pending = Vec::new();
         for task in self.recovering.drain(..) {
-            if task.cancel.load(Ordering::Acquire) {
+            if task.cancel.load(Ordering::Acquire) || Instant::now() >= task.call_deadline {
                 continue;
             }
             let result = (|| -> Result<Option<feedtorrent_core::restoration::Package>> {
@@ -492,22 +607,10 @@ impl Bridge {
                 let feed = Feed::from_info(&description.info)?;
                 feed.verify_infohash(feedtorrent_posts::hash(&task.hash)?)?;
                 if e.record(&task.hash)?.held {
-                    e.store
-                        .records
-                        .iter_mut()
-                        .find(|r| r.id == task.hash)
-                        .unwrap()
-                        .held = false;
-                    if let Err(error) = e.persist() {
-                        e.store
-                            .records
-                            .iter_mut()
-                            .find(|r| r.id == task.hash)
-                            .unwrap()
-                            .held = true;
-                        return Err(error);
+                    if Instant::now() >= task.call_deadline {
+                        return Ok(None);
                     }
-                    e.native.allow_download(&task.hash)?;
+                    e.allow_payload(&task.hash, None)?;
                     return Ok(None);
                 }
                 let Some(t) = e.view.transfers.iter().find(|t| t.id == task.hash) else {
@@ -533,7 +636,7 @@ impl Bridge {
                     if native.verified != entry.length() {
                         return Ok(None);
                     }
-                    let source = e.verified_path(&task.hash, &native.name)?;
+                    let source = e.verified_path(&task.hash, native)?;
                     files.push(feedtorrent_posts::publishing::SourceFile {
                         path: entry.path().to_vec(),
                         length: entry.length(),
@@ -541,12 +644,31 @@ impl Bridge {
                         source: source.to_string_lossy().into_owned(),
                     });
                 }
+                if task.cancel.load(Ordering::Acquire) || Instant::now() >= task.call_deadline {
+                    return Ok(None);
+                }
                 atomic(&storage::sidecar(record, "info")?, &description.info)?;
+                // Explicit recovery can replace a paused transfer that was removed.
+                // Index this verified catalog under the existing download policy.
+                if let Some(host) = e
+                    .posts
+                    .as_mut()
+                    .filter(|host| !task.automatic && host.manager.suppressed(&task.hash))
+                {
+                    if task.cancel.load(Ordering::Acquire) || Instant::now() >= task.call_deadline {
+                        return Ok(None);
+                    }
+                    host.manager.resume_metadata(&task.hash)?;
+                    host.persist(&e.dir)?;
+                }
                 Ok(Some(feedtorrent_core::restoration::Package {
                     metainfo,
                     files,
                 }))
             })();
+            if Instant::now() >= task.call_deadline {
+                continue;
+            }
             match result {
                 Ok(Some(package)) => {
                     let _ = task.reply.send(Ok(NativeReply::Package(package)));
@@ -564,8 +686,224 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feedtorrent_bep::bep44::DhtRequestId;
+    use feedtorrent_bep::bep44::DhtBackend;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn expired_calls_never_start_and_verification_keeps_its_own_timeout() {
+        posts::with_held_catalog("admission-deadlines", |engine, id, _| {
+            let (tx, rx) = mpsc::sync_channel(4);
+            let mut bridge = Bridge::new(rx);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (reply, result) = mpsc::channel();
+            tx.send(NativeTask {
+                command: Native::Location(id.clone()),
+                deadline: Instant::now(),
+                reply,
+                cancel: cancel.clone(),
+            })
+            .unwrap();
+            bridge.tick(engine);
+            assert!(matches!(
+                result.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+            for caller_first in [true, false] {
+                let send = tx.clone();
+                let flag = cancel.clone();
+                let catalog = id.clone();
+                let worker = std::thread::spawn(move || {
+                    queue::call(&send, Native::Ready(vec![catalog]), flag)
+                });
+                let queued = bridge.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let bound = queued.deadline;
+                tx.send(queued).unwrap();
+                bridge.tick(engine);
+                let check = &mut bridge.checking[0];
+                assert_eq!(check.call_deadline, bound);
+                assert!(check.deadline < bound);
+                if caller_first {
+                    check.call_deadline = Instant::now();
+                } else {
+                    check.deadline = Instant::now();
+                }
+                bridge.tick(engine);
+                assert!(bridge.checking.is_empty());
+                let error = worker.join().unwrap().err().unwrap();
+                let failure = error.downcast_ref::<Failure>().unwrap();
+                assert_eq!(failure.transient(), caller_first);
+                assert!(!cancel.load(Ordering::Acquire));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_replacement_invalidates_a_shared_catalog_before_checking() {
+        use feedtorrent_bep::TorrentMetadataBackend;
+        posts::with_held_catalog("replace-catalog", |engine, id, _| {
+            let record = engine.record(&id).unwrap();
+            let source = storage::sidecar(record, "source").unwrap();
+            let seed = Seed {
+                id: id.clone(),
+                metainfo: fs::read(&source).unwrap(),
+                path: record.path.clone(),
+            };
+            let (tx, rx) = mpsc::channel();
+            let mut bridge = Bridge::new(rx);
+            let send = |command| {
+                let (reply, result) = mpsc::channel();
+                tx.send(NativeTask {
+                    command,
+                    deadline: Instant::now() + Duration::from_secs(240),
+                    reply,
+                    cancel: Default::default(),
+                })
+                .unwrap();
+                result
+            };
+            let other = posts::stage_catalog(engine, "independent");
+            let independent = send(Native::Ready(vec![other]));
+            let check = send(Native::Ready(vec![id.clone()]));
+            bridge.tick(engine);
+            engine.refresh().unwrap();
+            // Model a complete snapshot before replacement, independent
+            // of how quickly the backend verifies the fixture.
+            for page in &mut engine.view.transfers {
+                page.active = true;
+                page.state = "Seeding".into();
+                page.error.clear();
+                page.progress = 1.0;
+                for file in &mut page.files {
+                    file.ready = true;
+                }
+            }
+            let obstacle = source.with_extension("tmp");
+            fs::create_dir(&obstacle).unwrap();
+            let replacing = send(Native::Seed(vec![seed]));
+            bridge.tick(engine);
+            fs::remove_dir(&obstacle).unwrap();
+            assert!(replacing
+                .try_recv()
+                .unwrap()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Unsafe temporary file"));
+            assert!(matches!(independent.try_recv(), Ok(Ok(NativeReply::Ready))));
+            assert!(matches!(check.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            bridge.tick(engine);
+            assert!(matches!(check.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            engine.refresh().unwrap();
+            bridge.tick(engine);
+            assert_eq!(
+                check.try_recv().unwrap().err().unwrap().to_string(),
+                "Transfer unavailable"
+            );
+            engine.resume(&id).unwrap();
+            assert!(engine.record(&id).unwrap().held);
+            assert!(engine.native.info_bytes(&id).unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn a_superseded_lookup_keeps_its_verified_revision_for_the_subscriber() {
+        let dir = super::super::tests::root();
+        let mut host = posts::PostHost::new(&dir, true, &default_store(), &Default::default());
+        let signer = Bep44Signer::from_seed(&[7; 32]);
+        let pointer = |seq| {
+            TorrentPointer::sign(&signer, [seq as u8; 20], seq, vec![1])
+                .unwrap()
+                .record()
+                .clone()
+        };
+        let key = pointer(2).key().clone();
+        let id = host
+            .manager
+            .follow(&bep46::format_magnet(&key), Default::default(), 0)
+            .unwrap();
+        host.observe_followed(pointer(2), 1);
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut bridge = Bridge::new(rx);
+        let mut seen = Vec::new();
+        for (number, timed_out) in [(9, false), (10, true)] {
+            let (reply, ignored) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(true));
+            bridge.dht.insert(
+                1,
+                Waiting {
+                    request: DhtRequest::GetMutable(key.clone()),
+                    reply,
+                    cancel,
+                    deadline: Instant::now() + LOOKUP_TIMEOUT,
+                    call_deadline: Instant::now() + LOOKUP_TIMEOUT,
+                },
+            );
+            let record = pointer(number);
+            let event = DhtEvent {
+                id: DhtRequestId(1),
+                result: if timed_out {
+                    Err(DhtError::Timeout)
+                } else {
+                    Ok(DhtOutcome::Mutable(Some(record.clone())))
+                },
+            };
+            assert!(bridge.event(&event, timed_out.then_some(&record), &mut host, None));
+            assert!(ignored.try_recv().is_err());
+            seen.push(host.manager.latest_record(&id).unwrap().unwrap().sequence);
+        }
+        host.persist(&dir).unwrap();
+        host.close();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(seen, [9, 10]);
+    }
+
+    #[test]
+    fn timed_out_lookup_preserves_the_signed_head_before_the_first_acknowledgement() {
+        let dir = super::super::tests::root();
+        let mut host = posts::PostHost::new(&dir, true, &default_store(), &Default::default());
+        let signer = Bep44Signer::from_seed(&[7; 32]);
+        let pointer = TorrentPointer::sign(&signer, [42; 20], 9, vec![1]).unwrap();
+        let observed = pointer.record();
+        let key = observed.key().clone();
+        assert!(!host.manager.followed(&hex(&key.target())));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut bridge = Bridge::new(rx);
+        let worker = std::thread::spawn(move || {
+            queue::call(&tx, Native::Lookup(key), Arc::new(AtomicBool::new(false)))
+        });
+        let task = bridge.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Native::Lookup(key) = task.command else {
+            panic!("Expected lookup")
+        };
+        bridge.dht.insert(
+            1,
+            Waiting {
+                request: DhtRequest::GetMutable(key),
+                reply: task.reply,
+                cancel: task.cancel,
+                deadline: Instant::now() + LOOKUP_TIMEOUT,
+                call_deadline: task.deadline,
+            },
+        );
+        let event = DhtEvent {
+            id: DhtRequestId(1),
+            result: Err(DhtError::Timeout),
+        };
+        assert!(bridge.event(&event, Some(observed), &mut host, None));
+        let failure = PublicationFailure::from(worker.join().unwrap().err().unwrap());
+        host.close();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(failure.transient);
+        assert_eq!(failure.message, DhtError::Timeout.to_string());
+        assert_eq!(
+            &failure
+                .external
+                .expect("missing observation")
+                .verify(observed.key())
+                .unwrap(),
+            observed
+        );
+    }
 
     #[test]
     fn busy_target_waits_for_admission_without_resetting_deadline_or_ignoring_cancel() {
@@ -602,11 +940,12 @@ mod tests {
         let job = || Waiting {
             request: DhtRequest::GetMutable(key.clone()),
             deadline,
+            call_deadline: Instant::now() + Duration::from_secs(240),
             reply: reply.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         bridge.waiting.push(job());
-        bridge.admit(&mut native);
+        bridge.admit(|r, o| native.start_dht(r, o), None);
         assert!(bridge.dht.is_empty());
         assert_eq!(bridge.waiting[0].deadline, deadline);
         assert!(rx.try_recv().is_err());
@@ -618,16 +957,50 @@ mod tests {
             ..job()
         });
         native.busy = false;
-        bridge.admit(&mut native);
+        bridge.admit(|r, o| native.start_dht(r, o), None);
         assert!(bridge.waiting.is_empty());
         assert_eq!(native.calls, 2);
         assert_eq!(bridge.dht.len(), 1);
         assert!(matches!(
             rx.try_recv(),
-            Ok(Err(Failure::Dht(DhtError::Timeout)))
+            Ok(Err(Failure::Dht(DhtError::Timeout, None)))
         ));
         assert!(rx.try_recv().is_err());
-        bridge.admit(&mut native);
+        bridge.admit(|r, o| native.start_dht(r, o), None);
         assert_eq!(native.calls, 2);
+
+        // Busy did not start a PUT. The subscription can advance while
+        // the publication waits, before the next admission attempt.
+        let mut posts = feedtorrent_posts::PostManager::new();
+        posts
+            .follow(&bep46::format_magnet(&key), Default::default(), 0)
+            .unwrap();
+        let pointer = |seq| {
+            TorrentPointer::sign(&Bep44Signer::from_seed(&[7; 32]), [42; 20], seq, vec![])
+                .unwrap()
+                .record()
+                .clone()
+        };
+        let id = hex(&key.target());
+        posts.receive_record(&id, pointer(1), 0).unwrap();
+        bridge.waiting.push(Waiting {
+            request: DhtRequest::PutMutable(pointer(2)),
+            ..job()
+        });
+        native.busy = true;
+        bridge.admit(|r, o| native.start_dht(r, o), Some(&posts));
+        assert_eq!(native.calls, 3);
+        assert_eq!(bridge.waiting.len(), 1);
+        posts.receive_record(&id, pointer(9), 1).unwrap();
+        native.busy = false;
+        bridge.admit(|r, o| native.start_dht(r, o), Some(&posts));
+        assert!(bridge.waiting.is_empty());
+        assert_eq!(
+            native.calls, 3,
+            "a newer local observation supersedes a queued PUT"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(Err(Failure::External(revision))) if revision.0.sequence == 9)
+        );
     }
 }

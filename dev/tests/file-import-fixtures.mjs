@@ -1,21 +1,88 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, readdir, mkdir, stat, rm, rename } from 'node:fs/promises';
+import { readFile, writeFile, readdir, mkdir, stat, rm, rename, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import bencode from 'bencode';
 import { managedPath } from './author-fixture.mjs';
 import { startApp, temporary, cleanup, wait } from './helpers.mjs';
-async function checkMetainfoVariants(app, state, recovered, password, meta) {
-  const { id, revision } = await app.api('/api/creation', {
-    action: 'bind_post',
-    id: recovered.id,
-    revision: recovered.revision,
-    password,
-    confirmation: password,
-  });
+// No other client is needed to exercise a request queued before a restore.
+async function checkPreviousDraft(app, previous, current) {
+  const { id, instance, revision, operation, post, copy_files, draft } = previous;
+  assert.match(current.instance, /^[0-9a-f]{40}$/);
+  assert.notEqual(current.instance, instance);
+  assert.deepEqual(current, { ...previous, instance: current.instance });
+  for (const command of [
+    { action: 'save_draft', revision, post, copy_files, draft },
+    { action: 'create_torrent', revision },
+    { action: 'cancel', operation },
+    { action: 'bind_post', revision, password: '', confirmation: '' },
+    { action: 'delete_draft', revision },
+  ]) {
+    await assert.rejects(app.api('/api/creation', { id, instance, ...command }), /Draft changed/);
+  }
+  assert.deepEqual(await app.api('/api/creation', { action: 'get_draft', id }), current);
+}
+async function checkMetainfoVariants(app, state, recovered, password, meta, restoreDraft) {
+  const bind = () =>
+    app.api('/api/creation', {
+      action: 'bind_post',
+      id: recovered.id,
+      revision: recovered.revision,
+      password,
+      confirmation: password,
+    });
+  const { id, revision } = await bind();
   const pub = (body) => app.api('/api/publishing', body);
   const { draft } = await pub({ action: 'get_post', id });
   assert.deepEqual(draft, recovered.draft);
+  // A replay must not discard the restored copy if the installed draft
+  // or one of its managed files no longer matches.
+  const again = await restoreDraft();
+  assert(again.ok, await again.text());
+  await checkPreviousDraft(
+    app,
+    recovered,
+    await app.api('/api/creation', { action: 'get_draft', id: recovered.id }),
+  );
+  const installed = join(state, 'posts', id, 'draft');
+  const pending = join(state, 'posts', 'drafts', recovered.id);
+  const names = (await readdir(join(installed, 'files'))).map((name) => join('files', name));
+  assert.equal(names.length, 2);
+  for (const name of [...names, 'draft.json']) {
+    const file = join(installed, name);
+    const original = await readFile(file);
+    const copy = await readFile(join(pending, name));
+    const damaged = Buffer.from(original);
+    damaged[0] ^= 1;
+    await writeFile(file, damaged);
+    await assert.rejects(bind());
+    assert.deepEqual(await readFile(file), damaged);
+    assert.deepEqual(await readFile(join(pending, name)), copy);
+    assert((await stat(join(pending, 'draft.json'))).isFile());
+    await writeFile(file, original);
+  }
+  const folder = join(pending, 'files');
+  const unrelated = join(folder, 'unrelated');
+  await writeFile(unrelated, 'keep');
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    const mode = (await stat(folder)).mode;
+    await chmod(folder, 0o500);
+    try {
+      await assert.rejects(bind());
+      assert((await stat(join(pending, 'draft.json'))).isFile());
+      for (const name of names)
+        assert.deepEqual(
+          await readFile(join(pending, name)),
+          await readFile(join(installed, name)),
+        );
+    } finally {
+      await chmod(folder, mode);
+    }
+  }
+  assert.equal((await bind()).id, id);
+  for (const name of names) await assert.rejects(stat(join(pending, name)), { code: 'ENOENT' });
+  assert.equal(await readFile(unrelated, 'utf8'), 'keep');
+  await assert.rejects(stat(join(pending, 'draft.json')), { code: 'ENOENT' });
   // A different comment changes the .torrent bytes without changing the payload identity.
   const variant = Buffer.from(bencode.encode({ info: bencode.decode(meta).info, comment: 'alt' }));
   draft.pages[0].entries.push(
@@ -74,16 +141,18 @@ export async function checkFileImports() {
     });
   const begin = (d, files) =>
     raw('', 'POST', {
-      owner: { kind: 'creation', id: d.id },
+      owner: { kind: 'creation', id: d.id, instance: d.instance },
       page: 1,
       revision: d.revision,
       files: files.map(([path, bytes]) => ({ path, size: bytes.length })),
     });
-  const upload = async (d, files) => {
+  const stage = async (d, files) => {
     const batch = await begin(d, files);
     for (let i = 0; i < files.length; i++) await raw(`/${batch.id}/${i}`, 'PUT', files[i][1]);
-    return { batch, ...(await raw('/' + batch.id + '/commit')) };
+    return batch;
   };
+  const commit = async (batch) => ({ batch, ...(await raw('/' + batch.id + '/commit')) });
+  const upload = async (d, files) => commit(await stage(d, files));
   try {
     app = await startApp(join(root, 'app'));
     let d = await app.api('/api/creation', { action: 'create_draft' });
@@ -107,7 +176,19 @@ export async function checkFileImports() {
     ];
     const draftDir = join(root, 'app/state/posts/drafts', d.id);
     const draftPath = join(draftDir, 'draft.json');
-    const first = await upload(d, files);
+    const firstBatch = await stage(d, files);
+    if (process.platform !== 'win32' && process.getuid() !== 0) {
+      const folder = join(root, 'app/state/publishing-assets', 'import-' + firstBatch.id);
+      const mode = (await stat(folder)).mode & 0o777;
+      await chmod(folder, 0o500);
+      try {
+        await assert.rejects(commit(firstBatch), /Permission denied/);
+        assert.equal((await get(d.id)).revision, d.revision);
+      } finally {
+        await chmod(folder, mode);
+      }
+    }
+    const first = await commit(firstBatch);
     d = await get(d.id);
     assert.equal(d.revision, first.revision);
     assert.deepEqual(d.draft, first.draft);
@@ -207,7 +288,9 @@ export async function checkFileImports() {
     await app.stop();
     app = await startApp(join(root, 'app'));
     await assert.rejects(() => stat(unfinishedPath), /ENOENT/);
-    assert.deepEqual(await get(d.id), baseline);
+    d = await get(d.id);
+    await checkPreviousDraft(app, baseline, d);
+    await assert.rejects(begin(baseline, [[['stale'], data]]), /Draft changed/);
     const padded = Buffer.from(
       bencode.encode({
         comment: Buffer.alloc(7 * 1024 * 1024, 65),
@@ -225,7 +308,7 @@ export async function checkFileImports() {
     );
     for (let i = 0; i < 5; i++) await raw('/' + aggregate.id + '/' + i, 'PUT', padded);
     await assert.rejects(() => raw('/' + aggregate.id + '/commit'), /32 MiB/);
-    assert.deepEqual(await get(d.id), baseline);
+    assert.deepEqual(await get(d.id), d);
     await raw('/' + aggregate.id, 'DELETE');
     const checkBackup = async (target, password) => {
       const backup = await fetch(app.url + '/api/publishing/backup?full=true', {
@@ -277,6 +360,7 @@ export async function checkFileImports() {
           recovered,
           password,
           meta,
+          () => restore(archive),
         );
       await restored.stop();
       restored = undefined;

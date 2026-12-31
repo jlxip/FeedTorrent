@@ -1,3 +1,4 @@
+import { draftBackup } from './creation-fixture.js';
 import { expect, test } from '@playwright/test';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -133,7 +134,10 @@ async function followed(page) {
     }
     (window as any).EventSource = Events;
   });
-  await page.route('**/api/snapshot', (r) => r.fulfill({ json: snapshot }));
+  // Both SSE and GET assign a new serial when they capture the view.
+  let serial = snapshot.snapshot_serial;
+  const observe = () => ({ ...snapshot, snapshot_serial: ++serial });
+  await page.route('**/api/snapshot', (r) => r.fulfill({ json: observe() }));
   await page.route('**/api/commands', async (route) => {
     const c = route.request().postDataJSON();
     if (c.type === 'read_peers') {
@@ -147,6 +151,7 @@ async function followed(page) {
           id: c.id,
           name: c.id === hash(3) ? 'Wiring notes' : 'Readable model name',
           total: 4096,
+          source_index: c.id === hash(4) ? 1 : 0,
           kind: c.id === hash(3) ? 'catalog' : 'torrent',
           files: [],
           entries:
@@ -217,6 +222,7 @@ async function followed(page) {
     root,
     app,
     snapshot,
+    observe,
     f,
     entries,
     commands,
@@ -226,7 +232,7 @@ async function followed(page) {
           (window as any).__readerEvents.dispatchEvent(
             new MessageEvent('snapshot', { data: JSON.stringify(s) }),
           ),
-        snapshot,
+        observe(),
       ),
   };
 }
@@ -635,6 +641,293 @@ test('late clipboard success and failure cannot affect another route or a return
   }
 });
 
+test('a late read receipt cannot replace the next catalog error', async ({ page }) => {
+  const x = await followed(page);
+  const started = Promise.withResolvers<void>(),
+    gate = Promise.withResolvers<void>();
+  try {
+    let first = true;
+    await page.route('**/api/commands', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.type === 'read_catalog_body' && c.catalog === hash(2))
+        return route.fulfill({ status: 503, json: { error: 'Body unavailable' } });
+      if (!first || c.type !== 'mark_catalog_read' || c.catalog !== hash(1))
+        return route.fallback();
+      first = false;
+      started.resolve();
+      await gate.promise;
+      return route.fulfill({ status: 503, json: { error: 'Receipt unavailable' } });
+    });
+    const url = x.app.url + '/#/posts/' + x.f.id;
+    await page.goto(url);
+    await started.promise;
+    await page.goto(url + '/' + hash(2));
+    const error = page.locator('#post-error');
+    await expect(error).toContainText('Body unavailable');
+    const reply = page.waitForResponse(
+      (r) =>
+        r.url().endsWith('/api/commands') &&
+        r.request().postDataJSON().catalog === hash(1) &&
+        r.status() === 503,
+    );
+    gate.resolve();
+    await (await reply).finished();
+    await expect
+      .poll(async () => {
+        await x.publish();
+        return x.commands.some((c) => c.type === 'mark_catalog_read' && c.catalog === hash(1));
+      })
+      .toBe(true);
+    await expect(error).toContainText('Body unavailable');
+    await expect(error).not.toContainText('Receipt unavailable');
+  } finally {
+    gate.resolve();
+    await cleanup(x.root, x.app);
+  }
+});
+
+test('nested content refreshes when a download finishes during its first read', async ({
+  page,
+}) => {
+  const x = await followed(page);
+  const started = Promise.withResolvers<void>(),
+    gate = Promise.withResolvers<void>();
+  try {
+    const row = x.snapshot.transfers[0];
+    row.state = 'Downloading';
+    let calls = 0;
+    await page.route('**/api/commands', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.type !== 'read_content' || c.id !== row.id || ++calls !== 1) return route.fallback();
+      started.resolve();
+      await gate.promise;
+      return route.fulfill({ status: 503, json: { error: 'First read pending' } });
+    });
+    await page.goto(x.app.url + '/#/posts/' + x.f.id + '/' + hash(1) + '/torrent/' + row.id);
+    await started.promise;
+    row.state = 'Checking';
+    await x.publish();
+    row.state = 'Seeding';
+    await x.publish();
+    expect(calls).toBe(1);
+    gate.resolve();
+    await expect(page.locator('#post-reader .reader-body')).toContainText('Child page');
+    await expect(page.locator('#post-error')).toBeHidden();
+    expect(calls).toBe(2);
+  } finally {
+    gate.resolve();
+    await cleanup(x.root, x.app);
+  }
+});
+
+test('a late Markdown lookup checks the latest availability of the followed catalog', async ({
+  page,
+}) => {
+  const x = await followed(page);
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  try {
+    await page.goto(x.app.url + '/#/posts/' + x.f.id);
+    const link = page.getByRole('link', { name: 'Get models', exact: true });
+    await expect(link).toBeVisible();
+    await page.route('**/api/commands', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.type !== 'catalog_page') return route.fallback();
+      const catalog = { ...x.f.catalogs[0] };
+      if (c.offset === 100) {
+        started.resolve();
+        await gate.promise;
+        return route.fulfill({
+          json: { entries: x.entries.slice(100), offset: 100, total: 105, catalog },
+        });
+      }
+      if (!catalog.ready)
+        return route.fulfill({ json: { entries: [], offset: 0, total: 0, catalog } });
+      await route.fallback();
+    });
+    await link.click();
+    await started.promise;
+    x.f.catalogs[0].ready = false;
+    await x.publish();
+    await expect(page.locator('#catalog-range')).toHaveText('', { timeout: 3000 });
+    gate.resolve();
+    await expect(page.locator('#post-error')).toContainText('Link unavailable', { timeout: 3000 });
+    expect(x.commands.filter((c) => c.type === 'download_entry')).toHaveLength(0);
+  } finally {
+    gate.resolve();
+    await cleanup(x.root, x.app);
+  }
+});
+
+test('a failed download stays visible in the selected followed catalog', async ({ page }) => {
+  const x = await followed(page);
+  try {
+    await page.route('**/api/commands', (route) => {
+      if (route.request().postDataJSON().type !== 'download_entry') return route.fallback();
+      return route.fulfill({ status: 503, json: { error: 'First download stopped' } });
+    });
+    await page.goto(x.app.url + '/#/posts/' + x.f.id);
+    await page.getByRole('link', { name: 'Get models', exact: true }).click();
+    const notice = page.locator('#post-error');
+    await expect(notice).toContainText('First download stopped', { timeout: 3000 });
+    await x.publish();
+    await expect(notice).toBeVisible({ timeout: 2000 });
+  } finally {
+    await cleanup(x.root, x.app);
+  }
+});
+
+test('a pending download only disables its own catalog row', async ({ page }) => {
+  const x = await followed(page);
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const url = x.app.url + '/#/posts/' + x.f.id;
+    await page.goto(url);
+    const button = page
+      .locator('#post-reader .reader-entries')
+      .getByRole('button', { name: 'Download', exact: true });
+    await expect(button).toBeEnabled();
+    await page.route('**/api/commands', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.type === 'download_entry' && c.catalog === hash(1)) {
+        started.resolve();
+        await gate.promise;
+        return route.fulfill({ status: 503, json: { error: 'First download stopped' } });
+      }
+      if (c.type === 'catalog_page' && c.catalog === hash(2)) {
+        const row = { ...x.entries[1], name: 'Another model', infohash: hash(75) };
+        return route.fulfill({
+          json: { entries: [row], offset: 0, total: 1, catalog: x.f.catalogs[1] },
+        });
+      }
+      await route.fallback();
+    });
+    await button.click();
+    await started.promise;
+    await expect(button).toBeDisabled();
+    await page.getByRole('link', { name: 'Readable model name', exact: true }).click();
+    await expect(page.locator('#post-toggle')).toBeVisible();
+    await expect(page.locator('#post-toggle')).toBeDisabled();
+    await page.goto(url);
+    await expect(button).toBeDisabled();
+    await page.goto(url + '/' + hash(2));
+    await expect(page.locator('#post-reader .reader-entries')).toContainText('Another model', {
+      timeout: 3000,
+    });
+    await expect(button).toBeEnabled({ timeout: 3000 });
+    gate.resolve();
+  } finally {
+    gate.resolve();
+    await cleanup(x.root, x.app);
+  }
+});
+
+test('a removed catalog cannot complete a partial Markdown lookup', async ({ page }) => {
+  const x = await followed(page);
+  try {
+    x.entries[103].source_name = 'models.torrent';
+    await page.route('**/api/commands', (route) => {
+      const c = route.request().postDataJSON();
+      if (c.type !== 'catalog_page' || c.offset !== 100) return route.fallback();
+      return route.fulfill({
+        json: { entries: [], offset: 100, total: 0, catalog: { ...x.f.catalogs[0], ready: false } },
+      });
+    });
+    const url = x.app.url + '/#/posts/' + x.f.id;
+    await page.goto(url);
+    await page.getByRole('link', { name: 'Get models', exact: true }).click();
+    await expect(page.locator('#post-error')).toContainText('Link unavailable', { timeout: 3000 });
+    await expect(page).toHaveURL(url);
+    expect(x.commands.filter((c) => c.type === 'download_entry')).toHaveLength(0);
+  } finally {
+    await cleanup(x.root, x.app);
+  }
+});
+
+for (const leave of [true, false])
+  test(
+    leave
+      ? 'a late Markdown lookup cannot download in a new visit to the same followed post'
+      : 'independent Markdown lookups in the same visit can both finish',
+    async ({ page }) => {
+      const x = await followed(page);
+      const started = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      try {
+        const url = x.app.url + '/#/posts/' + x.f.id;
+        const link = (name: string) => page.getByRole('link', { name, exact: true });
+        await page.goto(url);
+        await expect(link('Get models')).toBeVisible();
+        const lookup = (r: { type: string; offset?: number }) =>
+          r.type === 'catalog_page' && r.offset === 100;
+        let first = true;
+        await page.route('**/api/commands', async (route) => {
+          if (first && lookup(route.request().postDataJSON())) {
+            first = false;
+            started.resolve();
+            await gate.promise;
+          }
+          await route.fallback();
+        });
+        await link('Get models').click();
+        await started.promise;
+        const reveal = async () => {
+          await link('Last file').click();
+          await expect
+            .poll(() => x.commands.some((c) => c.type === 'reveal_entry' && c.index === 104))
+            .toBe(true);
+        };
+        if (leave) {
+          await page.goto(x.app.url + '/#/library');
+          await expect(page.locator('#post-view')).toBeHidden();
+          await page.goto(url);
+          await expect(link('Get models')).toBeVisible();
+        } else await reveal();
+        const reply = page.waitForResponse(
+          (r) => r.url().endsWith('/api/commands') && lookup(r.request().postDataJSON()),
+        );
+        gate.resolve();
+        await (await reply).finished();
+        if (leave) await reveal();
+        await expect
+          .poll(() => x.commands.filter((c) => c.type === 'download_entry').length)
+          .toBe(leave ? 0 : 1);
+      } finally {
+        gate.resolve();
+        await cleanup(x.root, x.app);
+      }
+    },
+  );
+
+test('followed Markdown rejects a duplicate on a later page before taking action', async ({
+  page,
+}) => {
+  const x = await followed(page);
+  try {
+    x.entries[103].source_name = 'models.torrent';
+    x.entries[3].source_name = 'file-104.txt';
+    const url = x.app.url + '/#/posts/' + x.f.id;
+    for (const name of ['Get models', 'Last file']) {
+      await page.goto(url);
+      await page.reload();
+      await page.getByRole('link', { name, exact: true }).click();
+      await expect(page.locator('#post-error')).toContainText('Ambiguous catalog link', {
+        timeout: 3000,
+      });
+      await x.publish();
+      await expect(page.locator('#post-error')).toBeVisible({ timeout: 1500 });
+      await expect(page.locator('#post-error')).toContainText('Ambiguous catalog link');
+      await expect(page).toHaveURL(url);
+    }
+    expect(
+      x.commands.filter((c) => ['download_entry', 'reveal_entry'].includes(c.type)),
+    ).toHaveLength(0);
+  } finally {
+    await cleanup(x.root, x.app);
+  }
+});
+
 test('followed reader keeps reading, resolves original names across pages and pins versions', async ({
   page,
 }, info) => {
@@ -820,7 +1113,8 @@ test('the primary reader state follows resolution, approval and the live transfe
     await expect(approve).toBeHidden();
 
     x.f.head = catalog.id;
-    await x.publish();
+    // Finish the read receipt's GET before intercepting the approval refresh.
+    await Promise.all([page.waitForResponse('**/api/snapshot'), x.publish()]);
     await expect(title).toHaveText('Resolving post…');
     x.f.name = catalog.name = 'Welcome!';
     await x.publish();
@@ -854,7 +1148,7 @@ test('the primary reader state follows resolution, approval and the live transfe
     await page.route(
       '**/api/snapshot',
       async (route) => {
-        const previous = structuredClone(x.snapshot);
+        const previous = structuredClone(x.observe());
         Object.assign(transfer, { state: 'Downloading', progress: 0.34, held: false });
         await x.publish();
         await route.fulfill({ json: previous });
@@ -863,7 +1157,9 @@ test('the primary reader state follows resolution, approval and the live transfe
     );
     await Promise.all([page.waitForResponse('**/api/snapshot'), approve.click()]);
     await expect(page.locator('#post-toggle')).toBeEnabled();
-    expect(x.commands.at(-1)).toMatchObject({ type: 'approve_transfer', id: catalog.id });
+    expect(x.commands.filter((c) => c.type === 'approve_transfer')).toEqual([
+      { type: 'approve_transfer', id: catalog.id },
+    ]);
 
     await expect(primary).toHaveText('Downloading');
     await expect(reader.locator('.content-totals')).toContainText('34%');
@@ -944,6 +1240,293 @@ test('nested content reports its initial load and preserves the Markdown notice'
   } finally {
     release();
     await cleanup(x.root, x.app);
+  }
+});
+
+test('own reader keeps the selected torrent metadata across reload and download', async ({
+  page,
+}) => {
+  const root = await temporary();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const password = 'reader test passphrase';
+    await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
+    const { id } = await app.api('/api/publishing', { action: 'create_post', title: 'Variants' });
+    const info = {
+      name: 'payload.txt',
+      length: 3,
+      'piece length': 16384,
+      pieces: createHash('sha1').update('abc').digest(),
+    };
+    const infohash = createHash('sha1').update(bencode.encode(info)).digest('hex');
+    const entries = ['first', 'second'].map((name) => ({
+      kind: 'torrent',
+      name: name + '.torrent',
+      data: Array.from(bencode.encode({ info, comment: name })),
+    }));
+    const { draft } = await app.api('/api/publishing', {
+      action: 'save_draft',
+      id,
+      revision: 1,
+      draft: { root: 1, pages: [{ id: 1, title: 'Variants', body: '', entries }] },
+    });
+    const [first, second] = draft.pages[0].entries.map((e) => e.data);
+    expect([first.infohash, second.infohash]).toEqual([infohash, infohash]);
+    expect(first.sha256).not.toBe(second.sha256);
+    const read = app.url + '/#/own/' + id + '/read/1',
+      preview = page.locator('#own-preview'),
+      toggle = page.locator('#own-reader-toggle');
+    const inspected = () =>
+      page.waitForRequest(
+        (r) => r.url().endsWith('/api/publishing') && r.postDataJSON()?.action === 'inspect_entry',
+      );
+    const reverse = async (title?: string) => {
+      const update = await app.api('/api/publishing', { action: 'get_post', id });
+      if (title) update.draft.pages[0].title = title;
+      update.draft.pages[0].entries.reverse();
+      await app.api('/api/publishing', {
+        action: 'save_draft',
+        id,
+        revision: update.revision,
+        draft: update.draft,
+      });
+    };
+    const added: number[][] = [];
+    page.on('request', (r) => {
+      if (r.url().endsWith('/api/commands') && r.postDataJSON()?.type === 'add_torrent')
+        added.push(r.postDataJSON().data);
+    });
+    const inspectDuringReload = async (change: 'restore' | 'replace' | 'reorder') => {
+      const inspectedBytes = Promise.withResolvers<void>();
+      const deliverBytes = Promise.withResolvers<void>();
+      const loading = Promise.withResolvers<void>();
+      const deliverDraft = Promise.withResolvers<void>();
+      let pending = true;
+      await page.route('**/api/publishing', async (route) => {
+        const c = route.request().postDataJSON();
+        if (c.action === 'inspect_entry' && pending) {
+          pending = false;
+          const response = await route.fetch();
+          expect(response.ok()).toBe(true);
+          inspectedBytes.resolve();
+          await deliverBytes.promise;
+          return route.fulfill({ response });
+        }
+        if (c.action === 'get_post' && !pending) {
+          const response = await route.fetch();
+          const value = await response.json();
+          if (value.draft.pages[0].entries[0].data.sha256 === second.sha256) {
+            loading.resolve();
+            await deliverDraft.promise;
+          }
+          return route.fulfill({ response });
+        }
+        return route.fallback();
+      });
+      try {
+        await toggle.click();
+        await inspectedBytes.promise;
+        await reverse();
+        await loading.promise;
+        await expect(preview).toBeHidden();
+        if (change === 'replace') {
+          // The selected variant disappears after get_post has read the draft,
+          // without waiting for a notification of this second write.
+          const saved = await app.api('/api/publishing', { action: 'get_post', id });
+          saved.draft.pages[0].entries.shift();
+          await app.api('/api/publishing', {
+            action: 'save_draft',
+            id,
+            revision: saved.revision,
+            draft: saved.draft,
+          });
+        } else if (change === 'restore') {
+          await reverse('Order restored');
+          await expect(page.locator('#own-heading')).toHaveText('Order restored');
+        }
+        const received = page.waitForResponse(
+          (r) =>
+            r.url().endsWith('/api/publishing') &&
+            r.request().postDataJSON()?.action === 'inspect_entry',
+        );
+        deliverBytes.resolve();
+        await (await received).finished();
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        expect(added).toEqual([]);
+      } finally {
+        deliverBytes.resolve();
+        deliverDraft.resolve();
+      }
+      await page.unrouteAll({ behavior: 'wait' });
+    };
+    // Old links identify only the payload and open its first saved variant.
+    const legacy = inspected();
+    await page.goto(read + '/torrent/' + infohash);
+    expect((await legacy).postDataJSON().sha256).toBe(first.sha256);
+    await expect(preview.locator('h2')).toHaveText('payload.txt');
+    await expect(toggle).toHaveAccessibleName('Download');
+    await toggle.hover();
+    await page.mouse.down();
+    const changed = inspected();
+    await reverse();
+    expect((await changed).postDataJSON().sha256).toBe(second.sha256);
+    await expect(toggle).toHaveAccessibleName('Download');
+    await page.mouse.up();
+    const restored = inspected();
+    await reverse();
+    expect((await restored).postDataJSON().sha256).toBe(first.sha256);
+    await expect(toggle).toHaveAccessibleName('Download');
+    expect((await app.api()).transfers).toHaveLength(0);
+    // The old inspection succeeded, but its response arrives only after
+    // the same unqualified URL has switched to the other .torrent file.
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route('**/api/publishing', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.action !== 'inspect_entry' || c.sha256 !== first.sha256) return route.fallback();
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      ready.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    });
+    try {
+      await toggle.click();
+      await ready.promise;
+      const switched = inspected();
+      await reverse();
+      expect((await switched).postDataJSON().sha256).toBe(second.sha256);
+      await expect(toggle).toHaveAccessibleName('Download');
+      const next = page.waitForRequest(
+        (r) =>
+          (r.url().endsWith('/api/commands') && r.postDataJSON()?.type === 'add_torrent') ||
+          (r.url().endsWith('/api/publishing') && r.postDataJSON()?.action === 'inspect_entry'),
+      );
+      release.resolve();
+      await page.unrouteAll({ behavior: 'wait' });
+      await reverse();
+      expect((await next).postDataJSON()).toMatchObject({
+        action: 'inspect_entry',
+        sha256: first.sha256,
+      });
+    } finally {
+      release.resolve();
+    }
+    await expect(toggle).toHaveAccessibleName('Download');
+    expect((await app.api()).transfers).toHaveLength(0);
+    // The old URL switches away from the first variant and back. Even if
+    // both saves are announced before the first reload returns, the click ended.
+    await inspectDuringReload('restore');
+    await expect(preview).toBeVisible();
+    await expect(toggle).toHaveAccessibleName('Download');
+    await expect(toggle).toBeEnabled();
+    expect(added).toEqual([]);
+    await page.goto(read);
+    // A concurrent save must not retarget a pressed link or button, even
+    // when the new row has the same infohash as the previous one.
+    const row = preview.locator('.reader-row').first();
+    const title = row.locator('a.entry-name');
+    await expect(title).toHaveText('first.torrent');
+    for (const [control, next] of [
+      [title, 'second.torrent'],
+      [row.getByRole('button', { name: 'Download', exact: true }), 'first.torrent'],
+    ] as const) {
+      await control.hover();
+      await page.mouse.down();
+      await reverse();
+      await expect(title).toHaveText(next);
+      await expect(control).toBeVisible();
+      await page.mouse.up();
+      await expect(page).toHaveURL(read);
+    }
+    // Reordering preserves the attachment and the single pending request.
+    const started = Promise.withResolvers<void>();
+    const reject = Promise.withResolvers<void>();
+    await page.route('**/api/publishing', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.action !== 'inspect_entry' || c.sha256 !== first.sha256) return route.fallback();
+      started.resolve();
+      await reject.promise;
+      await route.fulfill({ status: 400, json: { error: 'First attachment unavailable' } });
+    });
+    const downloadFirst = preview
+      .locator('.reader-row')
+      .filter({ hasText: 'first.torrent' })
+      .getByRole('button', { name: 'Download', exact: true });
+    try {
+      await downloadFirst.click();
+      await started.promise;
+      await expect(downloadFirst).toBeDisabled();
+      await reverse();
+      await expect(title).toHaveText('second.torrent');
+      await expect(downloadFirst).toBeDisabled();
+    } finally {
+      reject.resolve();
+    }
+    await page.unrouteAll({ behavior: 'wait' });
+    await expect(downloadFirst).toBeEnabled();
+    // A snapshot must not dismiss the error and move the link under
+    // the pointer. Reordering still displays the same attachment.
+    const rowProblem = page.locator('#own-error');
+    await expect(rowProblem).toContainText('First attachment unavailable');
+    await reverse();
+    await expect(title).toHaveText('first.torrent');
+    await expect(rowProblem).toContainText('First attachment unavailable');
+    const link = preview.getByRole('link', { name: 'second.torrent', exact: true });
+    await expect(link).toBeVisible();
+    const opened = inspected();
+    await link.click();
+    expect((await opened).postDataJSON().sha256).toBe(second.sha256);
+    await expect(rowProblem).toBeHidden();
+    await expect(preview.locator('h2')).toHaveText('payload.txt');
+    const reloaded = inspected();
+    await page.reload();
+    expect((await reloaded).postDataJSON().sha256).toBe(second.sha256);
+    await expect(toggle).toHaveAccessibleName('Download');
+    // A user-initiated read failure belongs to the selected variant's header.
+    await page.route('**/api/publishing', async (route) => {
+      const request = route.request().postDataJSON();
+      if (request.action !== 'inspect_entry' || request.sha256 !== second.sha256)
+        return route.fallback();
+      await route.fulfill({ status: 400, json: { error: 'Selected attachment unavailable' } });
+    });
+    await toggle.click();
+    await expect(page.locator('#own-reader-error')).toContainText(
+      'Selected attachment unavailable',
+    );
+    await expect(page.locator('#own-error')).toBeHidden();
+    await page.unroute('**/api/publishing');
+    // Going back to the same URL and digest starts a fresh visit.
+    await page.evaluate(() => (location.hash = '#/library'));
+    await expect(toggle).toBeHidden();
+    const returned = inspected();
+    await page.goBack();
+    expect((await returned).postDataJSON().sha256).toBe(second.sha256);
+    await expect(toggle).toHaveAccessibleName('Download');
+    await expect(page.locator('#own-reader-error')).toBeHidden();
+    expect((await app.api()).transfers).toHaveLength(0);
+    // Finish inspection while the draft is hidden. The qualified link still
+    // selects the same bytes after a reorder, so the click must survive it.
+    await inspectDuringReload('replace');
+    await expect(preview).toBeVisible();
+    await expect(toggle).not.toHaveAccessibleName('Pause');
+    expect(added).toEqual([]);
+    const current = await app.api('/api/publishing', { action: 'get_post', id });
+    current.draft.pages[0].entries = entries;
+    await app.api('/api/publishing', {
+      action: 'save_draft',
+      id,
+      revision: current.revision,
+      draft: current.draft,
+    });
+    await expect(toggle).toHaveAccessibleName('Download');
+    await expect(toggle).toBeEnabled();
+    await inspectDuringReload('reorder');
+    await expect.poll(() => added).toEqual([entries[1].data]);
+    await expect(toggle).toHaveAccessibleName('Pause');
+  } finally {
+    await cleanup(root, app);
   }
 });
 
@@ -1172,3 +1755,211 @@ test('automatic first reading switches past a superseded pending catalog and pin
     await cleanup(x.root, x.app);
   }
 });
+
+test('a late download from a removed owner cannot connect to another copy', async ({ page }) => {
+  const root = await temporary(),
+    hold = Promise.withResolvers<void>();
+  let app;
+  try {
+    app = await startApp(join(root, 'app'));
+    const password = 'reader test passphrase';
+    await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
+    const { id } = await app.api('/api/publishing', { action: 'create_post', title: 'Variants' });
+    const info = {
+      name: 'payload.txt',
+      length: 3,
+      'piece length': 16384,
+      pieces: createHash('sha1').update('abc').digest(),
+    };
+    const infohash = createHash('sha1').update(bencode.encode(info)).digest('hex');
+    const entries = ['first', 'second'].map((name) => ({
+      kind: 'torrent',
+      name: name + '.torrent',
+      data: Array.from(bencode.encode({ info, comment: name })),
+    }));
+    const { draft } = await app.api('/api/publishing', {
+      action: 'save_draft',
+      id,
+      revision: 1,
+      draft: { root: 1, pages: [{ id: 1, title: 'Variants', body: '', entries }] },
+    });
+    const [first, second] = draft.pages[0].entries.map((e) => e.data);
+    expect([first.infohash, second.infohash]).toEqual([infohash, infohash]);
+    expect(first.sha256).not.toBe(second.sha256);
+    const read = app.url + '/#/own/' + id + '/read/1',
+      preview = page.locator('#own-preview'),
+      toggle = page.locator('#own-reader-toggle');
+
+    const current = async () =>
+      (await app!.api()).publishing.posts.find((p: { id: string }) => p.id === id);
+    await expect.poll(async () => (await current())?.revision).toBe(2);
+    const restore = await draftBackup(app, password);
+    await page.goto(read + '/torrent/' + infohash);
+    await expect(toggle).toHaveAccessibleName('Download');
+    const matches = (r: import('@playwright/test').Request) =>
+      r.url().endsWith('/api/commands') && r.postDataJSON().type === 'add_torrent';
+    await page.route('**/api/commands', async (route) => {
+      if (matches(route.request())) await hold.promise;
+      await route.continue();
+    });
+    const requested = page.waitForRequest(matches);
+    await toggle.click();
+    const req = await requested;
+    await app.deletePost('own', id);
+    await expect.poll(current).toBeFalsy();
+    await restore();
+    await expect.poll(async () => (await current())?.revision).toBe(2);
+    expect((await app.api()).transfers).toHaveLength(0);
+    const answered = page.waitForResponse((r) => r.request() === req);
+    hold.resolve();
+    const answer = await answered;
+    expect(answer.status()).toBe(400);
+    expect((await answer.json()).error).toMatch(/post changed/i);
+    expect((await app.api()).transfers).toHaveLength(0);
+    const fresh = await current();
+    await app.command({
+      ...req.postDataJSON(),
+      origin: { kind: 'own', id, instance: fresh.instance },
+    });
+    await expect
+      .poll(async () => (await app!.api()).transfers.map((t) => t.id))
+      .toEqual([infohash]);
+  } finally {
+    hold.resolve();
+    await cleanup(root, app);
+  }
+});
+
+for (const mode of ['press', 'menu', 'failure', 'edit'])
+  test('stale reader control ' + mode, async ({ page }) => {
+    const root = await temporary(),
+      hold = Promise.withResolvers<void>();
+    let app;
+    try {
+      app = await startApp(join(root, 'app'));
+      const password = 'reader test passphrase';
+      await app.api('/api/publishing', { action: 'create_key', password, confirmation: password });
+      const { id } = await app.api('/api/publishing', { action: 'create_post', title: 'Variants' });
+      const info = {
+        name: 'payload.txt',
+        length: 3,
+        'piece length': 16384,
+        pieces: createHash('sha1').update('abc').digest(),
+      };
+      const infohash = createHash('sha1').update(bencode.encode(info)).digest('hex');
+      const entries = ['first', 'second'].map((name) => ({
+        kind: 'torrent',
+        name: name + '.torrent',
+        data: Array.from(bencode.encode({ info, comment: name })),
+      }));
+      const { draft } = await app.api('/api/publishing', {
+        action: 'save_draft',
+        id,
+        revision: 1,
+        draft: { root: 1, pages: [{ id: 1, title: 'Variants', body: '', entries }] },
+      });
+      const [first, second] = draft.pages[0].entries.map((e) => e.data);
+      expect([first.infohash, second.infohash]).toEqual([infohash, infohash]);
+      expect(first.sha256).not.toBe(second.sha256);
+      const read = app.url + '/#/own/' + id + '/read/1',
+        preview = page.locator('#own-preview'),
+        toggle = page.locator('#own-reader-toggle');
+
+      const current = async () =>
+        (await app!.api()).publishing.posts.find((p: { id: string }) => p.id === id);
+      await expect.poll(async () => (await current())?.revision).toBe(2);
+      const restore = await draftBackup(app, password);
+      await page.addInitScript(() => {
+        (window as any).EventSource = class extends EventTarget {
+          constructor() {
+            super();
+            (window as any).events = this;
+          }
+          close() {}
+        };
+      });
+      const dispatch = async () =>
+        page.evaluate(
+          (s) =>
+            (window as any).events.dispatchEvent(
+              new MessageEvent('snapshot', { data: JSON.stringify(s) }),
+            ),
+          await app!.api(),
+        );
+      const menu = page
+        .locator('.post-row[data-key="own:' + id + '"]')
+        .getByRole('button', { name: /Actions for/ });
+      const seen: string[] = [];
+      const edit = mode === 'edit';
+      await page.route('**/api/commands', async (route) => {
+        const c = route.request().postDataJSON();
+        if (c.type === 'add_torrent') {
+          seen.push(c.type);
+          return route.fulfill({ status: 400, json: { error: 'First copy failed' } });
+        }
+        if (c.type === 'prepare_post_edit' && edit) await hold.promise;
+        await route.continue();
+      });
+      await page.goto(read + (edit ? '' : '/torrent/' + infohash));
+      const error = page.locator('#own-reader-error');
+      let pending;
+      if (edit) {
+        pending = page.waitForResponse(
+          (r) =>
+            r.url().endsWith('/api/commands') &&
+            r.request().postDataJSON().type === 'prepare_post_edit',
+        );
+        const sent = page.waitForRequest(
+          (r) => r.url().endsWith('/api/commands') && r.postDataJSON().type === 'prepare_post_edit',
+        );
+        await page.locator('#own-toggle').click();
+        await sent;
+      } else {
+        await expect(toggle).toHaveAccessibleName('Download');
+        if (mode === 'press') {
+          await toggle.hover();
+          await page.mouse.down();
+        }
+        if (mode === 'menu') {
+          await menu.click();
+          await expect(menu).toHaveAttribute('aria-expanded', 'true');
+        }
+        if (mode === 'failure') {
+          await toggle.click();
+          await expect(error).toContainText('First copy failed');
+        }
+      }
+      await app.deletePost('own', id);
+      await expect.poll(current).toBeFalsy();
+      await restore();
+      await expect.poll(async () => (await current())?.revision).toBe(2);
+
+      const latest = await current();
+      if (edit) {
+        hold.resolve();
+        const answer = await pending!;
+        expect(answer.status()).toBe(400);
+        return;
+      }
+      const reload = page.waitForResponse(
+        (r) =>
+          r.url().endsWith('/api/publishing') &&
+          r.request().postDataJSON().action === 'inspect_entry' &&
+          r.request().postDataJSON().instance === latest.instance,
+      );
+      await dispatch();
+      await reload;
+      await expect(toggle).toHaveAccessibleName('Download');
+      if (mode === 'press') await page.mouse.up();
+      await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      );
+      if (mode === 'press') await page.waitForTimeout(300);
+      if (mode === 'press') expect(seen).toEqual([]);
+      if (mode === 'menu') expect(await menu.getAttribute('aria-expanded')).not.toBe('true');
+      if (mode === 'failure') expect(await error.isVisible()).toBe(false);
+    } finally {
+      hold.resolve();
+      await cleanup(root, app);
+    }
+  });

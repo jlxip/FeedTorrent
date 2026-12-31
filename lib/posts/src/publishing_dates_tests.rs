@@ -181,3 +181,128 @@ fn moving_the_root_keeps_the_posts_original_date_and_history() {
         second.root
     );
 }
+
+#[test]
+fn unchanged_children_survive_adding_and_removing_the_first_source_file() {
+    let mut plain = Draft::new("root".into());
+    plain.pages[0].entries.push(Entry::Page { page: 2 });
+    plain.pages.push(page(2));
+    let mut with_file = plain.clone();
+    with_file.pages[0].entries.push(Entry::Files {
+        name: "notes".into(),
+        files: vec![SourceFile {
+            path: vec!["notes.txt".into()],
+            source: "notes".into(),
+            length: 3,
+            modified: "1".into(),
+        }],
+        linked: false,
+        copy: true,
+    });
+    let stream = |previous: &BTreeMap<_, _>, root, time| {
+        with_file
+            .build_streaming(&key(), previous, root, time, &BTreeMap::new(), |_| {
+                Ok(Cursor::new(b"abc"))
+            })
+            .unwrap()
+    };
+
+    let original = plain.build(&key(), &BTreeMap::new(), 1000).unwrap();
+    let added = stream(&original.pages, Some(original.root), 2000);
+    let initial_files = stream(&BTreeMap::new(), None, 1000);
+    // Persisted by the original memory and streaming builders, respectively.
+    assert_eq!(
+        original.pages[&2].fingerprint,
+        "e4ac0ee84da70866ac6fc6478008188732dfeadc"
+    );
+    assert_eq!(
+        initial_files.pages[&2].fingerprint,
+        "10ed09c3be20cd93b771c19a4e9d1e3e1f7b3efb"
+    );
+    let removed = plain
+        .build_with_previous_root(&key(), &initial_files.pages, Some(initial_files.root), 2000)
+        .unwrap();
+    assert_eq!((added.catalogs.len(), removed.catalogs.len()), (1, 1));
+    for (before, after) in [
+        (&original.pages, &added.pages),
+        (&initial_files.pages, &removed.pages),
+    ] {
+        assert_eq!(after[&2].metainfo, before[&2].metainfo);
+        assert_eq!(after[&2].dates, before[&2].dates);
+        assert_eq!(after[&2].fingerprint, before[&2].fingerprint);
+        assert_eq!(after[&1].dates, Some(Dates::new(Some(1000), 2000).unwrap()));
+    }
+}
+
+#[test]
+fn streaming_rejects_a_broken_child_from_the_inline_builder() {
+    let mut draft = Draft::new("root".into());
+    draft.pages[0].entries.push(Entry::Page { page: 2 });
+    draft.pages.push(page(2));
+    let mut first = draft.build(&key(), &BTreeMap::new(), 1000).unwrap();
+    first.pages.get_mut(&2).unwrap().metainfo = vec![1];
+    let result = draft.build_streaming(
+        &key(),
+        &first.pages,
+        Some(first.root),
+        2000,
+        &BTreeMap::new(),
+        |_| Ok(Cursor::new(b"")),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn moving_an_attachment_does_not_change_the_publication() {
+    fn attachment(source: &str, data: &[u8]) -> Entry {
+        let mut builder = FeedBuilder::new("attachment");
+        builder
+            .entries
+            .push(BuildEntry::file(vec!["data".into()], data.len() as u64));
+        let data = builder.build(|_| Ok(Cursor::new(data))).unwrap().metainfo;
+        let name = "note.torrent".to_owned();
+        Entry::Torrent {
+            original: Some(SourceFile {
+                path: vec![name.clone()],
+                source: source.into(),
+                length: data.len() as u64,
+                modified: source.into(),
+            }),
+            name,
+            data,
+        }
+    }
+
+    let mut draft = Draft::new("root".into());
+    draft.pages[0].entries.push(attachment("first", b"abc"));
+    let first = draft.build(&key(), &BTreeMap::new(), 1000).unwrap();
+    draft.pages[0].entries[0] = attachment("restored", b"abc");
+    let again = draft.build(&key(), &first.pages, 2000).unwrap();
+    assert_eq!(again.root, first.root);
+    assert!(again.catalogs.is_empty());
+    let streamed = draft
+        .build_streaming(
+            &key(),
+            &first.pages,
+            Some(first.root),
+            2000,
+            &BTreeMap::new(),
+            |_| Ok(std::io::empty()),
+        )
+        .unwrap();
+    assert_eq!(streamed.root, first.root);
+    assert!(streamed.catalogs.is_empty());
+
+    let other_key = MutableKey::new(key().public_key(), vec![1]).unwrap();
+    assert_ne!(
+        draft.build(&other_key, &first.pages, 2000).unwrap().root,
+        first.root
+    );
+    draft.pages[0].entries[0] = attachment("restored", b"xyz");
+    let changed = draft.build(&key(), &first.pages, 2000).unwrap();
+    assert_ne!(changed.root, first.root);
+    assert_eq!(
+        changed.pages[&1].dates,
+        Some(Dates::new(Some(1000), 2000).unwrap())
+    );
+}

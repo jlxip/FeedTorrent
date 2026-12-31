@@ -1,8 +1,7 @@
-import { test, expect, chromium, firefox, webkit } from '@playwright/test';
-import { join, resolve, extname, sep } from 'node:path';
-import { createServer } from 'node:http';
-import { readFile, rm } from 'node:fs/promises';
-import { firefoxOptions } from './firefox.mjs';
+import { test, expect } from '@playwright/test';
+import { join } from 'node:path';
+import { browserSite } from './browser-site.mjs';
+import { persistentContext } from './browser-profile.mjs';
 import { temporary, startApp, cleanup } from './helpers.mjs';
 const id = '9'.repeat(40),
   other = '8'.repeat(40);
@@ -142,6 +141,93 @@ test('new URL confirms once and replaces history; existing destinations do not a
     await cleanup(x.root, x.app);
   }
 });
+for (const action of ['Next', 'Download once']) {
+  test('reader keeps the original target of a press on ' + action, async ({ page }) => {
+    const x = await fixture(page);
+    try {
+      const targets: string[] = [];
+      let current = id;
+      await page.route('**/api/post-read', async (route) => {
+        const c = route.request().postDataJSON();
+        if (c.refresh) current = other;
+        if (c.approved) targets.push(c.approved);
+        if (c.type === 'load')
+          return route.fulfill({
+            json: {
+              phase: action === 'Next' ? 'ready' : 'approval',
+              id: current,
+              name: current === id ? 'First' : 'Second',
+              total: 999,
+              limit: 10,
+            },
+          });
+        const { offset } = c.query;
+        if (offset) targets.push(c.id);
+        const entries = Array.from({ length: offset ? 1 : 100 }, (_, i) => ({
+          kind: 'file',
+          name: 'row-' + (i + offset),
+          index: i + offset,
+          length: 3,
+        }));
+        return route.fulfill({ json: { id: c.id, kind: 'catalog', offset, count: 101, entries } });
+      });
+      await page.goto(x.app.url + '/#/read?magnet=' + encodeURIComponent(post));
+      const reader = page.locator('#post-reading-view');
+      const control = reader.getByRole('button', { name: action, exact: true });
+      await control.hover();
+      await page.mouse.down();
+      await reader.getByRole('button', { name: 'Refresh', exact: true }).dispatchEvent('click');
+      await expect(page.locator('#post-reading-heading')).toHaveText('Second');
+      await expect(control).toBeEnabled();
+      await control.hover();
+      await page.mouse.up();
+      await expect(reader.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
+      expect(targets).toEqual([]);
+      await control.click();
+      await expect.poll(() => targets).toEqual([other]);
+    } finally {
+      await cleanup(x.root, x.app);
+    }
+  });
+}
+
+test('a failed child load cannot repeat a consumed parent approval', async ({ page }) => {
+  const x = await fixture(page);
+  try {
+    let approvals = 0,
+      children = 0;
+    await page.route('**/api/post-read', async (route) => {
+      const c = route.request().postDataJSON();
+      if (c.approved) approvals++;
+      if (c.source.kind === 'entry') {
+        children++;
+        return route.fulfill({ status: 503, json: { error: 'Child unavailable' } });
+      }
+      return route.fulfill({
+        json: {
+          phase: approvals ? 'ready' : 'approval',
+          id,
+          name: 'Parent',
+          total: 999,
+          limit: 10,
+        },
+      });
+    });
+    await page.goto(x.app.url + '/#/read?magnet=' + encodeURIComponent(post) + '&page=' + other);
+    const reader = page.locator('#post-reading');
+    const once = reader.getByRole('button', { name: 'Download once', exact: true });
+    await once.click();
+    await expect(reader).toContainText('Child unavailable');
+    await expect(once).toBeHidden();
+    await reader.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(reader).toContainText('Child unavailable');
+    expect(children).toBe(2);
+    expect(approvals).toBe(1);
+  } finally {
+    await cleanup(x.root, x.app);
+  }
+});
+
 test('post URL opens the reader and Follow still requires explicit confirmation', async ({
   page,
 }) => {
@@ -312,56 +398,11 @@ test('native magnet URL takes priority over the first-run destination', async ({
 test('Web magnet URL under a subdirectory respects first run and leaves the new source unadded', async ({
   browserName,
 }, info) => {
-  const root = await temporary(),
-    assets = resolve('dist/browser');
+  const { base, root, localOnly, close } = await browserSite({ prefix: '/sub/' });
   let context: any;
-  const server = createServer(async (req, res) => {
-    try {
-      const path = new URL(req.url!, 'http://localhost').pathname;
-      if (!path.startsWith('/sub/')) throw Error('Invalid prefix');
-      const file = resolve(assets, '.' + (path === '/sub/' ? '/index.html' : path.slice(4)));
-      if (!file.startsWith(assets + sep)) throw Error('Invalid path');
-      res.setHeader(
-        'Content-Type',
-        (
-          {
-            '.html': 'text/html',
-            '.js': 'text/javascript',
-            '.wasm': 'application/wasm',
-            '.css': 'text/css',
-          } as any
-        )[extname(file)] || 'application/octet-stream',
-      );
-      res.end(await readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
-  });
-  const sockets = new Set<any>();
-  server.on('connection', (s) => {
-    sockets.add(s);
-    s.on('close', () => sockets.delete(s));
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const base = 'http://127.0.0.1:' + (server.address() as any).port;
   try {
-    context = await { chromium, firefox, webkit }[browserName].launchPersistentContext(
-      join(root, 'profile'),
-      {
-        headless: true,
-        ...(browserName === 'chromium'
-          ? { channel: 'chrome' }
-          : browserName === 'firefox'
-            ? firefoxOptions()
-            : {}),
-      },
-    );
-    await context.route('**/*', async (route: any) => {
-      const u = route.request().url();
-      if (!u.startsWith(base + '/') && !u.startsWith('blob:')) await route.abort();
-      else await route.continue();
-    });
+    context = await persistentContext(browserName, join(root, 'profile'));
+    await localOnly(context);
     // Network metadata resolution is covered separately against real peers in browser.mjs.
     await context.addInitScript((expected: string) => {
       Object.defineProperty(window, 'feedtorrentServices', {
@@ -409,9 +450,6 @@ test('Web magnet URL under a subdirectory respects first run and leaves the new 
     await expect(page.locator('dialog[open]')).toHaveCount(0);
     await expect(page).toHaveURL(/#\/new$/);
   } finally {
-    await context?.close();
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((r) => server.close(() => r()));
-    await rm(root, { recursive: true, force: true });
+    await close(context);
   }
 });

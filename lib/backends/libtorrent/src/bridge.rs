@@ -6,6 +6,32 @@ impl BridgeWake {
     }
 }
 
+// A failed checkpoint must not leave new state beside a removed transfer
+// or overwrite a temporary left by another writer.
+fn write_state(path: &str, data: &[u8]) -> Result<(), String> {
+    use std::{fs, io::Write};
+    let failure = |error| format!("Cannot persist {path}: {error}");
+    let mut tmp = format!("{path}.tmp");
+    let mut suffix = 0u64;
+    let mut file = loop {
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                tmp = format!("{path}.tmp-{suffix}");
+            }
+            Err(e) => return Err(failure(e)),
+        }
+    };
+    let written = file.write_all(data);
+    drop(file);
+    if let Err(error) = written.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(failure(error));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "ft")]
 pub mod ffi {
@@ -18,8 +44,14 @@ pub mod ffi {
         source: String,
         length: u64,
     }
+    struct NativeProgress {
+        name: String,
+        length: u64,
+        verified: u64,
+    }
     struct NativeFile {
         name: String,
+        renamed: String,
         length: u64,
         verified: u64,
         padding: bool,
@@ -47,7 +79,7 @@ pub mod ffi {
         down: u64,
         up: u64,
         peers: u32,
-        files: Vec<NativeFile>,
+        files: Vec<NativeProgress>,
         finished: bool,
     }
     struct NativePeer {
@@ -102,12 +134,14 @@ pub mod ffi {
         sequence: i64,
         acknowledged_nodes: u32,
         conflict: bool,
+        conflict_sequence: i64,
     }
     struct NativePeerHints {
         target: Vec<u8>,
         peers: Vec<String>,
     }
     extern "Rust" {
+        fn write_state(path: &str, data: &[u8]) -> Result<()>;
         type BridgeWake;
         fn notify(self: &BridgeWake);
     }
@@ -137,6 +171,7 @@ pub mod ffi {
         fn inspect_magnet(uri: &str) -> Result<String>;
         fn inspect_torrent(data: &[u8]) -> Result<String>;
         fn describe_torrent(data: &[u8]) -> Result<NativeDescription>;
+        fn saved_original_names(resume: &[u8], id: &str) -> Result<bool>;
         fn description(self: &Session, id: &str) -> Result<NativeDescription>;
         fn file_snapshot(self: &Session, id: &str) -> Result<Vec<NativeFile>>;
         fn file_at(self: &Session, id: &str, index: u32) -> Result<NativeFile>;
@@ -151,6 +186,7 @@ pub mod ffi {
             restore: bool,
             held: bool,
             metainfo: &[u8],
+            original_names: bool,
         ) -> Result<()>;
         fn pause(self: Pin<&mut Session>, id: &str) -> Result<()>;
         fn resume(self: Pin<&mut Session>, id: &str) -> Result<()>;

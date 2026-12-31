@@ -1,8 +1,11 @@
 use anyhow::{bail, Context, Result};
-use feedtorrent_bep::valid_id;
+use feedtorrent_bep::{
+    bep49::{EntryKind, Feed, FeedEntry},
+    valid_id,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
     Always,
@@ -103,10 +106,12 @@ pub fn draft_source<'a>(
     Ok(file)
 }
 
+/// Indices in physical file order. Compact native snapshots have no padding.
 pub fn torrent_source(
     transfers: &[crate::transfer::Transfer],
     id: &str,
     path: &str,
+    padding: &[usize],
 ) -> Result<Option<(usize, String, u64)>> {
     relative(path)?;
     if !valid_id(id) {
@@ -116,11 +121,10 @@ pub fn torrent_source(
         return Ok(None);
     };
     let prefix = format!("{}/", t.name);
-    let mut found = t
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.name.strip_prefix(&prefix).unwrap_or(&f.name) == path);
+    let mut found = t.files.iter().enumerate().filter(|(index, f)| {
+        f.name.strip_prefix(&prefix).unwrap_or(&f.name) == path
+            && padding.binary_search(index).is_err()
+    });
     let Some((index, file)) = found.next() else {
         if t.files.is_empty() {
             return Ok(None);
@@ -135,6 +139,18 @@ pub fn torrent_source(
     }
     Ok(Some((index, file.name.clone(), file.length)))
 }
+pub fn attachment<'a>(catalog: &'a Feed, path: &str) -> Result<&'a FeedEntry> {
+    let mut entries = catalog
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind() != EntryKind::Padding && entry.path().join("/") == path);
+    let entry = entries.next().context("Image attachment unavailable")?;
+    if entries.next().is_some() {
+        bail!("Ambiguous image attachment");
+    }
+    Ok(entry)
+}
+
 pub fn verify_attachment(
     info: Option<&[u8]>,
     path: &str,
@@ -142,11 +158,7 @@ pub fn verify_attachment(
 ) -> Result<()> {
     if let Some(info) = info {
         if let Ok(catalog) = feedtorrent_bep::bep49::Feed::from_info(info) {
-            let entry = catalog
-                .entries()
-                .iter()
-                .find(|e| e.path().join("/") == path)
-                .context("Image attachment unavailable")?;
+            let entry = attachment(&catalog, path)?;
             if entry.check_sha1(reader)? == Some(false) {
                 bail!("Image attachment SHA-1 mismatch");
             }

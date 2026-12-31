@@ -2,9 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { stopAll, stopApp } from './helpers.mjs';
+import { join } from 'node:path';
+import { stopAll, stopApp, startApp, temporary, cleanup } from './helpers.mjs';
 import { completeNodeIce, ipv4Candidates, probeTcp } from './webtorrent-fixture.mjs';
 import { createServer } from 'node:net';
+import { existsSync } from 'node:fs';
+import { browserSite } from './browser-site.mjs';
+import { traceDownload } from './webtorrent-admission.mjs';
 
 test('TCP prerequisite checks the real local interface and reports a refused listener', async () => {
   const server = createServer((socket) => socket.end());
@@ -21,6 +25,31 @@ test('TCP prerequisite checks the real local interface and reports a refused lis
   const refused = await probeTcp(endpoint);
   assert.equal(refused.ok, false);
   assert.equal(refused.code, 'ECONNREFUSED');
+});
+
+test('download diagnostics retain the current exchange through idle tracker updates', () => {
+  const tracker = { announces: [{ offers: 1 }], deliveries: [{ answer: true }] };
+  const trace = traceDownload(tracker);
+  const p = new EventEmitter(),
+    torrent = new EventEmitter();
+  trace.peer(p);
+  trace.torrent(torrent);
+  p.emit('signal');
+  p.emit('iceStateChange', 'checking', 'complete');
+  tracker.announces.push({ offers: 1 }, { answer: true });
+  tracker.deliveries.push({ offer: true });
+  for (let i = 0; i < 60; i++) {
+    tracker.announces.push({ offers: 0 });
+    tracker.deliveries.push({ complete: 1 });
+  }
+  const { phasesMs, ice, announced, forwarded } = trace.report();
+  assert.deepEqual(Object.keys(phasesMs), ['signal']);
+  assert.deepEqual(ice, { connection: 'checking', gathering: 'complete' });
+  assert.deepEqual(announced, [{ offers: 1 }, { answer: true }]);
+  assert.deepEqual(forwarded, [{ offer: true }]);
+  p.emit('connect');
+  torrent.emit('wire');
+  assert.deepEqual(Object.keys(trace.report().phasesMs), ['signal', 'connect', 'wire']);
 });
 
 function peer(state = 'new') {
@@ -105,3 +134,42 @@ test(
     assert.equal(child.listenerCount('exit'), 0);
   },
 );
+
+test(
+  'browser teardown releases the profile and pending responses even if closing fails',
+  { timeout: 5000 },
+  async () => {
+    const site = await browserSite({
+      respond(_path, res) {
+        res.write('{');
+      },
+    });
+    const failure = Error('Context failed to close');
+    let response;
+    try {
+      response = await fetch(site.base);
+      assert.equal(response.status, 200);
+    } finally {
+      await assert.rejects(
+        site.close({
+          close: async () => {
+            throw failure;
+          },
+        }),
+        failure,
+      );
+    }
+    assert(!existsSync(site.root));
+    await assert.rejects(response.text());
+    await assert.rejects(fetch(site.base));
+  },
+);
+
+test('a missing app rejects startup without terminating the test runner', async () => {
+  const root = await temporary();
+  try {
+    await assert.rejects(startApp(root, [], { binary: join(root, 'absent') }), { code: 'ENOENT' });
+  } finally {
+    await cleanup(root);
+  }
+});

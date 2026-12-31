@@ -18,6 +18,7 @@ interface Inventory {
   pending_move: boolean;
 }
 interface MovePlan {
+  revision: string;
   count: number;
   bytes: number;
   cross_volume: boolean;
@@ -62,6 +63,7 @@ export class StorageUI {
   constructor(
     private send: (c: Command) => Promise<unknown>,
     private sync: () => Promise<void>,
+    private refreshAfterWrite: () => Promise<void>,
     review: () => void,
   ) {
     $('storage-review').onclick = review;
@@ -107,12 +109,16 @@ export class StorageUI {
     this.folder.disabled = this.changing || this.busy;
   }
 
-  async configure(settings: Settings): Promise<boolean> {
-    const path = settings.download_dir;
-    if (path !== this.folder.value) return false;
+  async configure(
+    requestedPath: string,
+    settingsForMove: () => { settings: Settings; expected?: Settings },
+  ): Promise<boolean> {
+    if (requestedPath !== this.folder.value) return false;
     this.changing = true;
     this.controls();
     try {
+      await this.sync();
+      const path = settingsForMove().settings.download_dir;
       const plan = (await this.send({ type: 'storage_plan', path })) as MovePlan;
       let move = false;
       if (plan.count || plan.conflicts.length) {
@@ -126,11 +132,24 @@ export class StorageUI {
         const answer = await choice('storage-move-dialog');
         if (answer !== 'move' && answer !== 'keep') return false;
         move = answer === 'move';
+        // The confirmation may have been open while another tab saved settings.
+        await this.sync();
+      }
+      const { settings, expected } = settingsForMove();
+      if (settings.download_dir !== path) {
+        this.folder.value = settings.download_dir;
+        throw Error('The download folder changed. Review the move again.');
       }
       this.moving = move;
       if (move) $('storage-progress').textContent = 'Moving torrents…';
-      await this.send({ type: 'configure', settings, move_existing: move });
-      await this.sync();
+      await this.send({
+        type: 'configure',
+        settings,
+        expected,
+        move_existing: move,
+        move_revision: move ? plan.revision : undefined,
+      });
+      await this.refreshAfterWrite();
       return true;
     } catch (error) {
       this.folder.setAttribute('aria-invalid', 'true');
@@ -304,7 +323,7 @@ export class StorageUI {
     let status = '';
     try {
       status = await run(errors);
-      await this.sync();
+      await this.refreshAfterWrite();
     } catch (error) {
       errors.push(String(error));
     } finally {

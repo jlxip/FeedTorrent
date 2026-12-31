@@ -113,6 +113,680 @@ test('client records retain exact versions, forks, legacy cache and salt isolati
   }
 });
 
+test('client readers retain the last pointer below an unsupported signed version', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const result = await page.evaluate(
+      async ({ identity, old, middle, pointer, unsupported, later, next }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const original = globalThis.fetch;
+        const publication = (storage = createStorage({ name: crypto.randomUUID() })) =>
+          createRecords({ storage, identity, verify: protocol.verify });
+        const read = async (records, value) => {
+          globalThis.fetch = async () => Response.json(value);
+          return records.resolveRecord({ gateways: [location.origin] });
+        };
+        const code = (promise) =>
+          promise.then(
+            (record) => record?.sequence,
+            (error) => error.code,
+          );
+        try {
+          const storage = createStorage({ name: crypto.randomUUID() });
+          const first = publication(storage);
+          await first.observeRecord(old);
+          const fallback = await read(first, unsupported);
+          const db = await storage.openDatabase();
+          const row = await new Promise((resolve, reject) => {
+            const request = db
+              .transaction('names')
+              .objectStore('names')
+              .get(storage.recordKey(identity.key, identity.salt));
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          }).finally(() => db.close());
+          // A legacy tab verifies the row as a single pointer before replacing
+          // it. It must not mistake the fallback for the highest signed value.
+          const legacy = await code(Promise.resolve().then(() => first.verifyRecord(row)));
+          const versions = [
+            fallback?.sequence,
+            (await read(first, middle))?.sequence,
+            (await first.cachedRecord()).sequence,
+            // A second signed value at the unsupported version now proves
+            // a conflict, even across separate lookups.
+            await code(read(first, pointer)),
+            await code(first.observeRecord(pointer)),
+            await code(first.cachedRecord()),
+            (await read(first, next))?.sequence,
+          ];
+          const second = publication();
+          await second.observeRecord(pointer);
+          const disputed = [
+            await code(read(second, unsupported)),
+            await code(second.cachedRecord()),
+            await code(read(second, later)),
+            await code(second.cachedRecord()),
+            (await read(second, next))?.sequence,
+          ];
+          const retry = publication();
+          await retry.observeRecord(old);
+          const held = publication(),
+            reversed = publication();
+          await held.observeRecord(pointer);
+          await reversed.observeRecord(pointer);
+          const duringQuota = [],
+            higherFirst = [];
+          const put = IDBObjectStore.prototype.put;
+          const recovered = [];
+          try {
+            IDBObjectStore.prototype.put = function (...args) {
+              if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
+              return put.apply(this, args);
+            };
+            recovered.push(await code(read(retry, unsupported)), await code(read(retry, middle)));
+            // A higher unsupported signature does not settle a fork at
+            // the last readable version, even if neither write succeeds.
+            duringQuota.push(
+              await code(read(held, unsupported)),
+              await code(held.cachedRecord()),
+              await new Promise((resolve, reject) => {
+                const stop = held.watchRecord((state) => {
+                  stop();
+                  resolve(state.blocked);
+                }, reject);
+              }),
+              await code(read(held, later)),
+            );
+            higherFirst.push(
+              await code(read(reversed, later)),
+              await code(read(reversed, unsupported)),
+              await code(reversed.cachedRecord()),
+            );
+          } finally {
+            IDBObjectStore.prototype.put = put;
+          }
+          recovered.push(
+            await code(retry.cachedRecord()),
+            await code(read(retry, pointer)),
+            await code(retry.cachedRecord()),
+            await code(read(retry, next)),
+          );
+          duringQuota.push(
+            await code(read(held, old)),
+            await code(held.cachedRecord()),
+            await code(read(held, next)),
+          );
+          higherFirst.push(
+            await code(read(reversed, old)),
+            await code(reversed.cachedRecord()),
+            await code(read(reversed, next)),
+          );
+          return { legacy, versions, disputed, recovered, duringQuota, higherFirst };
+        } finally {
+          globalThis.fetch = original;
+        }
+      },
+      {
+        identity,
+        old: signedRecord('ab'.repeat(20), '7'),
+        middle: signedRecord('cd'.repeat(20), '8'),
+        pointer: signedRecord('ef'.repeat(20), '9'),
+        unsupported: signedRecord('', '9'),
+        later: signedRecord('', '10'),
+        next: signedRecord('01'.repeat(20), '11'),
+      },
+    );
+    const conflict = 'PUBLICATION_CONFLICT';
+    expect(result).toEqual({
+      legacy: 'INVALID_PUBLICATION',
+      versions: ['7', '7', '7', conflict, conflict, conflict, '11'],
+      disputed: [conflict, conflict, conflict, conflict, '11'],
+      recovered: ['7', '7', '7', conflict, conflict, '11'],
+      duringQuota: [conflict, conflict, true, conflict, conflict, conflict, '11'],
+      higherFirst: ['9', conflict, conflict, conflict, conflict, '11'],
+    });
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client watchers already reading a disputed pointer are notified when storage is full', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const error = await page.evaluate(
+      async ({ identity, first, other }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const { verify } = await loadProtocol();
+        const records = createRecords({
+          identity,
+          verify,
+          storage: createStorage({ name: crypto.randomUUID() }),
+        });
+        await records.observeRecord(first);
+        const changes = [];
+        window.changes = changes;
+        await new Promise((resolve, reject) => {
+          window.unwatch = records.watchRecord((state) => {
+            changes.push([state.record?.sequence, state.blocked]);
+            resolve(true);
+          }, reject);
+        });
+        const put = IDBObjectStore.prototype.put;
+        try {
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+          return await records.observeRecord(other).then(
+            () => null,
+            (error) => error.code,
+          );
+        } finally {
+          IDBObjectStore.prototype.put = put;
+        }
+      },
+      {
+        identity,
+        first: signedRecord('ab'.repeat(20), '9'),
+        other: signedRecord('cd'.repeat(20), '9'),
+      },
+    );
+    expect(error).toBe('STORAGE_FULL');
+    await expect
+      .poll(() => page.evaluate(() => window.changes))
+      .toEqual([
+        ['9', false],
+        ['9', true],
+      ]);
+  } finally {
+    await page.evaluate(() => window.unwatch?.()).catch(() => {});
+    await server.stop();
+  }
+});
+
+test('client keeps the fork of the committed record while higher writes fail', async ({ page }) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const results = await page.evaluate(
+      async ({ identity, a, b, c, d }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const { verify } = await loadProtocol();
+        const code = (promise) =>
+          promise.then(
+            (r) => r?.sequence,
+            (error) => error.code,
+          );
+        const put = IDBObjectStore.prototype.put,
+          rows = [];
+        for (const order of [
+          [c, b],
+          [b, c],
+          [b, c, d],
+          [c, d, b],
+        ]) {
+          const records = createRecords({
+            identity,
+            verify,
+            storage: createStorage({ name: crypto.randomUUID() }),
+          });
+          await records.observeRecord(a);
+          try {
+            IDBObjectStore.prototype.put = function (...args) {
+              if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
+              return put.apply(this, args);
+            };
+            const errors = [];
+            for (const record of order) errors.push(await code(records.observeRecord(record)));
+            rows.push([
+              errors.every((error) => error === 'STORAGE_FULL'),
+              await code(records.cachedRecord()),
+            ]);
+          } finally {
+            IDBObjectStore.prototype.put = put;
+          }
+          await records.flushObservation();
+          rows.at(-1).push(await code(records.cachedRecord()));
+        }
+        return rows;
+      },
+      {
+        identity,
+        a: signedRecord('01'.repeat(20), '7'),
+        b: signedRecord('02'.repeat(20), '7'),
+        c: signedRecord('03'.repeat(20), '9'),
+        d: signedRecord('04'.repeat(20), '9'),
+      },
+    );
+    const conflict = 'PUBLICATION_CONFLICT';
+    expect(results).toEqual([
+      [true, conflict, '9'],
+      [true, conflict, '9'],
+      [true, conflict, conflict],
+      [true, conflict, conflict],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client records retain a mixed signed conflict in either stream order', async ({ page }) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const results = await page.evaluate(
+      async ({ identity, old, readable, unsupported, next }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const original = globalThis.fetch;
+        const frame = (type, value) =>
+          'event: ' + type + '\ndata: ' + JSON.stringify(value) + '\n\n';
+        const code = (promise) =>
+          promise.then(
+            (record) => record?.sequence ?? null,
+            (error) => error.code,
+          );
+        const results = [];
+        try {
+          for (const initial of [null, old]) {
+            for (const [one, two] of [
+              [readable, unsupported],
+              [unsupported, readable],
+            ]) {
+              const name = crypto.randomUUID();
+              const open = () =>
+                createRecords({
+                  storage: createStorage({ name }),
+                  identity,
+                  verify: protocol.verify,
+                });
+              const records = open();
+              if (initial) await records.observeRecord(initial);
+              globalThis.fetch = async () =>
+                new Response(frame('record', one) + frame('done', { record: two, error: null }), {
+                  headers: { 'Content-Type': 'text/event-stream' },
+                });
+              const result = await code(records.resolveRecord({ gateways: [location.origin] }));
+              const restored = open();
+              const cached = await code(restored.cachedRecord());
+              globalThis.fetch = async () => new Response(null, { status: 404 });
+              const offline = await code(restored.resolveRecord({ gateways: [location.origin] }));
+              const later = await code(restored.observeRecord(next));
+              // A tab from before mixed forks verified every conflictProof
+              // element as a pointer. A newer edition must be readable there.
+              const storage = createStorage({ name });
+              const db = await storage.openDatabase();
+              const row = await new Promise((resolve, reject) => {
+                const request = db
+                  .transaction('names')
+                  .objectStore('names')
+                  .get(storage.recordKey(identity.key, identity.salt));
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+              }).finally(() => db.close());
+              const compatible = await code(
+                Promise.resolve().then(() => {
+                  for (const branch of row.conflictProof ?? []) restored.verifyRecord(branch);
+                  // The old reader must still reject rollbacks. The new
+                  // reader retains the signed pair without exposing a non-pointer.
+                  if (row.previousMixedProof?.length !== 2 || restored.rowState(row).proof !== null)
+                    throw Error('Missing mixed evidence');
+                  return restored.verifyRecord(row);
+                }),
+              );
+              results.push([result, cached, offline, later, compatible]);
+            }
+          }
+          return results;
+        } finally {
+          globalThis.fetch = original;
+        }
+      },
+      {
+        identity,
+        old: signedRecord('ab'.repeat(20), '7'),
+        readable: signedRecord('ef'.repeat(20), '9'),
+        unsupported: signedRecord('', '9'),
+        next: signedRecord('12'.repeat(20), '10'),
+      },
+    );
+    const conflict = 'PUBLICATION_CONFLICT';
+    expect(results).toEqual(Array(4).fill([conflict, conflict, conflict, '10', '10']));
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client publication needs a matching acknowledgement for a configured target', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const states = await page.evaluate(
+      async ({ identity, record }) => {
+        const { createPublisher, createStorage, loadProtocol, createRecords } =
+          await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const target = protocol.call({ op: 'identity', ...identity }).target;
+        const fetchOriginal = globalThis.fetch,
+          clock = Date.now;
+        const states = [];
+        try {
+          Date.now = () => Number(record.sequence);
+          for (const [configured, reply, count = 1] of [
+            [false, undefined],
+            [false, ''],
+            [true, undefined],
+            [true, 'ff'.repeat(20)],
+            [true, target, 0x100000000],
+            [true, target],
+            [true, target, 0xffffffff],
+          ]) {
+            const storage = createStorage({ name: 'ack-' + crypto.randomUUID() });
+            const records = createRecords({ storage, identity, verify: protocol.verify });
+            records.resolveRecord = async () => null;
+            const { PublicationJob } = createPublisher({
+              storage,
+              identity,
+              verify: protocol.verify,
+              records,
+            });
+            const job = new PublicationJob({
+              publicKey: identity.key,
+              verify: protocol.verify,
+              sign: () => record,
+              io: { async call() {} },
+              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+            });
+            if (configured) job.target = target;
+            globalThis.fetch = async () =>
+              new Response(JSON.stringify({ acknowledged_nodes: count, target: reply }));
+            try {
+              const status = await job.start({ infoHash: record.infoHash, parts: [] });
+              states.push([status.state, status.error?.code ?? null]);
+            } finally {
+              await job.stop();
+            }
+          }
+          return states;
+        } finally {
+          Date.now = clock;
+          globalThis.fetch = fetchOriginal;
+        }
+      },
+      { identity, record: signedRecord('ab'.repeat(20), String(now)) },
+    );
+    expect(states).toEqual([
+      ...Array(5).fill(['unconfirmed', 'INVALID_PUBLICATION']),
+      ['seeding', null],
+      ['seeding', null],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('a stopped client publication retains only its confirmed catalog and sequence', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const results = await page.evaluate(
+      async ({ identity, record }) => {
+        const { createPublisher, createStorage, loadProtocol, createRecords } =
+          await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const fetchOriginal = globalThis.fetch,
+          clock = Date.now;
+        let puts = 0,
+          signs = 0;
+        const results = [];
+        try {
+          Date.now = () => Number(record.sequence);
+          for (const stopDuringSigning of [false, true]) {
+            const storage = createStorage({ name: 'stop-' + crypto.randomUUID() });
+            const records = createRecords({ storage, identity, verify: protocol.verify });
+            records.resolveRecord = async () => null;
+            const { PublicationJob } = createPublisher({
+              storage,
+              identity,
+              verify: protocol.verify,
+              records,
+            });
+            const job = new PublicationJob({
+              publicKey: identity.key,
+              verify: protocol.verify,
+              sign() {
+                signs++;
+                if (stopDuringSigning) void job.stop();
+                return record;
+              },
+              io: { async call() {} },
+              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+            });
+            job.target = protocol.call({ op: 'identity', ...identity }).target;
+            globalThis.fetch = async () => {
+              puts++;
+              return Response.json({ target: job.target, acknowledged_nodes: 1 });
+            };
+            const start = async (infoHash: string) =>
+              job
+                .start({ infoHash, parts: [] })
+                .catch((error: Error & { code: string }) => ({ state: error.code }));
+            const first = await start(record.infoHash);
+            await job.stop();
+            const stopped = job.current();
+            await start('cd'.repeat(20));
+            results.push({ first: first.state, stopped, current: job.current() });
+          }
+        } finally {
+          Date.now = clock;
+          globalThis.fetch = fetchOriginal;
+        }
+        return { puts, signs, results };
+      },
+      { identity, record: signedRecord('ab'.repeat(20), String(now)) },
+    );
+    expect(results.puts).toBe(1);
+    expect(results.signs).toBe(2);
+    const [published, canceled] = results.results;
+    expect(published.first).toBe('seeding');
+    expect(published.stopped).toMatchObject({
+      state: 'stopped',
+      sequence: String(now),
+      catalogMagnet: 'magnet:?xt=urn:btih:' + 'ab'.repeat(20),
+    });
+    expect(canceled.first).toBe('CANCELLED');
+    expect(canceled.stopped).not.toHaveProperty('sequence');
+    expect(canceled.stopped).not.toHaveProperty('catalogMagnet');
+    for (const row of results.results) expect(row.current).toEqual(row.stopped);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client discovery reports one final status after a gateway error or a signed fork', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const results = await page.evaluate(
+      async ({ identity, a, b, unsupported, older }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const original = globalThis.fetch;
+        const records = createRecords({
+          storage: createStorage({ name: crypto.randomUUID() }),
+          identity,
+          verify: protocol.verify,
+        });
+        const run = async () => {
+          const terminal = [];
+          const result = await records
+            .resolveRecord(
+              { gateways: [location.origin] },
+              {
+                onStatus: ({ state }) => {
+                  if (state !== 'checking') terminal.push(state);
+                },
+              },
+            )
+            .then(
+              (record) => record?.sequence ?? null,
+              (error) => error.code,
+            );
+          return [result, terminal];
+        };
+        try {
+          globalThis.fetch = async () => new Response(null, { status: 409 });
+          const empty = await run();
+          globalThis.fetch = async () => Response.json(unsupported);
+          const incompatible = await run();
+          const rollback = await records.observeRecord(older).then(
+            (v) => v.sequence,
+            (e) => e.code,
+          );
+          await records.observeRecord(a);
+          const fallback = await run();
+          globalThis.fetch = async () => new Response(null, { status: 409 });
+          const cached = await run();
+          globalThis.fetch = async () => new Response(JSON.stringify(b));
+          return [empty, incompatible, rollback, fallback, cached, await run()];
+        } finally {
+          globalThis.fetch = original;
+        }
+      },
+      {
+        identity,
+        unsupported: signedRecord('', '9'),
+        older: signedRecord('bb'.repeat(20), '8'),
+        a: signedRecord('ab'.repeat(20), '9007199254740993'),
+        b: signedRecord('cd'.repeat(20), '9007199254740993'),
+      },
+    );
+    expect(results).toEqual([
+      ['GATEWAY_CONFLICT', ['unavailable']],
+      ['INVALID_PUBLICATION', ['unavailable']],
+      'PUBLICATION_CONFLICT',
+      ['9007199254740993', ['unavailable']],
+      ['9007199254740993', ['unavailable']],
+      ['PUBLICATION_CONFLICT', ['conflict']],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client discovery can read an undisputed edition after the lookup times out', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const results = await page.evaluate(
+      async ({ identity, record }) => {
+        const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
+        const protocol = await loadProtocol();
+        const original = globalThis.fetch;
+        const lookup = async (mode: string) => {
+          const records = createRecords({
+            storage: createStorage({ name: crypto.randomUUID() }),
+            identity,
+            verify: protocol.verify,
+          });
+          if (['cache', 'cancel', 'publish'].includes(mode)) await records.observeRecord(record);
+          const caller = new AbortController();
+          if (mode === 'cancel before lookup') caller.abort(false);
+          const seen: string[] = [],
+            states: string[] = [];
+          globalThis.fetch = async (url, options) => {
+            if (String(url).includes('/fast/'))
+              return mode === 'missing'
+                ? new Response(null, { status: 404 })
+                : Response.json(record);
+            if (mode === 'cancel on delivery') await records.observeRecord(record);
+            if (mode === 'cancel')
+              caller.abort(Object.assign(Error('Cancelled'), { code: 'CANCELLED' }));
+            const signal = options!.signal!;
+            return new Promise<Response>((_, reject) => {
+              if (signal.aborted) reject(signal.reason);
+              else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+          };
+          const source = location.origin;
+          const gateways =
+            mode === 'other gateway' || mode === 'missing'
+              ? [source + '/fast', source + '/slow']
+              : [source];
+          const result = await records
+            .resolveRecord(
+              { gateways },
+              {
+                signal: mode.startsWith('cancel') ? caller.signal : undefined,
+                timeout: 250,
+                publishing: mode === 'publish',
+                onRecord: (r) => {
+                  seen.push(r.sequence);
+                  if (mode === 'cancel on delivery') caller.abort(null);
+                },
+                onStatus: ({ state, error }) => {
+                  if (mode === 'cancel at start') {
+                    if (state === 'checking') caller.abort(false);
+                    else states.push(error?.code);
+                  } else if (state !== 'checking') states.push(state);
+                },
+              },
+            )
+            .then(
+              (r) => r?.sequence,
+              (e) => e.code ?? e,
+            );
+          return [result, seen, states];
+        };
+        try {
+          return [
+            await lookup('cache'),
+            await lookup('other gateway'),
+            await lookup('empty'),
+            await lookup('missing'),
+            await lookup('cancel before lookup'),
+            await lookup('cancel at start'),
+            await lookup('cancel'),
+            await lookup('cancel on delivery'),
+            await lookup('publish'),
+          ];
+        } finally {
+          globalThis.fetch = original;
+        }
+      },
+      { identity, record: signedRecord('ac'.repeat(20), '8') },
+    );
+    expect(results).toEqual([
+      ['8', ['8'], ['unavailable']],
+      ['8', ['8'], ['unavailable']],
+      ['PUBLICATION_UNAVAILABLE', [], ['unavailable']],
+      ['PUBLICATION_UNAVAILABLE', [], ['unavailable']],
+      [false, [], []],
+      ['CANCELLED', [], ['CANCELLED']],
+      ['CANCELLED', ['8'], ['unavailable']],
+      ['CANCELLED', ['8'], ['unavailable']],
+      ['PUBLICATION_UNAVAILABLE', ['8'], ['unavailable']],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
 test('client discovery distinguishes early SSE from completion and reserves concurrent sequences', async ({
   page,
 }) => {
@@ -125,7 +799,7 @@ test('client discovery distinguishes early SSE from completion and reserves conc
       d = signedRecord('01'.repeat(20), '9007199254740996'),
       e = signedRecord('02'.repeat(20), '9007199254740997');
     await page.evaluate(
-      async ({ identity, a, b, c, d, e }) => {
+      async ({ identity, a, b, c, d, e, otherSalt, ceiling }) => {
         const { loadProtocol, createStorage } = await import('/client/worker.js'),
           { createRecords } = await import('/client/records.js'),
           { createPublisher } = await import('/client/publisher.js');
@@ -150,6 +824,24 @@ test('client discovery distinguishes early SSE from completion and reserves conc
               'event: ' + event + '\ndata: ' + JSON.stringify(value) + '\n\n',
             ),
           sources = { gateways: [location.origin], trackers: [] };
+        // A direct caller can bring a signed base without a local cache.
+        const reserveAfter = (expected) =>
+          publisher.reservePublication({
+            publicKey: identity.key,
+            infoHash: b.infoHash,
+            expected,
+            now: 0,
+            verify: protocol.verify,
+            sign: (_hash, sequence) => {
+              check(
+                sequence === b.sequence,
+                'Expected ' + b.sequence + ' after the signed base, got ' + sequence,
+              );
+              return b;
+            },
+          });
+        await reserveAfter(a);
+        await reject(reserveAfter(ceiling), 'PUBLICATION_CONFLICT');
         let finish,
           observed = [],
           settled = false,
@@ -218,6 +910,25 @@ test('client discovery distinguishes early SSE from completion and reserves conc
             }),
             'INVALID_PUBLICATION',
           );
+          // A matching pointer and sequence in another publication do not
+          // satisfy the caller's precondition. Do not spend a sequence.
+          for (const [known, expected] of [
+            [before, otherSalt],
+            [otherSalt, before],
+            [before, { ...before, signature: '00'.repeat(64) }],
+          ]) {
+            await reject(
+              publisher.reservePublication({
+                publicKey: identity.key,
+                infoHash: c.infoHash,
+                known,
+                expected,
+                verify: protocol.verify,
+                sign,
+              }),
+              'INVALID_PUBLICATION',
+            );
+          }
           const one = await publisher.reservePublication({
             publicKey: identity.key,
             infoHash: c.infoHash,
@@ -280,7 +991,16 @@ test('client discovery distinguishes early SSE from completion and reserves conc
           globalThis.fetch = fetchOriginal;
         }
       },
-      { identity, a, b, c, d, e },
+      {
+        identity,
+        a,
+        b,
+        c,
+        d,
+        e,
+        otherSalt: signedRecord(b.infoHash, b.sequence, ''),
+        ceiling: signedRecord(b.infoHash, '9223372036854775807'),
+      },
     );
   } finally {
     await server.stop();
@@ -432,6 +1152,20 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
       ),
     );
     expect(received).toEqual(bytes.slice(262140, 262169));
+    const prefetched = await page.evaluate(async () => {
+      const file = window.files[0];
+      await window.reader.call('prefetch', {
+        id: window.snapshot.id,
+        file: file.id,
+        ranges: [{ offset: file.size - 1, length: 1 }],
+      });
+      const entry = [...window.reader.host.sessions.values()]
+        .flatMap((t) => [...t.entries.values()])
+        .find((e) => e.infoHash === file.infoHash);
+      await entry.prefetchTask;
+      return entry.torrent.bitfield.get(entry.pieces - 1);
+    });
+    expect(prefetched).toBe(true);
     const all = await page.evaluate(async () =>
       Array.from(
         await window.reader.call('read', {
@@ -506,6 +1240,191 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
   }
 });
 
+test('client publication stops before signing over a fork of its unconfirmed reservation', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const old = signedRecord('ab'.repeat(20), '7'),
+      reserved = signedRecord('cd'.repeat(20), '8'),
+      remote = signedRecord('ef'.repeat(20), '8');
+    const result = await page.evaluate(
+      async ({ identity, old, reserved, remote }) => {
+        const { createStorage, loadProtocol, createRecords, createPublisher } =
+          await import('/client/worker.js');
+        const { verify } = await loadProtocol(),
+          storage = createStorage({ name: 'reservation-' + crypto.randomUUID() }),
+          records = createRecords({ storage, identity, verify }),
+          publisher = createPublisher({ storage, identity, verify, records });
+        await records.observeRecord(old);
+        await publisher.reservePublication({
+          publicKey: identity.key,
+          infoHash: reserved.infoHash,
+          known: old,
+          now: 0,
+          verify,
+          sign: () => reserved,
+        });
+        const calls = [];
+        const job = new publisher.PublicationJob({
+          publicKey: identity.key,
+          verify,
+          io: { async call() {} },
+          sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+          sign() {
+            calls.push('sign');
+            throw Error('Unexpected signature');
+          },
+        });
+        const original = globalThis.fetch;
+        try {
+          globalThis.fetch = async (_url, options) => {
+            calls.push(options.method ?? 'GET');
+            return Response.json(remote);
+          };
+          await job.start({ parts: [], infoHash: old.infoHash });
+          return ['accepted', calls];
+        } catch (error) {
+          return [error.code, calls];
+        } finally {
+          globalThis.fetch = original;
+          await job.stop();
+        }
+      },
+      { identity, old, reserved, remote },
+    );
+    expect(result).toEqual(['PUBLICATION_CONFLICT', ['GET']]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('client announcement compares a streamed fork with the signed reservation before sending', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const hash = 'ab'.repeat(20);
+    const results = await page.evaluate(
+      async ({ identity, hash, old, reserved, pairs }) => {
+        const { createStorage, loadProtocol, createRecords, createPublisher } =
+          await import('/client/worker.js');
+        const protocol = await loadProtocol(),
+          original = globalThis.fetch;
+        const results = [];
+        try {
+          for (const [a, b, withCache, full] of pairs) {
+            const storage = createStorage({ name: crypto.randomUUID() }),
+              records = createRecords({ storage, identity, verify: protocol.verify });
+            if (withCache) await records.observeRecord(old);
+            const publisher = createPublisher({
+              storage,
+              identity,
+              verify: protocol.verify,
+              records,
+            });
+            const job = new publisher.PublicationJob({
+              publicKey: identity.key,
+              verify: protocol.verify,
+              io: { async call() {} },
+              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+            });
+            job.record = await publisher.reservePublication({
+              publicKey: identity.key,
+              infoHash: hash,
+              known: old,
+              verify: protocol.verify,
+              now: 9,
+              sign: () => reserved,
+            });
+            job.target = protocol.call({ op: 'identity', ...identity }).target;
+            let puts = 0,
+              writes = 0;
+            const put = IDBObjectStore.prototype.put;
+            if (full)
+              IDBObjectStore.prototype.put = function (...args) {
+                if (this.name === 'names' && ++writes === 2)
+                  throw new DOMException('No space', 'QuotaExceededError');
+                return put.apply(this, args);
+              };
+            globalThis.fetch = async (_, init) => {
+              if (init?.method === 'PUT') {
+                puts++;
+                return Response.json({ target: job.target, acknowledged_nodes: 1 });
+              }
+              return new Response(
+                'event: record\ndata: ' +
+                  JSON.stringify(a) +
+                  '\n\nevent: done\ndata: ' +
+                  JSON.stringify({ record: b, error: null }) +
+                  '\n\n',
+                { headers: { 'Content-Type': 'text/event-stream' } },
+              );
+            };
+            try {
+              const status = await job.announce();
+              results.push([status.error?.code, puts]);
+              if (full) {
+                // Both branches must survive a failed write. A subsequent
+                // empty GET cannot settle the dispute at the reserved sequence.
+                IDBObjectStore.prototype.put = put;
+                const request = globalThis.fetch;
+                globalThis.fetch = async (url, options) =>
+                  options?.method === 'PUT'
+                    ? request(url, options)
+                    : new Response(null, { status: 404 });
+                const retry = await job.announce();
+                results.push([retry.error?.code, puts]);
+              }
+            } finally {
+              IDBObjectStore.prototype.put = put;
+              await job.stop();
+            }
+          }
+        } finally {
+          globalThis.fetch = original;
+        }
+        return results;
+      },
+      {
+        identity,
+        hash,
+        old: signedRecord(hash, '7'),
+        reserved: signedRecord(hash, '9'),
+        pairs: [
+          ...['8', '9', '10'].map((seq) => [
+            signedRecord(hash, seq),
+            signedRecord('cd'.repeat(20), seq),
+            true,
+          ]),
+          [signedRecord(hash, '8'), signedRecord('', '8'), false],
+          [signedRecord('', '8'), signedRecord(hash, '8'), false],
+          [signedRecord(hash, '8'), signedRecord('', '8'), false, true],
+          [signedRecord('', '8'), signedRecord(hash, '8'), false, true],
+          [signedRecord(hash, '9'), signedRecord('', '9'), true, true],
+        ],
+      },
+    );
+    expect(results).toEqual([
+      [undefined, 1],
+      ['PUBLICATION_CONFLICT', 0],
+      ['PUBLICATION_CONFLICT', 0],
+      [undefined, 1],
+      [undefined, 1],
+      ['STORAGE_FULL', 0],
+      [undefined, 1],
+      ['STORAGE_FULL', 0],
+      [undefined, 1],
+      ['STORAGE_FULL', 0],
+      ['PUBLICATION_CONFLICT', 0],
+    ]);
+  } finally {
+    await server.stop();
+  }
+});
+
 test('client tabs share exact sequence reservations and durable fork evidence', async ({
   page,
 }) => {
@@ -545,7 +1464,8 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
         { namespace, identity },
       );
     }
-    await page.evaluate((a) => window.shared.records.observeRecord(a), a);
+    const observe = (record) =>
+      page.evaluate((value) => window.shared.records.observeRecord(value), record);
     const reserve = (tab) =>
       tab.evaluate(
         async ({ identity, hash, a, b, c }) => {
@@ -563,8 +1483,109 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
         },
         { identity, hash, a, b, c },
       );
+    const announce = (
+      response: number | ReturnType<typeof signedRecord> | 'interrupted',
+      reconcile = true,
+      current = a,
+      full = false,
+    ) =>
+      page.evaluate(
+        async ({ identity, a, response, reconcile, full }) => {
+          const { publisher, protocol, records } = window.shared;
+          const job = new publisher.PublicationJob({
+            publicKey: identity.key,
+            verify: protocol.verify,
+            io: { async call() {} },
+            sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+          });
+          job.record = a;
+          job.target = protocol.call({ op: 'identity', ...identity }).target;
+          const original = globalThis.fetch,
+            put = IDBObjectStore.prototype.put;
+          if (full)
+            IDBObjectStore.prototype.put = function (...args) {
+              if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
+              return put.apply(this, args);
+            };
+          let puts = 0;
+          globalThis.fetch = async (_, init) => {
+            if (init?.method !== 'PUT') {
+              if (response === 'interrupted')
+                return new Response('event: record\ndata: ' + JSON.stringify(a) + '\n\n', {
+                  headers: { 'Content-Type': 'text/event-stream' },
+                });
+              return typeof response === 'number'
+                ? new Response(null, { status: response })
+                : Response.json(response);
+            }
+            puts++;
+            return Response.json({ target: job.target, acknowledged_nodes: 1 });
+          };
+          try {
+            const status = await job.announce(undefined, reconcile);
+            return [status.error?.code, puts, (await records.cachedRecord()).sequence];
+          } finally {
+            globalThis.fetch = original;
+            IDBObjectStore.prototype.put = put;
+            await job.stop();
+          }
+        },
+        { identity, a: current, response, reconcile, full },
+      );
+    const old = signedRecord(hash, '7'),
+      higher = signedRecord(hash, '9'),
+      unsupported = signedRecord('', '10');
+    await observe(old);
+    // A cached record and an early signed frame can both be read. A
+    // publisher waits for at least one completed lookup before resending.
+    expect([
+      await announce(503, true, old),
+      await announce('interrupted', true, old),
+      await announce(404, true, old),
+    ]).toEqual([
+      ['PUBLICATION_UNAVAILABLE', 0, old.sequence],
+      ['PUBLICATION_UNAVAILABLE', 0, old.sequence],
+      [undefined, 1, old.sequence],
+    ]);
+    expect(await announce(higher, true, old, true)).toEqual(['STORAGE_FULL', 0, old.sequence]);
+    expect(await announce(404, false, old, true)).toEqual(['STORAGE_FULL', 0, old.sequence]);
+    // Space comes back before the next retry. A missing record on the
+    // gateway does not undo the authenticated observation.
+    expect(await announce(404, true, old)).toEqual(['PUBLICATION_CONFLICT', 0, higher.sequence]);
+    expect(await announce({ ...unsupported, signature: '00'.repeat(64) }, true, higher)).toEqual([
+      undefined,
+      1,
+      higher.sequence,
+    ]);
+    // A valid mutable value need not be a usable torrent pointer.
+    expect(await announce(unsupported, true, higher)).toEqual([
+      'PUBLICATION_CONFLICT',
+      0,
+      higher.sequence,
+    ]);
+    expect(await announce(404, true, higher)).toEqual(['PUBLICATION_CONFLICT', 0, higher.sequence]);
+    expect(await announce(404, false, higher)).toEqual([
+      'PUBLICATION_CONFLICT',
+      0,
+      higher.sequence,
+    ]);
+    await observe(a);
+    // A gateway report interrupts publishing without invalidating the cached signature.
+    expect(await announce(409)).toEqual(['GATEWAY_CONFLICT', 0, a.sequence]);
     const reserved = await Promise.all([reserve(page), reserve(other)]);
     expect(reserved.sort()).toEqual([b.sequence, c.sequence]);
+    // The later signatures have no ACK. A reader still sees A, but the
+    // publisher in the first tab must not send A, even without reconciliation.
+    for (const reconcile of [true, false])
+      expect(await announce(404, reconcile)).toEqual(['PUBLICATION_CONFLICT', 0, a.sequence]);
+    // A signed, unsupported value between the last readable edition and
+    // the newer reservation must not prevent a clean retry of that reservation.
+    expect(await announce(signedRecord('', b.sequence), true, a)).toEqual([
+      'PUBLICATION_CONFLICT',
+      0,
+      a.sequence,
+    ]);
+    expect(await announce(404, true, c)).toEqual([undefined, 1, c.sequence]);
     await page.evaluate((c) => window.shared.records.observeRecord(c), c);
     await expect
       .poll(() =>
@@ -609,6 +1630,71 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
       [page, other].map((tab) => tab.evaluate(() => window.shared?.stop()).catch(() => {})),
     );
     await other.close();
+    await server.stop();
+  }
+});
+
+test('client retains a verified response queued when its subscriber stops', async ({ page }) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    const result = await page.evaluate(
+      async ({ identity, a, b }) => {
+        const { loadProtocol, createStorage } = await import('/client/worker.js');
+        const { createRecords } = await import('/client/records.js');
+        const protocol = await loadProtocol(),
+          storage = createStorage({
+            name: 'cancel-' + crypto.randomUUID(),
+            legacySalt: identity.salt,
+          });
+        const open = storage.openDatabase.bind(storage);
+        const higher = Promise.withResolvers<void>();
+        let calls = 0,
+          verified = false;
+        storage.openDatabase = async () => {
+          if (++calls === 2) await higher.promise;
+          return open();
+        };
+        const verify = (...args: any[]) => {
+          const ok = protocol.verify(...args);
+          if (ok && new TextDecoder().decode(args[1]).includes('3:seqi9e')) {
+            verified = true;
+            higher.resolve();
+          }
+          return ok;
+        };
+        const records = createRecords({ storage, identity, verify }),
+          controller = new AbortController(),
+          seen: string[] = [];
+        window.fetch = async (url: any) => Response.json(String(url).includes('/a/') ? a : b);
+        const error = await records
+          .resolveRecord(
+            { gateways: [location.origin + '/a', location.origin + '/b'] },
+            {
+              signal: controller.signal,
+              onRecord: (record: any) => {
+                seen.push(record.sequence);
+                controller.abort(Error('Subscriber stopped'));
+              },
+            },
+          )
+          .then(
+            () => null,
+            (e: any) => e.message,
+          );
+        const cached = await records.cachedRecord();
+
+        return { verified, seen, sequence: cached.sequence, error };
+      },
+      { identity, a: signedRecord('ab'.repeat(20), '7'), b: signedRecord('cd'.repeat(20), '9') },
+    );
+    expect(result).toEqual({
+      verified: true,
+      seen: ['7'],
+      sequence: '9',
+      error: 'Subscriber stopped',
+    });
+  } finally {
     await server.stop();
   }
 });

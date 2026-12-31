@@ -189,6 +189,10 @@ async function privateMetadata() {
     }, 'private magnet metadata rejected');
     assert.equal(rejected.verified, 0);
     assert.equal(rejected.active, false);
+    const exported = await fetch(app.url + '/api/torrent?id=' + ref.id, {
+      headers: { Cookie: app.cookie },
+    });
+    assert.equal(exported.status, 400);
     await assert.rejects(() => app.command({ type: 'resume', id: ref.id }), /Private/);
     assert.equal((await app.api()).transfers[0].verified, 0);
     pass('private metadata blocked before payload; Resume cannot bypass validation');

@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// How much of a validated publication the host needs at this step.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobView {
+    #[default]
+    Full,
+    Identity,
+    Check,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -93,6 +103,7 @@ impl State {
             job.retry_at = 0;
         }
         publishing::recover(&mut self.library, now)?;
+        self.retain_pending_assets();
         creation::recover(&mut self.creation)?;
         Ok(())
     }
@@ -101,37 +112,145 @@ impl State {
     }
 
     pub fn view(&self) -> Value {
-        json!({"publishing":publishing::summary(&self.library,String::new()),"organization":self.organization.view(String::new()),"image_preferences":self.image_preferences,"publisher_names":self.publisher_names.effective(),"settings":self.settings,"cleanup":self.retention.jobs.values().collect::<Vec<_>>()})
+        self.view_and_publications().0
     }
-    pub fn job(&self, id: &str, operation: u64, remote: Option<Value>) -> Result<Value> {
+
+    /// Keep the local catalog and ownership data omitted from the serialized summary.
+    pub fn view_and_publications(&self) -> (Value, publishing::View) {
+        let publications = publishing::summary(&self.library, String::new());
+        let view = json!({
+            "publishing": publications,
+            "organization": self.organization.view(String::new()),
+            "image_preferences": self.image_preferences,
+            "publisher_names": self.publisher_names.effective(),
+            "settings": self.settings,
+            "cleanup": self.retention.jobs.values().collect::<Vec<_>>(),
+        });
+        (view, publications)
+    }
+
+    fn publication(
+        &self,
+        id: &str,
+        operation: u64,
+    ) -> Result<(&publishing::Owned, &publishing::Pending)> {
         let f = self.library.posts.get(id).context("Own post not found")?;
         let p = f
             .pending
             .as_ref()
             .filter(|p| p.id == operation)
             .context("Publication canceled or replaced")?;
+        Ok((f, p))
+    }
+    pub fn check_send(
+        &self,
+        id: &str,
+        operation: Option<u64>,
+        record: &Value,
+        manager: &feedtorrent_posts::PostManager,
+    ) -> Result<Value> {
+        let post = self.library.posts.get(id).context("Own post not found")?;
+        if !post.active || post.pending.as_ref().map(|p| p.id) != operation {
+            bail!("Publication canceled or replaced");
+        }
+        let signed = match &post.pending {
+            Some(pending) => pending.signed.as_ref(),
+            None => post
+                .record
+                .as_ref()
+                .filter(|r| post.published_sequence == Some(r.sequence)),
+        }
+        // The verification checkpoint and the author can contain distinct
+        // signed records at the same sequence. Only resend this exact edition.
+        .filter(|r| public_record(r) == *record)
+        .context("Publication changed")?;
+        let key = feedtorrent_bep::bep46::parse_magnet(&post.magnet)?;
+        let other = publishing::competing_revision(manager, &signed.verify(&key)?)?;
+        Ok(other.as_ref().map(public_record).unwrap_or(Value::Null))
+    }
+    pub fn check_prepared(
+        &self,
+        id: &str,
+        operation: u64,
+        remote: Option<Value>,
+        record: Value,
+    ) -> Result<()> {
+        let (f, p) = self.publication(id, operation)?;
+        let latest = remote.map(parse_record).transpose()?;
+        publishing::check_prepared(f, p, latest.as_ref(), &parse_record(record)?)
+    }
+    pub fn job(&self, id: &str, operation: u64, remote: Option<Value>) -> Result<Value> {
+        self.job_view(id, operation, remote, JobView::Full)
+    }
+
+    pub fn job_view(
+        &self,
+        id: &str,
+        operation: u64,
+        remote: Option<Value>,
+        view: JobView,
+    ) -> Result<Value> {
+        let (f, p) = self.publication(id, operation)?;
         let remote = remote.map(parse_record).transpose()?;
-        let known = publishing::preflight(f, p, remote.as_ref())?;
+        let publishing::Preflight { known, observation } =
+            publishing::preflight(f, p, remote.as_ref())?;
+        let key = feedtorrent_bep::bep46::parse_magnet(&f.magnet)?;
         let previous_root = known
             .as_ref()
             .map(|r| {
-                feedtorrent_bep::bep46::TorrentPointer::from_record(
-                    &feedtorrent_bep::bep46::parse_magnet(&f.magnet)?,
-                    r.clone(),
-                )
-                .map(|p| feedtorrent_posts::hex(&p.infohash()))
+                feedtorrent_bep::bep46::TorrentPointer::from_record(&key, r.clone())
+                    .map(|p| feedtorrent_posts::hex(&p.infohash()))
             })
             .transpose()?;
-        let mut job = json!({"id":id,"operation":operation.to_string(),"magnet":f.magnet,"draft":p.draft,"time":p.prepared_at,"previous_refs":f.pages,"previous_root":previous_root,"pages":p.pages,"signed":p.signed.as_ref().map(public_record),"recovery_assets":self.recovery_assets.get(&operation)});
-        if p.signed.is_none() {
-            job["sequence"] = json!(publishing::next_sequence(
+        // A smaller reply must still reject an invalid previous catalog
+        // or an exhausted sequence before the host starts the next step.
+        let sequence = if p.signed.is_none() {
+            Some(publishing::next_sequence(
                 known.as_ref().map(|r| r.sequence()),
-                remote.as_ref().map(|r| r.sequence)
-            )?
-            .to_string());
+                remote.as_ref().map(|r| r.sequence),
+            )?)
+        } else {
+            None
+        };
+        if matches!(view, JobView::Check) {
+            return Ok(Value::Null);
+        }
+        let mut job = json!({
+            "magnet": f.magnet,
+            "signed": p.signed.as_ref().map(public_record),
+        });
+        if matches!(view, JobView::Identity) {
+            return Ok(job);
+        }
+        job["id"] = id.into();
+        job["operation"] = operation.to_string().into();
+        job["draft"] = json!(p.draft);
+        job["time"] = p.prepared_at.into();
+        job["previous_refs"] = json!(f.pages);
+        job["previous_root"] = json!(previous_root);
+        job["pages"] = json!(p.pages);
+        job["recovery_assets"] = json!(self.recovery_assets.get(&operation));
+        if let Some(sequence) = sequence {
+            if let Some(record) = observation {
+                job["observation"] = public_record(record);
+            }
+            job["recheck"] = json!(publishing::needs_publication_recheck(f, &key));
+            job["sequence"] = sequence.to_string().into();
         }
         Ok(job)
     }
+    // Legacy publication packs are only used by the operation that migrated them.
+    // Cancel, removal or a reader update can end it without a Finished event.
+    fn retain_pending_assets(&mut self) {
+        self.recovery_assets.retain(|operation, _| {
+            self.library.posts.values().any(|post| {
+                post.pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == *operation)
+            })
+        });
+    }
+
     pub fn sources(&self) -> BTreeSet<String> {
         fn scan(value: &Value, found: &mut BTreeSet<String>) {
             match value {
@@ -199,6 +318,23 @@ impl State {
         transfers: &[crate::transfer::Transfer],
         now: u64,
     ) -> Result<bool> {
+        let records = transfers
+            .iter()
+            .map(|t| retention::AssetRecord {
+                id: t.id.clone(),
+                kind: t.kind.clone(),
+            })
+            .collect();
+        self.reconcile_assets(manager, records, now)
+    }
+
+    /// Reconcile without building full transfer views or enumerating their files.
+    pub fn reconcile_assets(
+        &mut self,
+        manager: &feedtorrent_posts::PostManager,
+        records: Vec<retention::AssetRecord>,
+        now: u64,
+    ) -> Result<bool> {
         let ids = self.library.posts.keys().cloned().collect::<Vec<_>>();
         let mut synchronized = false;
         for id in ids {
@@ -209,27 +345,26 @@ impl State {
                 synchronized |= crate::synchronization::observe(&mut self.library, &id, record)?;
             }
         }
+        if synchronized {
+            self.retain_pending_assets();
+        }
         self.library
             .recoveries
             .retain(|id, _| self.library.posts.contains_key(id));
         let view = publishing::view(&self.library, String::new());
+        let followed: Vec<_> = manager.subscriptions().collect();
         let inputs = crate::migration::organization_inputs(
-            &manager.views(),
+            followed.iter().copied(),
             &view,
             now.saturating_mul(1000),
         );
         self.organization.synchronize(inputs)?;
         let input = retention::ReconcileInput {
             publishing: &view,
-            followed: manager.views(),
-            records: transfers
-                .iter()
-                .map(|t| retention::AssetRecord {
-                    id: t.id.clone(),
-                    kind: t.kind.clone(),
-                })
-                .collect(),
-            stored: transfers.iter().map(|t| t.id.clone()).collect(),
+            followed,
+            records,
+            // Only native storage can contribute catalog directories outside the records.
+            stored: BTreeSet::new(),
             recovery: std::mem::take(&mut self.recovery),
             latest: Some(manager.latest_retention()),
             edges: manager.retention_edges(),
@@ -239,23 +374,17 @@ impl State {
         Ok(synchronized)
     }
     pub fn next_publication(&self, running: &BTreeSet<String>, now: u64) -> Option<String> {
-        if running.len() >= publishing::MAX_PARALLEL_PUBLICATIONS {
-            return None;
-        }
-        publishing::next_job(&self.library, running, now).or_else(|| {
-            let due = self
-                .library
-                .posts
-                .keys()
-                .filter(|id| self.renewals.get(*id).is_none_or(|t| *t <= now))
-                .cloned()
-                .collect();
-            publishing::next_renewal(&self.library, running, &due)
-        })
+        let due = |id: &str| self.renewals.get(id).is_none_or(|t| *t <= now);
+        publishing::next_publication(&self.library, running, now, Some(due))
     }
 
     pub fn transition(&self, request: Request, context: ContextData<'_>) -> Result<Transition> {
-        let mut state = self.clone();
+        self.clone().into_transition(request, context)
+    }
+
+    /// Consume an isolated candidate after the host has prepared its draft sources.
+    pub fn into_transition(self, request: Request, context: ContextData<'_>) -> Result<Transition> {
+        let mut state = self;
         let mut effects = Vec::new();
         let reply = match request {
             Request::Publishing { command } => {
@@ -327,9 +456,18 @@ impl State {
                         draft
                     )?)
                 }
-                creation::Action::DeleteDraft { id, revision } => {
+                creation::Action::DeleteDraft {
+                    id,
+                    revision,
+                    expected_result,
+                } => {
                     let id = state.draft_id(&id).to_owned();
-                    creation::delete(&mut state.creation, &id, revision)?;
+                    creation::delete(
+                        &mut state.creation,
+                        &id,
+                        revision,
+                        expected_result.as_deref(),
+                    )?;
                     json!({"ok":true})
                 }
                 creation::Action::CreateTorrent { id, revision } => {
@@ -347,10 +485,7 @@ impl State {
                 } => {
                     let id = state.draft_id(&id).to_owned();
                     let d = creation::get(&state.creation, &id)?.clone();
-                    creation::check(&d, revision)?;
-                    if !d.post {
-                        bail!("Use Create torrent for common torrents");
-                    }
+                    creation::check_binding(&d, revision)?;
                     let update = publishing::command(
                         &state.library,
                         publishing::Command::CreateFromDraft {
@@ -387,8 +522,13 @@ impl State {
                     json!({"ok":true})
                 }
             },
-            Request::CatalogEdges { edges } => {
-                state.retention.catalog_edges(edges)?;
+            Request::CatalogEdges {
+                edges,
+                unavailable,
+                target,
+            } => {
+                retention::CatalogScan { edges, unavailable }
+                    .apply(&mut state.retention, &target)?;
                 json!({"ok":true})
             }
             Request::Pin { id } => {
@@ -418,7 +558,8 @@ impl State {
                         state.library.recoveries.remove(id);
                         effects.extend(update.effects.into_iter().map(Effect::Publication));
                         effects.push(Effect::Unfollow(id.clone()));
-                    } else if post_kind == "followed" {
+                    } else if post_kind == "followed" && !cleanup.detached {
+                        // Retrying file cleanup must not undo a later Follow.
                         effects.push(Effect::Unfollow(id.clone()));
                     }
                 }
@@ -510,8 +651,15 @@ impl State {
                     id,
                     operation,
                     phase,
+                    observation,
                 } => {
-                    state.library = publishing::phase(&state.library, &id, operation, phase)?;
+                    state.library = publishing::phase(
+                        &state.library,
+                        &id,
+                        operation,
+                        phase,
+                        observation.map(parse_record).transpose()?,
+                    )?;
                     json!({"ok":true})
                 }
                 Event::Signed {
@@ -562,7 +710,7 @@ impl State {
                         }
                         Ok(acknowledgements)
                     };
-                    let update = publishing::finished(
+                    let mut update = publishing::finished(
                         &state.library,
                         id.clone(),
                         operation,
@@ -571,21 +719,27 @@ impl State {
                         context.now,
                         publishing::DEFAULT_RETRY_MS,
                     )?;
-                    state.library = update.library;
                     if let Some(record) = external {
-                        crate::synchronization::observe(
+                        update.observe(&id, parse_record(record)?)?;
+                    }
+                    state.library = update.library;
+                    if let Some(at) = update.renew_at {
+                        state.renewals.insert(id, at);
+                    }
+                    json!({"complete":update.complete})
+                }
+                Event::PublicationObserved { id, record, other } => {
+                    // Apply both signatures to one candidate. A fork must
+                    // never expose a transient synchronization job.
+                    let mut changed = false;
+                    for record in std::iter::once(record).chain(other) {
+                        changed |= crate::synchronization::observe(
                             &mut state.library,
                             &id,
                             parse_record(record)?,
                         )?;
                     }
-                    if update.complete {
-                        state.recovery_assets.remove(&operation);
-                    }
-                    if let Some(at) = update.renew_at {
-                        state.renewals.insert(id, at);
-                    }
-                    json!({"complete":update.complete})
+                    json!({"changed":changed})
                 }
                 Event::Created {
                     id,
@@ -604,10 +758,7 @@ impl State {
                 Event::StartPublication => {
                     if let Some(id) = state.next_publication(context.running, context.now) {
                         if state.library.posts[&id].pending.is_none() {
-                            let operation = publishing::allocate(&mut state.library)?;
-                            let f = state.library.posts.get_mut(&id).unwrap();
-                            f.pending = Some(publishing::pending(f, operation, true, context.now));
-                            f.state = "Queued".into();
+                            publishing::queue_renewal(&mut state.library, &id)?;
                         }
                         state.library = publishing::preparing(&state.library, &id)?;
                         let f = &state.library.posts[&id];
@@ -618,6 +769,7 @@ impl State {
                 }
             },
         };
+        state.retain_pending_assets();
         state.validate(context.capabilities)?;
         Ok(Transition {
             state,
@@ -660,6 +812,10 @@ pub enum Request {
     },
     CatalogEdges {
         edges: BTreeMap<String, BTreeSet<String>>,
+        #[serde(default)]
+        unavailable: BTreeMap<String, String>,
+        #[serde(default)]
+        target: retention::Target,
     },
     Pin {
         id: String,
@@ -721,6 +877,7 @@ pub enum Event {
         id: String,
         operation: u64,
         phase: String,
+        observation: Option<Value>,
     },
     Signed {
         id: String,
@@ -743,6 +900,11 @@ pub enum Event {
         credentials: bool,
         #[serde(default)]
         external: Option<Value>,
+    },
+    PublicationObserved {
+        id: String,
+        record: Value,
+        other: Option<Value>,
     },
     Created {
         id: String,

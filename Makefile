@@ -2,8 +2,6 @@ SHELL = /bin/sh
 NPM_READY = dev/node_modules/.feedtorrent-ready
 NATIVE_SRC = lib/backends/libtorrent/src/native
 NATIVE_READY = .tools/native/.ready
-WEB_READY = app/ui/dist/.ready
-WEB_SOURCES = app/ui/. app/ui/vendor app/ui/*.ts app/ui/theme.js app/ui/app.css app/ui/index.html app/ui/tsconfig.json app/ui/vendor/*
 CHECK_ROOT = test -f Makefile && test -f Cargo.toml && grep -q '^name = "feedtorrent"$$' app/native/Cargo.toml && test -f app/ui/tsconfig.json || { echo 'Run make from the FeedTorrent repository root.' >&2; exit 1; }
 WASM_CHECK = cargo check --locked --offline -p feedtorrent-bep -p feedtorrent-posts -p feedtorrent-core -p feedtorrent-browser --target wasm32-unknown-unknown && node dev/tests/bep-consumer.mjs && node dev/tests/posts-consumer.mjs && node dev/tests/core-conformance.mjs
 BROWSER_TEST = FEEDTORRENT_BROWSER_EXTENDED=1 FEEDTORRENT_BROWSER_NATIVE=1 node dev/tests/browser.mjs && FEEDTORRENT_BROWSER_CROSS=1 node dev/tests/browser.mjs
@@ -63,10 +61,9 @@ $(NATIVE_READY): dev/cmake/webtorrent-admission.cmake $(NATIVE_SRC)/websocket_tr
 	@$(CHECK_ROOT)
 	NATIVE_JOBS="$(NATIVE_JOBS)" sh dev/scripts/native-deps.sh
 
-web-assets: $(WEB_READY)
-$(WEB_READY): $(WEB_SOURCES) $(NPM_READY) dev/scripts/web.sh
+web-assets: $(NPM_READY)
 	@$(CHECK_ROOT)
-	sh dev/scripts/web.sh
+	sh dev/scripts/web.sh --incremental
 
 native: web-assets native-deps
 	cargo build --locked --release
@@ -104,7 +101,7 @@ test-build: $(NPM_READY) root
 	node dev/tests/make-entry.mjs
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
-	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
+	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/native-link.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
 test-integration: validation-preflight
 	@if $(VALIDATION_CHECKOUT); then \
 	  FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" FEEDTORRENT_VALIDATION_NATIVE_JOBS="$(NATIVE_TEST_JOBS)" node dev/scripts/validate.mjs --capture-native -- $(NATIVE_SUITES); \

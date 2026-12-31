@@ -277,8 +277,9 @@ fn late_reply_cannot_replace_a_new_transaction() {
 fn empty_discovery_retries_and_cancel_discards_all_outputs() {
     let mut n = node(1);
     assert_eq!(n.drain_discovery().len(), 1);
+    assert_eq!(n.next_deadline(), Some(5001));
     n.advance(0);
-    n.drain_discovery();
+    assert!(n.drain_discovery().is_empty());
     n.advance(4000);
     assert!(n.drain_discovery().is_empty());
     n.advance(6000);
@@ -286,6 +287,36 @@ fn empty_discovery_retries_and_cancel_discards_all_outputs() {
     n.unsubscribe(record(1).key().target());
     assert_eq!(n.next_deadline(), None);
     assert!(n.drain_events().is_empty());
+}
+#[test]
+fn discovery_retries_start_when_the_host_takes_the_action() {
+    let mut n = node(1);
+    n.advance(0);
+    n.advance(6000);
+    assert_eq!(n.drain_discovery().len(), 1);
+    assert_eq!(n.next_deadline(), Some(11001));
+    n.advance(11000);
+    assert!(n.drain_discovery().is_empty());
+    n.advance(11001);
+    assert_eq!(n.drain_discovery().len(), 1);
+    assert_eq!(n.next_deadline(), Some(21004));
+}
+#[test]
+fn discovery_jitter_preserves_long_intervals() {
+    let wait = 1u64 << 60;
+    let config = Config {
+        retry_ms: wait,
+        discovery_ms: wait,
+        ..Config::default()
+    };
+    let mut n = PubSub::new([255; 20], [1; 32], config).unwrap();
+    n.subscribe(record(1).key().clone(), None, 5).unwrap();
+    n.advance(5);
+    assert_eq!(n.drain_discovery().len(), 1);
+    assert_eq!(n.next_deadline(), Some(5 + wait + wait / 512 * 51));
+    n.advance(u64::MAX - 1);
+    assert_eq!(n.drain_discovery().len(), 1);
+    assert_eq!(n.next_deadline(), Some(u64::MAX));
 }
 #[test]
 fn independent_topics_never_share_records_or_transactions() {
@@ -426,4 +457,46 @@ fn pending_deadlines_do_not_busy_loop_and_ids_are_not_reused() {
         get(as_dict(&old).unwrap(), b"t").unwrap(),
         get(as_dict(&new).unwrap(), b"t").unwrap()
     );
+}
+
+fn busy_topics(topic_limit: usize, global_limit: usize, batch: usize) -> PubSub {
+    let mut node = node(1);
+    node.config.max_topic_transactions = topic_limit;
+    node.config.max_transactions = global_limit;
+    node.config.batch = batch;
+    let key = MutableKey::new(Bep44Signer::from_seed(&[8; 32]).public_key(), vec![]).unwrap();
+    node.subscribe(key, None, 0).unwrap();
+    for (topic, count) in node.topics().into_iter().zip([topic_limit + 1, 1]) {
+        let peers = (1..=count)
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], p as u16)))
+            .collect();
+        node.discovered(PeerHints { topic, peers }, 0);
+    }
+    node.drain_discovery();
+    node
+}
+
+#[test]
+fn topic_capacity_does_not_block_another_topic() {
+    let mut node = busy_topics(1, 3, 2);
+    node.advance(0);
+    let queried: Vec<_> = node
+        .drain_datagrams()
+        .into_iter()
+        .map(|d| d.topic)
+        .collect();
+    assert_eq!(queried, node.topics());
+    node.advance(1);
+    assert!(node.drain_datagrams().is_empty());
+    assert_eq!(node.next_deadline(), Some(5000));
+}
+
+#[test]
+fn transaction_limits_do_not_schedule_unavailable_work() {
+    for (topic, global) in [(1, 4), (3, 1)] {
+        let mut node = busy_topics(topic, global, 4);
+        node.advance(0);
+        node.drain_datagrams();
+        assert_eq!(node.next_deadline(), Some(5000));
+    }
 }

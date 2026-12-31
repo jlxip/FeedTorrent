@@ -97,6 +97,32 @@ fn first_put_requires_fresh_query_and_durable_checkpoint() {
     assert_eq!(r.sequence(), 1);
 }
 #[test]
+fn failed_lookup_keeps_only_the_verified_advance_and_respects_conflict() {
+    for conflict in [false, true] {
+        let (mut m, id, _) = setup();
+        let q = query(&mut m);
+        let higher = record(30, 9);
+        let error = if conflict {
+            RenewalError::Conflict
+        } else {
+            RenewalError::Failed("timeout".into())
+        };
+        m.renewal_lookup_with_observation(q, Err(error), Some(higher.clone()), 20);
+        assert!(m.drain_actions().is_empty());
+        assert_eq!(m.known(&id).unwrap().unwrap(), higher);
+        let puts = actions(&mut m)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::RenewalPut { record, .. } => Some(record),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(puts, if conflict { vec![] } else { vec![higher] });
+        m.renewal_lookup_with_observation(q, Err(RenewalError::Conflict), Some(record(30, 10)), 21);
+        assert_eq!(m.known(&id).unwrap().unwrap().sequence(), 9);
+    }
+}
+#[test]
 fn periodic_jitter_duplicates_and_manual_refresh_do_not_reset_clock() {
     let (mut m, id, r) = setup();
     let q = query(&mut m);
@@ -152,6 +178,32 @@ fn failed_or_empty_query_preserves_local_record() {
     }
 }
 #[test]
+fn a_stale_replica_cannot_prevent_renewal_of_the_signed_maximum() {
+    for provisional in [false, true] {
+        let (mut m, id, local) = setup();
+        let q = query(&mut m);
+        m.renewal_lookup_result(q, Err(RenewalError::Conflict), 20);
+        m.tick(30_020);
+        let q = query(&mut m);
+        let older = record(30, 0);
+        let status = m.runtime[&id].error.clone();
+        if provisional {
+            m.lookup_observation(q, older.clone(), 30_021);
+            assert_eq!(m.runtime[&id].error, status);
+        }
+        let (_, sent) = put(&mut m, q, Ok(Some(older)), 30_022);
+        assert_eq!(sent, local);
+        assert_eq!(m.known(&id).unwrap().as_ref(), Some(&local));
+    }
+    let (mut m, _, _) = setup();
+    let q = query(&mut m);
+    m.renewal_lookup_result(q, Ok(Some(record(31, 0))), 20);
+    assert!(!actions(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::RenewalPut { .. })));
+}
+
+#[test]
 fn failed_confirmations_backoff_and_busy_are_retried_with_fresh_queries() {
     let (mut m, id, _) = setup();
     let mut q = query(&mut m);
@@ -206,6 +258,76 @@ fn incompatible_highwater_never_republishes_old_pointer() {
         .iter()
         .any(|a| matches!(a, Action::RenewalPut { .. })));
 }
+#[test]
+fn a_new_network_requires_a_fresh_lookup() {
+    let (mut m, id, record) = setup();
+    let old = query(&mut m);
+    m.cancel_renewals();
+    m.renewal_lookup_result(old, Ok(None), 15);
+    assert!(!m.work_is_current(old));
+    m.tick(16);
+    let lookup = query(&mut m);
+    m.renewal_lookup_result(lookup, Ok(None), 17);
+    let old = *m
+        .pending
+        .iter()
+        .find(|(_, work)| matches!(work, Work::RenewalPut(..)))
+        .unwrap()
+        .0;
+    m.cancel_renewals();
+    assert!(m.renewal_record(old).is_none());
+    assert!(!actions(&mut m)
+        .iter()
+        .any(|a| matches!(a, Action::RenewalPut { .. })));
+    confirm(&mut m, old, &record, 18);
+    m.tick(19);
+    let lookup = query(&mut m);
+    let (_, current) = put(&mut m, lookup, Ok(None), 20);
+    assert_eq!(current, record);
+    assert!(m.followed(&id));
+}
+
+#[test]
+fn a_blocked_renewal_waits_before_repeating_the_same_empty_lookup() {
+    let (mut m, _, record) = setup();
+    let q = query(&mut m);
+    let (work, _) = put(&mut m, q, Ok(None), 20);
+    assert_eq!(m.renewal_record(work).as_ref(), Some(&record));
+    m.cancel(work);
+    for now in [21, 1000, 30_019] {
+        m.tick(now);
+        assert!(!actions(&mut m)
+            .iter()
+            .any(|a| matches!(a, Action::RenewalLookup { .. })));
+    }
+    m.tick(30_020);
+    let q = query(&mut m);
+    let (_, retried) = put(&mut m, q, Ok(None), 30_021);
+    assert_eq!(retried, record);
+}
+
+#[test]
+fn a_new_network_or_record_releases_a_blocked_renewal() {
+    for change_network in [false, true] {
+        let (mut m, id, first) = setup();
+        let q = query(&mut m);
+        let (work, _) = put(&mut m, q, Ok(None), 20);
+        m.cancel(work);
+        let expected = if change_network {
+            m.cancel_renewals();
+            first
+        } else {
+            let newer = record(30, 2);
+            m.receive_record(&id, newer.clone(), 21).unwrap();
+            newer
+        };
+        m.tick(22);
+        let q = query(&mut m);
+        let (_, retried) = put(&mut m, q, Ok(None), 23);
+        assert_eq!(retried, expected);
+    }
+}
+
 #[test]
 fn higher_push_fences_queued_put_and_late_confirmation() {
     let (mut m, id, r) = setup();
@@ -292,6 +414,27 @@ fn renewal_budget_is_four_fair_and_independent_of_mode_or_pause() {
     assert!(m.renewals.values().filter(|r| r.active).count() <= 4);
     assert!(m.renewals.values().any(|r| r.active && r.next == 2));
 }
+#[test]
+fn a_newly_observed_fork_requires_another_lookup_before_renewing() {
+    let (mut m, id, local) = setup();
+    let fork = TorrentPointer::sign(
+        &Bep44Signer::from_seed(&[30; 32]),
+        [42; 20],
+        local.sequence(),
+        local.key().salt().to_vec(),
+    )
+    .unwrap();
+    let q = query(&mut m);
+    let (work, _) = put(&mut m, q, Ok(None), 20);
+    assert_eq!(m.renewal_record(work).as_ref(), Some(&local));
+    assert!(m.receive_record(&id, fork.record().clone(), 21).is_err());
+    assert!(m.renewal_record(work).is_none());
+    m.tick(30_021);
+    let query = query(&mut m);
+    let (_, renewed) = put(&mut m, query, Ok(None), 30_022);
+    assert_eq!(renewed, local);
+}
+
 #[test]
 fn conflicts_never_invent_sequence_or_overwrite_local_record() {
     let (mut m, id, r) = setup();

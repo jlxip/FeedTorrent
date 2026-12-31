@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { assertReadOnly } from './snapshot-events.mjs';
 import assert from 'node:assert/strict';
 import DHT from 'bittorrent-dht';
 import bencode from 'bencode';
@@ -51,4 +53,45 @@ test('a publication advances every bootstrap replica after a follower relays the
     await fx?.stop();
     await cleanup(root);
   }
+});
+
+test('snapshot checks count split event lines and ignore matching text in payloads', async (t) => {
+  const app = { url: 'http://localhost' };
+  let stream;
+  const snapshot = () => {
+    for (const byte of Buffer.from('event: snapshot\r\ndata: {}\r\n\r\n'))
+      stream.enqueue(Uint8Array.of(byte));
+  };
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            stream = controller;
+            snapshot();
+          },
+        }),
+      ),
+  );
+  await assertReadOnly(
+    app,
+    async () => {
+      stream.enqueue(Buffer.from('data: {"title":"event: snapshot"}\n\n'));
+      await setImmediate();
+    },
+    'payload counted as a snapshot',
+  );
+  await assert.rejects(
+    assertReadOnly(
+      app,
+      async () => {
+        snapshot();
+        await setImmediate();
+      },
+      'query forced a snapshot',
+    ),
+    /query forced a snapshot/,
+  );
 });

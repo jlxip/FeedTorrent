@@ -1,4 +1,4 @@
-import type { Command } from './types.js';
+import type { Command, HistoryPointer } from './types.js';
 export const routeParts = (href = location.hash) => href.split('?')[0].split('/');
 export const routeQuery = (href = location.hash) =>
   new URLSearchParams(href.includes('?') ? href.slice(href.indexOf('?') + 1) : '');
@@ -6,16 +6,80 @@ export function withQuery(path: string, query: URLSearchParams) {
   const text = query.toString();
   return path + (text ? '?' + text : '');
 }
-export function torrentLink(id: string, href = location.hash) {
-  return withQuery(href.split('?')[0] + '/torrent/' + id, routeQuery(href));
+const torrentId = /^[0-9a-f]{40}$/;
+const torrentSegments = ['torrent', 'entry', 'pointer'];
+function isHistoryPointer(value: string | null): value is HistoryPointer {
+  return value === 'previous' || value === 'archive';
 }
-type Context = { post: string; catalog: string; sequence?: string | null };
+export function postRoot(href = location.hash) {
+  const parts = href.split('/');
+  const end = parts.findIndex(
+    (part, i) => i > 0 && i < parts.length - 1 && torrentSegments.includes(part),
+  );
+  return end < 0 ? href : parts.slice(0, end).join('/');
+}
+export function torrentLink(id: string, href = location.hash, source?: number | HistoryPointer) {
+  const entry =
+    typeof source === 'number' ? '/entry/' + source : source ? '/pointer/' + source : '';
+  return withQuery(href.split('?')[0] + entry + '/torrent/' + id, routeQuery(href));
+}
+export const torrentRoute = (href = location.hash) => {
+  const parts = routeParts(href),
+    at = parts.lastIndexOf('torrent'),
+    id = parts[parts.length - 1];
+  if (at < 0 || at + 2 !== parts.length || !torrentId.test(id)) return null;
+  const marker = parts[at - 2],
+    value = parts[at - 1];
+  let pointer: HistoryPointer | undefined;
+  let index: number | undefined;
+  if (marker === 'pointer') {
+    if (!isHistoryPointer(value)) return null;
+    pointer = value;
+  } else if (marker === 'entry') {
+    if (!/^(0|[1-9]\d*)$/.test(value) || !Number.isSafeInteger(Number(value))) return null;
+    index = Number(value);
+  }
+  const base = parts.slice(0, index !== undefined || pointer ? at - 2 : at);
+  return {
+    id,
+    index,
+    pointer,
+    parent: base
+      .slice()
+      .reverse()
+      .find((p) => torrentId.test(p)),
+    base: base.join('/'),
+  };
+};
+// A followed history entry resolves the destination's signed version, not
+// the enclosing one. Keep the referring catalog only to disambiguate its links.
+export function historyVersionLink(
+  post: string,
+  id: string,
+  parent: string,
+  pointer?: HistoryPointer,
+) {
+  const query = new URLSearchParams({ post });
+  if (pointer) {
+    query.set('parent', parent);
+    query.set('pointer', pointer);
+  }
+  return withQuery('#/library/' + id, query);
+}
+export function historyVersionSource(query: URLSearchParams) {
+  const parent = query.get('parent'),
+    pointer = query.get('pointer');
+  if (!parent || !torrentId.test(parent) || !isHistoryPointer(pointer)) return;
+  return { parent, pointer } as const;
+}
+type Context = { post: string; catalog: string; sequence?: string | null; through?: string | null };
 type Saved = {
   key: string;
   post: string;
   catalog: string;
   selection: string | null;
   sequence: string | null;
+  through?: string | null;
 };
 /** A reading binds to a signed selection, never to subsequent head updates. */
 export class ReadingVersion {
@@ -31,6 +95,9 @@ export class ReadingVersion {
     private call: (c: Command) => Promise<any>,
     private changed: () => void,
   ) {}
+  get through() {
+    return this.context?.through;
+  }
   get text() {
     return this.context ? `Version ${this.sequence ?? 'unknown'}` : '';
   }
@@ -46,6 +113,8 @@ export class ReadingVersion {
       this.pending = false;
       this.resolved = false;
       const saved: Saved | undefined = history.state?.followedVersion;
+      if (context && saved?.key === key && saved.through != null)
+        this.context = { ...context, through: saved.through };
       this.selected =
         context?.sequence !== undefined
           ? context.sequence
@@ -53,12 +122,18 @@ export class ReadingVersion {
             ? saved.selection
             : (initial ?? null);
     }
+    // A direct link can open before the first signed head is available.
+    if (this.context && this.through == null && context?.through != null)
+      this.context = { ...this.context, through: context.through };
     const reconnect = connected && !this.connected;
     this.connected = connected;
-    if (!context) return;
+    if (!context) return null;
     if (reconnect && this.sequence === null) this.resolved = false;
     this.persist();
     if (connected && !this.pending && !this.resolved) void this.resolve();
+    // Read receipts must use the same selection as the version lookup,
+    // including the one restored by Back on an unversioned route.
+    return this.sequence ?? this.selected;
   }
   private persist() {
     if (!this.context) return;
@@ -68,6 +143,7 @@ export class ReadingVersion {
       catalog: this.context.catalog,
       selection: this.sequence ?? this.selected,
       sequence: this.sequence,
+      through: this.through,
     };
     if (JSON.stringify(history.state?.followedVersion) !== JSON.stringify(value))
       history.replaceState({ ...history.state, followedVersion: value }, '');
@@ -86,7 +162,13 @@ export class ReadingVersion {
       });
       if (request !== this.request || key !== this.key) return;
       this.sequence =
-        typeof value.sequence === 'string' && /^\d+$/.test(value.sequence) ? value.sequence : null;
+        typeof value.sequence === 'string' &&
+        /^\d+$/.test(value.sequence) &&
+        (this.selected !== null ||
+          this.through == null ||
+          BigInt(value.sequence) <= BigInt(this.through))
+          ? value.sequence
+          : null;
     } catch {
       if (request !== this.request || key !== this.key) return;
       this.sequence = null;
@@ -108,7 +190,7 @@ export class ReadingVersion {
       parts[2] === this.context.post &&
       parts[3] === this.context.catalog
     ) {
-      if (!parts[4] || parts[4] === 'torrent') parts.splice(4, 0, this.sequence);
+      if (!parts[4] || torrentSegments.includes(parts[4])) parts.splice(4, 0, this.sequence);
     } else if (
       parts[1] === 'library' &&
       parts[2] === this.context.catalog &&

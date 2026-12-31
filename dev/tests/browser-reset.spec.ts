@@ -1,11 +1,11 @@
-import { test, expect, chromium, firefox, webkit } from '@playwright/test';
-import { createServer } from 'node:http';
+import { persistentContext } from './browser-profile.mjs';
+import { test, expect } from '@playwright/test';
+import type { ServerResponse } from 'node:http';
+import { browserSite, storageWasmURL } from './browser-site.mjs';
 import { createHash } from 'node:crypto';
 import bencode from 'bencode';
-import { readFile, rm } from 'node:fs/promises';
-import { join, resolve, extname, sep } from 'node:path';
+import { join } from 'node:path';
 import { temporary, startApp, cleanup } from './helpers.mjs';
-import { firefoxOptions } from './firefox.mjs';
 const preferences = [
   'themeMode',
   'newsHideRead',
@@ -21,12 +21,49 @@ const ready = async (page: any) => {
   await expect.poll(() => page.evaluate(() => !!(window as any).feedtorrentServices)).toBe(true);
   await expect(page.locator('#open-button')).toBeEnabled();
 };
-async function fixture(browserName: string) {
-  const root = await temporary(),
-    assets = resolve('dist/browser');
-  const server = createServer(async (req, res) => {
+test('Web persistent profiles isolate OPFS at the same origin and survive reopening', async ({
+  browserName,
+}) => {
+  const { base, root, localOnly, close } = await browserSite({
+    respond(_path: string, res: ServerResponse) {
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<!doctype html><title>Profile storage</title>');
+    },
+  });
+  const access = async (profile: string, write?: string) => {
+    const context = await persistentContext(browserName, join(root, profile));
     try {
-      const path = new URL(req.url!, 'http://localhost').pathname;
+      await localOnly(context);
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(base);
+      return await page.evaluate(async (write) => {
+        const dir = await navigator.storage.getDirectory();
+        const f = await dir.getFileHandle('profile-test', { create: true });
+        const before = await (await f.getFile()).text();
+        if (write) {
+          const stream = await f.createWritable();
+          await stream.write(write);
+          await stream.close();
+        }
+        return before;
+      }, write);
+    } finally {
+      await context.close();
+    }
+  };
+  try {
+    expect(await access('one', 'first profile')).toBe('');
+    expect(await access('two', 'second profile')).toBe('');
+    expect(await access('one')).toBe('first profile');
+    expect(await access('two')).toBe('second profile');
+  } finally {
+    await close();
+  }
+});
+async function fixture(browserName: string) {
+  const { base, root, localOnly, close } = await browserSite({
+    prefix: '/sub/',
+    respond(path: string, res: ServerResponse) {
       if (path === '/sub/empty') {
         res.setHeader('Content-Type', 'text/html');
         res.end(
@@ -42,70 +79,18 @@ async function fixture(browserName: string) {
       if (path.startsWith('/dht/')) {
         res.writeHead(404);
         res.end('{}');
-        return;
       }
-      if (!path.startsWith('/sub/')) throw Error('Invalid prefix');
-      const file = resolve(assets, '.' + (path === '/sub/' ? '/index.html' : path.slice(4)));
-      if (!file.startsWith(assets + sep)) throw Error('Invalid path');
-      res.setHeader(
-        'Content-Type',
-        (
-          {
-            '.html': 'text/html',
-            '.js': 'text/javascript',
-            '.wasm': 'application/wasm',
-            '.css': 'text/css',
-          } as any
-        )[extname(file)] || 'application/octet-stream',
-      );
-      res.end(await readFile(file));
-    } catch {
-      res.writeHead(404);
-      res.end();
-    }
+    },
   });
-  const sockets = new Set<any>();
-  server.on('connection', (s) => {
-    sockets.add(s);
-    s.on('close', () => sockets.delete(s));
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const base = 'http://127.0.0.1:' + (server.address() as any).port;
   let context: any;
   try {
-    context = await ({ chromium, firefox, webkit } as any)[browserName].launchPersistentContext(
-      join(root, 'profile'),
-      {
-        headless: true,
-        ...(browserName === 'chromium'
-          ? { channel: 'chrome' }
-          : browserName === 'firefox'
-            ? firefoxOptions()
-            : {}),
-      },
-    );
+    context = await persistentContext(browserName, join(root, 'profile'));
+    await localOnly(context);
+    return { base, context, page: context.pages()[0], close: () => close(context) };
   } catch (error) {
-    for (const s of sockets) s.destroy();
-    await new Promise<void>((r) => server.close(() => r()));
-    await rm(root, { recursive: true, force: true });
+    await close(context);
     throw error;
   }
-  await context.route('**/*', async (route: any) => {
-    const u = route.request().url();
-    if (!u.startsWith(base + '/') && !u.startsWith('blob:')) await route.abort();
-    else await route.continue();
-  });
-  return {
-    base,
-    context,
-    page: context.pages()[0],
-    async close() {
-      await context.close();
-      for (const s of sockets) s.destroy();
-      await new Promise<void>((r) => server.close(() => r()));
-      await rm(root, { recursive: true, force: true });
-    },
-  };
 }
 const row = (page: any) =>
   page.evaluate(async () => {
@@ -653,7 +638,7 @@ test('Web reset is available for corrupt stores and while startup owns the lock'
     // Hold real Worker initialization in flight; reset must not release ownership or publish services.
     let requested = false;
     const gate = new Promise<void>((r) => (release = r));
-    await context.route('**/browser/feedtorrent.wasm', async (route: any) => {
+    await context.route(storageWasmURL, async (route: any) => {
       requested = true;
       await gate;
       await route.continue();
@@ -681,7 +666,7 @@ test('Web reset is available for corrupt stores and while startup owns the lock'
     ).toBe(false);
     await observer.close();
     expect(await page.evaluate(() => !!(window as any).feedtorrentServices)).toBe(false);
-    await context.unroute('**/browser/feedtorrent.wasm');
+    await context.unroute(storageWasmURL);
     const navigation = resetNavigation(page);
     release();
     await navigation;

@@ -123,8 +123,17 @@ pub fn query(
             }
             Query::LinkTargets { paths } => json!(reader.link_targets(id, &paths)?),
             Query::Image { path } => {
-                json!(crate::images::torrent_source(view.transfers, id, &path)?
-                    .map(|(index, _, length)| (index, length)))
+                let feed = reader.read_catalog(id)?.context("Invalid post catalog")?;
+                let padding: Vec<_> = feed
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.kind() == feedtorrent_bep::bep49::EntryKind::Padding)
+                    .map(|entry| entry.index())
+                    .collect();
+                json!(
+                    crate::images::torrent_source(view.transfers, id, &path, &padding)?
+                        .map(|(index, _, length)| (index, length))
+                )
             }
         };
         Ok(Answer::Value(value))
@@ -166,6 +175,58 @@ mod tests {
                 true
             );
         }
+    }
+
+    #[test]
+    fn padding_cannot_shadow_the_body_or_its_dates() {
+        let dates = br#"{"created_at":12,"updated_at":34}"#;
+        let path = |name: &str| vec!["metadata".into(), name.into()];
+        let mut builder = FeedBuilder::new("Notes");
+        builder.entries = vec![
+            BuildEntry {
+                path: path("body.md"),
+                ..BuildEntry::padding(3)
+            },
+            BuildEntry {
+                path: path("dates.json"),
+                ..BuildEntry::padding(4)
+            },
+            BuildEntry::file(path("body.md"), 6),
+            BuildEntry::file(path("dates.json"), dates.len() as u64),
+        ];
+        let bytes = |index| match index {
+            2 => b"# Real".as_slice(),
+            3 => dates.as_slice(),
+            _ => panic!("read padding at {index}"),
+        };
+        let pack = builder
+            .build(|i| Ok(std::io::Cursor::new(bytes(i))))
+            .unwrap();
+        let id = feedtorrent_posts::hex(&pack.feed.infohash());
+        let meta = crate::metadata::inspect(&pack.metainfo).unwrap();
+        let answer = query(
+            pack.metainfo,
+            &id,
+            "Notes",
+            pack.feed.total_length(),
+            files(&meta).unwrap(),
+            Source::Local(&|index, _| Ok(bytes(index).to_vec())),
+            Query::Page { offset: 0 },
+        )
+        .unwrap()
+        .into_json();
+        let page = &answer["value"];
+        assert_eq!(page["body"]["children"][0]["children"][0]["text"], "Real");
+        assert_eq!(page["created_at"], 12);
+        assert_eq!(page["updated_at"], 34);
+        assert_eq!(page["files"], json!([]));
+        assert_eq!(
+            crate::content::catalog_body_entry(&pack.feed)
+                .unwrap()
+                .unwrap()
+                .index(),
+            2
+        );
     }
 
     #[test]

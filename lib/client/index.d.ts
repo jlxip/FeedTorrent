@@ -69,6 +69,7 @@ export interface PublicationStatus {
   magnet?: string;
   catalogMagnet?: string;
   replicas: ReplicaStatus;
+  seedError?: { code: string; message: string };
   error?: { code: string; message: string };
 }
 export interface ReplicaStatus {

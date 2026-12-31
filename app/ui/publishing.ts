@@ -1,22 +1,25 @@
 import { publisher } from './publisher.js';
+import { routeParts, routeQuery, withQuery, torrentLink, torrentRoute } from './post-version.js';
 import { execute, download, type PublishingCommand } from './services.js';
-import { settingsButton } from './reader.js';
+import { settingsButton } from './reader-settings.js';
 import { ownImages } from './images.js';
-import type { FilesEntry, SourceFile } from './creation.js';
+import {
+  addPage,
+  moveEntryUp,
+  removeEntry,
+  type Draft,
+  type Page,
+  type TorrentEntry,
+} from './draft.js';
 import { action, bindAction } from './actions.js';
 import { fileMenu, importFiles, importing } from './file-imports.js';
-import {
-  ContentReader,
-  ContentPage,
-  PostHistory,
-  torrentRoute,
-  type ContentHost,
-} from './content.js';
+import { ContentReader, ContentPage, PostHistory, type ContentHost } from './content.js';
 import type { MarkdownNode } from './markdown.js';
 import { ReaderHistory, type ReaderEntry } from './reader.js';
 import type { Snapshot } from './types.js';
 export interface OwnPost {
   id: string;
+  instance?: string;
   title: string;
   magnet: string;
   revision: number;
@@ -48,29 +51,15 @@ export interface PublishingState {
   public_key: string;
   profile_magnet?: string | null;
   posts: OwnPost[];
+  cleanup_warnings?: Record<string, string>;
   error: string;
 }
-type TorrentEntry =
-  | { kind: 'torrent'; name: string; data: number[]; original?: SourceFile }
-  | {
-      kind: 'stored_torrent';
-      name: string;
-      data: { sha256: string; infohash: string; length: number; source: string };
-      original?: SourceFile;
-    };
-type Entry = FilesEntry | { kind: 'page'; page: number } | TorrentEntry;
-interface Page {
-  id: number;
-  title: string;
-  body: string;
-  entries: Entry[];
-}
-interface Draft {
-  root: number;
-  pages: Page[];
-}
+type SynchronizationTarget = { id: string; instance?: string; revision: number; sequence: string };
 interface Session {
+  instance?: string;
+  importing?: boolean;
   draft: Draft;
+  pageIds: Set<number>;
   revision: number;
   edits: number;
   saved: number;
@@ -95,43 +84,82 @@ function button(label: string, fn: () => void, variant = 'default') {
 async function api(command: PublishingCommand) {
   return execute({ kind: 'publishing', command });
 }
+// Saving a draft replaces its entry objects even when the attachment
+// itself is unchanged. Unsaved byte arrays have no persistent digest yet.
+function attachmentKey(entry: TorrentEntry) {
+  return entry.kind === 'stored_torrent' ? entry.data.sha256 : entry.data;
+}
+
+class DraftVisit {
+  readonly hash = location.hash;
+  bodyRequest?: { body: string };
+  readonly downloads = new Map<ReturnType<typeof attachmentKey>, symbol>();
+  downloadError?: { key: ReturnType<typeof attachmentKey>; id: string; message: string };
+
+  retain(entries: Page['entries']) {
+    // A replacement ends a pending inspection, even if a later revision
+    // restores the original attachment before that inspection returns.
+    const present = (key: ReturnType<typeof attachmentKey>) =>
+      entries.some(
+        (e) => (e.kind === 'torrent' || e.kind === 'stored_torrent') && attachmentKey(e) === key,
+      );
+    for (const key of this.downloads.keys()) {
+      if (!present(key)) this.downloads.delete(key);
+    }
+    if (this.downloadError && !present(this.downloadError.key)) this.downloadError = undefined;
+  }
+}
+
 export class PublishingUI {
   private state: Snapshot | null = null;
   private connected = false;
   private sessions = new Map<string, Session>();
-  private removing = new Set<string>();
-  private epochs = new Map<string, number>();
+  private unsavedText = new Map<string, string>();
+  private removing = new Map<string, { instance?: string }>();
+  private opened?: { id: string; instance?: string };
+  private publicationRequests = new Set<string>();
   private id = '';
   private current = 0;
   private trail: number[] = [];
   private reading = false;
   private pendingEdit: { route: string } | null = null;
-  private loading = '';
+  private loading?: { id: string; instance?: string; ready: Promise<void> };
+  private loadError = '';
   private ownIdentity = $('own-heading').parentElement!;
   private ownHeadingRow = this.ownIdentity.parentElement!;
   private reader = new ContentReader($('own-preview'), 'own-reader');
   private content: ContentPage;
   private localHistory: PostHistory;
   private position = new ReaderHistory($('own-preview'), 'ownReader', $('own-heading'));
-  private readRoute = '';
+  // Returning to the same URL starts a new visit for outstanding row actions.
+  private readRoute?: DraftVisit;
   private torrentIds = new WeakMap<TorrentEntry['data'], string>();
   private metadataKey = '';
-  private publishOrigin: { id: string; page: number; route: string } | null = null;
+  private publishOrigin: {
+    id: string;
+    instance?: string;
+    page: number;
+    route: string;
+    revision: number;
+  } | null = null;
   private publishedDates = new Map<
     string,
     {
       dates: Record<string, { created_at: number | null; updated_at: number } | null>;
+      revision: number;
       differs: boolean;
     }
   >();
   private bodyCache = new Map<string, MarkdownNode>();
-  private bodyRequest = '';
-  private adding = new Set<TorrentEntry['data']>();
-  private importPreparing = new Set<string>();
   private backupBusy = false;
   constructor(
     private link: (uri: string) => void,
-    private addTorrent: (data: number[], id: string, post: string) => Promise<void>,
+    private addTorrent: (
+      data: number[],
+      id: string,
+      post: string,
+      instance?: string,
+    ) => Promise<void>,
     private transfer: (id: string) => void,
     private host: ContentHost,
     private flushDrafts: () => Promise<void>,
@@ -163,15 +191,18 @@ export class PublishingUI {
       const s = this.session(),
         p = this.page();
       if (!s || !p) return;
-      const id = Math.max(...s.draft.pages.map((p) => p.id)) + 1;
-      s.draft.pages.push({ id, title: 'Untitled page', body: '', entries: [] });
-      p.entries.push({ kind: 'page', page: id });
+      const id = addPage(s.draft, p, s.pageIds);
+      s.pageIds.add(id);
       this.changed();
       this.openPage(id);
       $('own-title').focus();
       $<HTMLInputElement>('own-title').select();
     };
-    fileMenu($('own-add-files'), (files) => void this.importFiles(files));
+    fileMenu(
+      $('own-add-files'),
+      () => this.page(),
+      (files) => void this.importFiles(files),
+    );
     $('own-toggle').onclick = async () => {
       if (!this.reading) {
         location.hash = this.readHref(this.current);
@@ -182,7 +213,7 @@ export class PublishingUI {
       this.pendingEdit = edit;
       this.render(this.state, this.connected);
       try {
-        await this.host.call({ type: 'prepare_post_edit', id });
+        await this.host.call({ type: 'prepare_post_edit', id, instance: this.session()?.instance });
         if (this.pendingEdit === edit && this.id === id && location.hash === edit.route)
           location.hash = `#/own/${id}`;
       } catch (error) {
@@ -209,55 +240,70 @@ export class PublishingUI {
     $('own-discard-dialog').addEventListener('close', () => {
       this.discardConfirmation = null;
     });
-    $('own-retry').onclick = () => void this.publicationAction('retry_publication');
+    bindAction(
+      $('own-retry'),
+      () => this.publicationTarget(),
+      () => void this.publicationAction('retry_publication'),
+    );
     bindAction(
       $('own-publish'),
       () => this.intent(),
       () => void this.submit(),
     );
     /* The confirmation keeps its explicit text and password handling below. */
+    const publishDialog = $<HTMLDialogElement>('own-publish-dialog');
+    const submit = $<HTMLButtonElement>('own-publish-submit');
     this.openPublish = async () => {
-      const origin = { id: this.id, page: this.current, route: location.hash };
+      const session = this.session();
+      if (!session) return;
+      const origin = {
+        id: this.id,
+        instance: session.instance,
+        page: this.current,
+        route: location.hash,
+        revision: session.revision,
+      };
       this.publishOrigin = origin;
+      const current = () =>
+        this.publishOrigin === origin &&
+        location.hash === origin.route &&
+        this.id === origin.id &&
+        this.current === origin.page &&
+        this.session() === session &&
+        !!this.post();
       try {
         await this.flush(origin.id);
-        if (
-          this.publishOrigin !== origin ||
-          location.hash !== origin.route ||
-          this.id !== origin.id ||
-          this.current !== origin.page ||
-          !this.post()
-        )
-          return;
+        if (!current()) return;
+        origin.revision = session.revision;
+        this.clearSecrets(publishDialog.id);
+        submit.disabled = false;
         $('own-publish-error').textContent = '';
         $('own-publish-password').removeAttribute('aria-invalid');
-        $<HTMLDialogElement>('own-publish-dialog').showModal();
+        publishDialog.showModal();
         $('own-publish-password').focus();
       } catch (e) {
-        this.error(e);
+        if (current()) this.error(e);
       }
     };
     $('own-publish-form').onsubmit = async (e) => {
       e.preventDefault();
-      const submit = $<HTMLButtonElement>('own-publish-submit');
-      submit.disabled = true;
       const origin = this.publishOrigin;
+      if (!origin || !publishDialog.open || submit.disabled) return;
+      const active = () => this.publishOrigin === origin && publishDialog.open;
+      submit.disabled = true;
       try {
-        if (!origin) return;
         await this.flush(origin.id);
-        if (
-          this.publishOrigin !== origin ||
-          !$<HTMLDialogElement>('own-publish-dialog').open ||
-          location.hash !== origin.route
-        )
+        if (!active() || location.hash !== origin.route) return;
+        const previous = this.post();
+        if (this.sessions.get(origin.id)?.revision !== origin.revision) {
+          this.closePublish();
           return;
-        const s = this.sessions.get(origin.id),
-          previous = this.post();
-        if (!s) return;
-        const revision = s.revision;
+        }
+        const { revision } = origin;
         const result = await api({
           action: 'publish',
           id: origin.id,
+          instance: origin.instance,
           revision,
           password: $<HTMLInputElement>('own-publish-password').value,
         });
@@ -272,19 +318,21 @@ export class PublishingUI {
           post.error = '';
           this.render(this.state, this.connected);
         }
+        if (!active()) return;
         const show =
-          this.publishOrigin === origin &&
           this.id === origin.id &&
           this.current === origin.page &&
           location.hash === origin.route &&
           post;
-        if (this.publishOrigin === origin) $<HTMLDialogElement>('own-publish-dialog').close();
+        this.closePublish();
         if (show) location.hash = `#/own/${origin.id}/read/${origin.page}`;
       } catch (e) {
-        if (this.publishOrigin === origin) $('own-publish-error').textContent = String(e);
+        if (active()) $('own-publish-error').textContent = String(e);
       } finally {
-        submit.disabled = false;
-        if (this.publishOrigin === origin) this.clearSecrets('own-publish-dialog');
+        if (!this.publishOrigin || this.publishOrigin === origin) {
+          submit.disabled = false;
+          this.clearSecrets(publishDialog.id);
+        }
       }
     };
     $('publishing-keys-open').onclick = () => {
@@ -306,8 +354,6 @@ export class PublishingUI {
         const password = $<HTMLInputElement>('own-import-password').value;
         await this.flushDrafts();
         await execute({ kind: 'backup_import', file, password });
-        for (const [id, session] of this.sessions)
-          if (session.saved === session.edits) this.sessions.delete(id);
         $('own-keys-status').textContent =
           'Backup restored. Publishing remains disabled until you choose Publish.';
         $<HTMLFormElement>('own-import-form').reset();
@@ -354,34 +400,36 @@ export class PublishingUI {
         submit.disabled = false;
       }
     };
-    for (const id of ['own-publish-dialog', 'publishing-keys-dialog'])
-      $(id).addEventListener('close', () => {
-        this.clearSecrets(id);
-        if (id === 'own-publish-dialog') this.publishOrigin = null;
-      });
+    // The close event can arrive while a new confirmation is opening.
+    // The dialog's open flag changes synchronously, including on dismissal.
+    publishDialog.addEventListener('close', () => {
+      if (!publishDialog.open) this.clearSecrets(publishDialog.id);
+    });
+    $('publishing-keys-dialog').addEventListener('close', () =>
+      this.clearSecrets('publishing-keys-dialog'),
+    );
     window.addEventListener('hashchange', () => {
       $<HTMLDialogElement>('own-discard-dialog').close();
-      if (this.publishOrigin && location.hash !== this.publishOrigin.route) {
-        this.publishOrigin = null;
-        $<HTMLDialogElement>('own-publish-dialog').close();
-      }
-      const old = this.id;
-      if (this.sessions.get(old)?.edits !== this.sessions.get(old)?.saved)
-        void this.flush(old).catch(() => {});
+      if (this.publishOrigin && location.hash !== this.publishOrigin.route) this.closePublish();
       this.render(this.state, this.connected);
     });
   }
-  private discardConfirmation: { id: string; revision: number; sequence: string } | null = null;
+  private discardConfirmation: SynchronizationTarget | null = null;
 
   private async openSynchronization() {
-    const id = this.id;
+    const id = this.id,
+      session = this.session();
+    if (!session) return;
     try {
       await this.flush(id);
-      const post = this.post(),
-        session = this.session(),
-        sync = post?.synchronization;
-      if (id !== this.id || !post || !session || !sync) return;
-      const target = { id, revision: session.revision, sequence: sync.sequence };
+      const sync = this.post()?.synchronization;
+      if (id !== this.id || this.session() !== session || !sync) return;
+      const target = {
+        id,
+        instance: session.instance,
+        revision: session.revision,
+        sequence: sync.sequence,
+      };
       if (sync.conflict) {
         this.discardConfirmation = target;
         $('own-discard-message').textContent =
@@ -396,10 +444,7 @@ export class PublishingUI {
     }
   }
 
-  private async synchronize(
-    target: { id: string; revision: number; sequence: string },
-    discard: boolean,
-  ) {
+  private async synchronize(target: SynchronizationTarget, discard: boolean) {
     const button = $<HTMLButtonElement>(discard ? 'own-discard-submit' : 'own-sync-action');
     button.disabled = true;
     try {
@@ -407,6 +452,7 @@ export class PublishingUI {
       if (
         this.id !== target.id ||
         session?.revision !== target.revision ||
+        session.instance !== target.instance ||
         session.edits !== session.saved ||
         this.post()?.synchronization?.sequence !== target.sequence
       )
@@ -417,7 +463,8 @@ export class PublishingUI {
     } catch (error) {
       if (discard && this.discardConfirmation === target)
         $('own-discard-error').textContent = String(error);
-      else if (this.id === target.id) this.error(error);
+      else if (this.id === target.id && this.session()?.instance === target.instance)
+        this.error(error);
     } finally {
       button.disabled = false;
     }
@@ -431,6 +478,7 @@ export class PublishingUI {
     if (
       confirmation &&
       (confirmation.id !== post.id ||
+        confirmation.instance !== post.instance ||
         confirmation.sequence !== sync?.sequence ||
         confirmation.revision !== post.revision)
     )
@@ -454,18 +502,57 @@ export class PublishingUI {
       !session || pending || !this.connected || (!!sync?.downloading && !sync.error);
   }
 
+  private closePublish() {
+    this.publishOrigin = null;
+    $<HTMLDialogElement>('own-publish-dialog').close();
+  }
+  private dropSession(id: string) {
+    this.sessions.delete(id);
+    if (this.publishOrigin?.id === id) this.closePublish();
+  }
+  private showUnsavedText(id: string) {
+    const details = $<HTMLDetailsElement>('own-unsaved');
+    const text = details.querySelector('textarea')!;
+    const content = this.unsavedText.get(id) ?? '';
+    if (text.value !== content) {
+      details.open = false;
+      text.value = content;
+    }
+    details.hidden = !content;
+  }
   private forget(id: string) {
     const session = this.sessions.get(id);
     if (session?.timer) clearTimeout(session.timer);
-    this.sessions.delete(id);
+    if (session && session.edits !== session.saved && !this.removing.has(id)) {
+      // A different tab removed this post. Keep text for manual recovery
+      // in this tab only, never as an editable draft of a later restore.
+      const pages = session.draft.pages.map((p) => p.title + '\n' + p.body);
+      this.unsavedText.set(id, [this.unsavedText.get(id), ...pages].filter(Boolean).join('\n\n'));
+    }
+    this.removing.delete(id);
+    if (this.opened?.id === id) this.opened = undefined;
+    this.dropSession(id);
     this.publishedDates.delete(id);
-    this.epochs.set(id, (this.epochs.get(id) || 0) + 1);
-    if (this.loading === id) this.loading = '';
+    if (this.loading?.id === id) this.loading = undefined;
+    if (this.id === id) {
+      this.loadError = '';
+      this.current = 0;
+      this.trail = [];
+      this.readRoute = undefined;
+      this.pendingEdit = null;
+      this.metadataKey = '';
+      this.content.leave();
+      this.reader.header.reset();
+      this.reader.content('removed', null);
+      this.reader.entries([], false);
+      if (this.discardConfirmation?.id === id) $<HTMLDialogElement>('own-discard-dialog').close();
+    }
   }
   async removePost(id: string, remove: () => Promise<unknown>) {
     if (!this.connected || !this.state?.ready) throw Error('Server disconnected');
     if (this.removing.has(id)) throw Error('Post removal already running');
-    this.removing.add(id);
+    const removal = { instance: this.post()?.instance };
+    this.removing.set(id, removal);
     const session = this.sessions.get(id);
     if (session?.timer) {
       clearTimeout(session.timer);
@@ -479,11 +566,11 @@ export class PublishingUI {
       if (!this.connected) throw Error('Server disconnected');
       await remove();
       removed = true;
-      this.forget(id);
+      if (this.sessions.get(id) === session) this.forget(id);
     } finally {
-      this.removing.delete(id);
+      if (this.removing.get(id) === removal) this.removing.delete(id);
+      if (this.id === id && !this.removing.has(id)) $('own-view').inert = false;
       if (!removed) {
-        if (this.id === id) $('own-view').inert = false;
         if (
           this.connected &&
           session &&
@@ -503,6 +590,10 @@ export class PublishingUI {
   }
   private session() {
     return this.sessions.get(this.id);
+  }
+  private importTask() {
+    const session = this.session();
+    return session && importing({ kind: 'own', id: this.id, instance: session.instance });
   }
   private page() {
     return this.session()?.draft.pages.find((p) => p.id === this.current);
@@ -546,6 +637,7 @@ export class PublishingUI {
           const value = await api({
             action: 'save_draft',
             id,
+            instance: s.instance,
             revision: s.revision,
             draft,
           });
@@ -593,7 +685,7 @@ export class PublishingUI {
         e.kind === 'page'
           ? button(name, () => this.openPage(e.page), 'link')
           : this.reading && (e.kind === 'torrent' || e.kind === 'stored_torrent')
-            ? button(name, () => void this.downloadOwn(e), 'link')
+            ? button(name, () => void this.downloadOwn(e, 'page'), 'link')
             : element('span', name);
       label.classList.add('own-entry-name');
       row.append(
@@ -627,7 +719,7 @@ export class PublishingUI {
       const up = button(
         '↑',
         () => {
-          [p.entries[i - 1], p.entries[i]] = [p.entries[i], p.entries[i - 1]];
+          if (!moveEntryUp(p, i)) return;
           this.changed();
           this.drawEntries();
         },
@@ -635,20 +727,12 @@ export class PublishingUI {
       );
       up.dataset.variant = 'ghost';
       up.dataset.size = 'icon-sm';
-      up.disabled = i === 0;
+      up.toggleAttribute('data-first-entry', i === 0);
       up.setAttribute('aria-label', `Move ${name} up`);
       const remove = button(
         '×',
         () => {
-          p.entries.splice(i, 1);
-          const reachable = new Set<number>();
-          const walk = (id: number) => {
-            reachable.add(id);
-            for (const e of s.draft.pages.find((p) => p.id === id)?.entries || [])
-              if (e.kind === 'page') walk(e.page);
-          };
-          walk(s.draft.root);
-          s.draft.pages = s.draft.pages.filter((p) => reachable.has(p.id));
+          removeEntry(s.draft, p, i);
           this.changed();
           this.drawEntries();
         },
@@ -667,44 +751,55 @@ export class PublishingUI {
       empty.append(header);
       container.append(empty);
     }
-    if (importing({ kind: 'own', id: this.id }) || this.importPreparing.has(this.id))
-      for (const input of container.querySelectorAll<
-        HTMLInputElement | HTMLButtonElement | HTMLSelectElement
-      >('input,button,select'))
-        input.disabled = true;
+    this.updateEditorControls();
+  }
+  private updateEditorControls() {
+    const post = this.post();
+    const disabled =
+      !this.connected ||
+      !this.session() ||
+      !post ||
+      (!post.synchronization && !!post.restoration) ||
+      !!this.session()?.importing;
+    for (const input of document.querySelectorAll<
+      HTMLInputElement | HTMLTextAreaElement | HTMLButtonElement | HTMLSelectElement
+    >(
+      '#own-editor input, #own-editor textarea, #own-add-files, #own-new-page, #own-entries button, #own-entries select',
+    ))
+      input.disabled = disabled || input.hasAttribute('data-first-entry');
   }
   private draw() {
     const s = this.session(),
-      p = this.page();
+      p = this.page(),
+      editing = !!s && !this.reading,
+      reading = !!s && this.reading;
     this.localHistory.update(
       'own',
-      this.reading && !torrentRoute() ? this.id : null,
+      reading && !torrentRoute() ? this.id : null,
       this.state,
       this.connected,
     );
     $('own-post-help').textContent = [this.id, this.post()?.magnet].filter(Boolean).join('\n');
-    $('own-editor').hidden = this.reading;
-    $('own-preview').hidden = !this.reading;
-    $('own-contents-heading').hidden = this.reading;
-    $('own-entries').hidden = this.reading;
-    $('own-editor-actions').hidden = this.reading;
-    action(
-      $('own-toggle'),
-      this.reading ? 'pencil' : 'book-open',
-      this.reading ? 'Edit' : 'Public view',
-    );
-    const actions = this.reading ? $('own-top-actions') : $('own-editor-actions').lastElementChild!;
-    const before = this.reading ? $('own-toggle') : null;
+    $('own-editor').hidden = !editing;
+    $('own-preview').hidden = !reading;
+    $('own-contents-heading').hidden = !editing;
+    $('own-entries').hidden = !editing;
+    $('own-editor-actions').hidden = !editing;
+    $('own-breadcrumb').hidden = !editing || this.trail.length < 2;
+    action($('own-toggle'), reading ? 'pencil' : 'book-open', reading ? 'Edit' : 'Public view');
+    // During a load the previous post is hidden, but a running job can still be cancelled.
+    const actions = editing ? $('own-editor-actions').lastElementChild! : $('own-top-actions');
+    const before = editing ? null : $('own-toggle');
     for (const id of ['own-retry', 'own-publish']) {
       const control = $(id);
       if (control.parentElement !== actions) actions.insertBefore(control, before);
     }
-    $('own-add-files').closest<HTMLElement>('.file-menu')!.hidden = this.reading;
-    $('own-new-page').hidden = this.reading;
+    $('own-add-files').closest<HTMLElement>('.file-menu')!.hidden = !editing;
+    $('own-new-page').hidden = !editing;
     const header = this.reader.header,
       topActions = $('own-top-actions');
-    this.reader.actions.hidden = !this.reading;
-    const target = this.reading ? header.identity : this.ownHeadingRow;
+    this.reader.actions.hidden = !reading;
+    const target = reading ? header.identity : this.ownHeadingRow;
     if (this.ownIdentity.parentElement !== target) {
       const focused =
         document.activeElement instanceof HTMLElement &&
@@ -713,7 +808,7 @@ export class PublishingUI {
           document.activeElement === $('own-copy'))
           ? document.activeElement
           : null;
-      if (this.reading) {
+      if (reading) {
         header.adopt(this.ownIdentity);
         this.reader.toolbar.prepend($('own-copy'));
         this.reader.actions.append(topActions);
@@ -723,11 +818,10 @@ export class PublishingUI {
         topActions.prepend($('own-copy'));
         this.ownHeadingRow.append(topActions);
       }
-      this.ownHeadingRow.hidden = this.reading;
+      this.ownHeadingRow.hidden = reading;
       focused?.focus({ preventScroll: true });
     }
-    if (this.reading) {
-      $('own-breadcrumb').hidden = true;
+    if (reading) {
       this.drawReading();
       return;
     }
@@ -736,7 +830,6 @@ export class PublishingUI {
     $<HTMLInputElement>('own-title').value = p.title;
     $<HTMLTextAreaElement>('own-body').value = p.body;
     const crumbs = $('own-breadcrumb');
-    crumbs.hidden = this.trail.length < 2;
     crumbs.replaceChildren();
     const list = element('ol', '');
     crumbs.append(list);
@@ -784,19 +877,27 @@ export class PublishingUI {
       Number.isSafeInteger(id) && this.session()?.draft.pages.some((p) => p.id === id) ? id! : 0;
     if (value === undefined && this.current) {
       history.replaceState(history.state, '', this.readHref(this.current));
-      this.readRoute = location.hash;
+      this.readRoute = new DraftVisit();
       this.position.enter();
     }
   }
-  private rememberIds(value: any) {
-    const s = this.session();
+  private rememberIds(id: string, value: any) {
+    const s = this.sessions.get(id);
     if (!s) return;
-    this.publishedDates.set(this.id, {
-      dates: value.published_dates || {},
+    // A deleted page still has a previous version and a creation date in the published post.
+    const dates = value.published_dates || {};
+    for (const page of Object.keys(dates)) s.pageIds.add(Number(page));
+    for (const page of value.reserved_page_ids ?? []) s.pageIds.add(page);
+    this.publishedDates.set(id, {
+      dates,
+      revision: value.revision,
       differs: !!value.draft_differs,
     });
+    this.rememberTorrents(s.draft, value);
+  }
+  private rememberTorrents(draft: Draft, value: any) {
     for (const meta of value.torrent_ids || []) {
-      const local = s.draft.pages.find((p) => p.id === meta.page)?.entries[meta.index];
+      const local = draft.pages.find((p) => p.id === meta.page)?.entries[meta.index];
       const remote = value.draft.pages.find((p: Page) => p.id === meta.page)?.entries[meta.index];
       if (
         local?.kind === 'stored_torrent' &&
@@ -829,10 +930,30 @@ export class PublishingUI {
     };
     return find(draft.root, []);
   }
+  private retainDownloads(page?: Page) {
+    if (!page || !torrentRoute()) {
+      this.readRoute?.retain(page?.entries ?? []);
+      return;
+    }
+    const id = routeParts()[6],
+      digest = routeQuery().get('sha256');
+    const entry = page.entries.find(
+      (e): e is TorrentEntry =>
+        (e.kind === 'torrent' || e.kind === 'stored_torrent') &&
+        this.torrentIds.get(e.data) === id &&
+        (digest === null || (e.kind === 'stored_torrent' && e.data.sha256 === digest)),
+    );
+    this.readRoute?.retain(entry ? [entry] : []);
+    return entry;
+  }
   private drawReading() {
     const s = this.session(),
-      p = this.page();
-    if (!s) return;
+      p = this.page(),
+      visit = this.readRoute;
+    if (!s || !visit) return;
+    const current = () => this.readRoute === visit && location.hash === visit.hash;
+    if (visit.bodyRequest?.body !== p?.body) visit.bodyRequest = undefined;
+    const selected = this.retainDownloads(p);
     if (!p) {
       this.content.leave();
       this.reader.header.update({
@@ -854,31 +975,29 @@ export class PublishingUI {
       name: s.draft.pages.find((p) => p.id === id)?.title || 'Page',
       href: this.readHref(id),
     }));
-    const key = `${this.id}/${s.revision}/${s.edits}/${this.post()?.published_revision}`;
+    const key = `${s.instance ?? this.id}/${s.revision}/${s.edits}/${this.post()?.published_revision}`;
     if (this.connected && s.edits === s.saved && this.metadataKey !== key) {
       this.metadataKey = key;
       const id = this.id;
-      void api({ action: 'get_post', id })
+      void api({ action: 'get_post', id, instance: s.instance })
         .then((value) => {
-          if (id === this.id) {
-            this.rememberIds(value);
-            if (this.reading) this.drawReading();
-          }
+          // The originating session may be cached while another view is active.
+          if (this.sessions.get(id) !== s || this.metadataKey !== key) return;
+          this.rememberIds(id, value);
+          if (this.id === id && this.reading) this.drawReading();
         })
         .catch((e) => {
-          if (id === this.id) this.error(e);
+          if (this.metadataKey !== key || this.sessions.get(id) !== s) return;
+          if (current()) this.error(e);
           this.metadataKey = '';
         });
     }
     const nested = torrentRoute();
     if (nested) {
-      const parts = location.hash.split('/'),
+      const parts = routeParts(),
+        query = routeQuery(),
         rootId = parts[6];
-      const entry = p.entries.find(
-        (e): e is TorrentEntry =>
-          (e.kind === 'torrent' || e.kind === 'stored_torrent') &&
-          this.torrentIds.get(e.data) === rootId,
-      );
+      const entry = selected;
       if (!entry) {
         this.content.leave();
         this.reader.header.update({
@@ -897,10 +1016,12 @@ export class PublishingUI {
         if (/^[0-9a-f]{40}$/.test(parts[i]))
           crumbs.push({
             name: this.state?.transfers.find((t) => t.id === parts[i])?.name || 'Catalog',
-            href: parts.slice(0, i + 1).join('/'),
+            href: withQuery(parts.slice(0, i + 1).join('/'), query),
           });
       this.content.render({
         id: nested.id,
+        sourceDigest:
+          nested.id === rootId && entry.kind === 'stored_torrent' ? entry.data.sha256 : undefined,
         parent: nested.id === rootId ? undefined : nested.parent,
         post: this.id,
         state: this.state,
@@ -908,23 +1029,22 @@ export class PublishingUI {
         crumbs,
         position: this.position,
         source: this.post()?.title,
-        signature: `${s.revision}/${s.edits}/${s.saved}`,
-        load: (offset) =>
+        signature: `${s.instance ?? this.id}/${s.revision}/${s.edits}/${s.saved}`,
+        load:
           nested.id !== rootId
-            ? this.host.call(
-                { type: 'read_content', id: nested.id, parent: nested.parent, offset },
-                false,
-              )
-            : this.state?.transfers.some((t) => t.id === nested.id)
-              ? this.host.call({ type: 'read_content', id: nested.id, offset }, false)
-              : api({
-                  action: 'inspect_entry',
-                  id: this.id,
-                  page: p.id,
-                  infohash: nested.id,
-                  sha256: entry.kind === 'stored_torrent' ? entry.data.sha256 : undefined,
-                }),
-        download: nested.id === rootId ? () => this.downloadOwn(entry) : undefined,
+            ? undefined
+            : (offset) =>
+                this.state?.transfers.some((t) => t.id === nested.id)
+                  ? this.host.call({ type: 'read_content', id: nested.id, offset }, false)
+                  : api({
+                      action: 'inspect_entry',
+                      id: this.id,
+                      instance: s.instance,
+                      page: p.id,
+                      infohash: nested.id,
+                      sha256: entry.kind === 'stored_torrent' ? entry.data.sha256 : undefined,
+                    }),
+        download: nested.id === rootId ? () => this.downloadOwn(entry, 'header') : undefined,
       });
       return;
     }
@@ -941,11 +1061,32 @@ export class PublishingUI {
       hasPublished = !!published && Object.hasOwn(published.dates, String(p.id));
     this.reader.dates(
       hasPublished
-        ? { ...published!.dates[p.id], last_published: published!.differs || s.edits !== s.saved }
+        ? {
+            ...published.dates[p.id],
+            // A save can finish before get_post confirms the dates for its revision.
+            last_published:
+              published.differs || published.revision !== s.revision || s.edits !== s.saved,
+          }
         : null,
       publisher(this.state, this.post()?.magnet),
     );
     const tree = this.bodyCache.get(p.body) || null;
+    // Different .torrent files can describe the same payload. Keep existing
+    // links for unambiguous entries and bind a variant to its bytes, not its index.
+    const variants = new Map<string, Set<string>>();
+    for (const entry of p.entries) {
+      if (entry.kind !== 'stored_torrent') continue;
+      const { infohash, sha256 } = entry.data;
+      let hashes = variants.get(infohash);
+      if (!hashes) variants.set(infohash, (hashes = new Set()));
+      hashes.add(sha256);
+    }
+    const entryHref = (entry: TorrentEntry, id: string) => {
+      const href = torrentLink(id, this.readHref(p.id));
+      return entry.kind === 'stored_torrent' && (variants.get(id)?.size ?? 0) > 1
+        ? withQuery(href, new URLSearchParams({ sha256: entry.data.sha256 }))
+        : href;
+    };
     const draftEntry = (name: string) =>
       p.entries.find(
         (e) =>
@@ -954,7 +1095,7 @@ export class PublishingUI {
             : s.draft.pages.find((page) => page.id === e.page)?.title + '.torrent') === name,
       );
     this.reader.content(
-      `${this.id}/${p.id}`,
+      `${s.instance ?? this.id}/${p.id}`,
       tree,
       (target) => {
         if (target.startsWith('magnet:')) return () => this.link(target);
@@ -970,12 +1111,12 @@ export class PublishingUI {
           return () => {
             const id = this.torrentIds.get(entry.data);
             if (id && this.state?.transfers.some((t) => t.id === id))
-              location.hash = this.readHref(p.id) + '/torrent/' + id;
-            else void this.downloadOwn(entry);
+              location.hash = entryHref(entry, id);
+            else void this.downloadOwn(entry, 'page');
           };
         return null;
       },
-      ownImages(this.id, p.id, s.revision, s.edits, s.saved),
+      ownImages(this.id, p.id, s.revision, s.edits, s.saved, s.instance),
       {
         state: this.state,
         relative: (path) => {
@@ -1011,45 +1152,65 @@ export class PublishingUI {
         kind: 'torrent',
         size: t?.total,
         libraryTarget: id ? { kind: 'torrent', id } : undefined,
-        href: id ? this.readHref(p.id) + '/torrent/' + id : undefined,
+        sourceDigest: e.kind === 'stored_torrent' ? e.data.sha256 : undefined,
+        href: id ? entryHref(e, id) : undefined,
         label: t ? undefined : 'Download',
         disabled: !id,
-        actionDisabled: !this.connected || !id || this.adding.has(e.data),
-        action: () => void this.downloadOwn(e),
+        actionDisabled: !this.connected || !id || visit.downloads.has(attachmentKey(e)),
+        action: () => void this.downloadOwn(e, 'page'),
       };
     });
     this.reader.entries(entries, !!tree || !p.body);
     this.position.patch({ trail });
     if (tree || !p.body) this.position.restore();
-    if (p.body && !tree && this.connected && this.bodyRequest !== p.body) {
-      const body = p.body,
-        route = location.hash;
-      this.bodyRequest = body;
+    if (p.body && !tree && this.connected && !visit.bodyRequest) {
+      const body = p.body;
+      const request = { body };
+      visit.bodyRequest = request;
+      const showing = () =>
+        current() && visit.bodyRequest === request && this.page()?.body === body;
       void api({ action: 'preview', body })
         .then((value: { body: MarkdownNode }) => {
           this.bodyCache.set(body, value.body);
-          if (location.hash === route && this.reading && this.page()?.body === body)
-            this.drawReading();
+          if (showing()) this.drawReading();
         })
         .catch((e) => {
-          if (location.hash === route) this.error(e);
+          if (showing()) this.error(e);
         })
         .finally(() => {
-          if (this.bodyRequest === body) this.bodyRequest = '';
+          if (visit.bodyRequest === request) visit.bodyRequest = undefined;
         });
     }
   }
-  private async downloadOwn(entry: TorrentEntry) {
+  // The header handles its own errors. A row reports only errors that still
+  // belong to the same visit and attachment.
+  private async downloadOwn(entry: TorrentEntry, source: 'page' | 'header') {
     const id = this.torrentIds.get(entry.data),
-      route = location.hash;
-    if (!id || !this.connected || this.adding.has(entry.data)) return;
-    if (this.state?.transfers.some((t) => t.id === id)) return;
-    this.adding.add(entry.data);
+      visit = this.readRoute,
+      page = this.page(),
+      post = this.id,
+      instance = this.session()?.instance;
+    const key = attachmentKey(entry);
+    const registered = () => this.state?.transfers.some((t) => t.id === id);
+    if (!id || !visit || !page || !this.connected || visit.downloads.has(key) || registered())
+      return;
+    const request = Symbol();
+    if (visit.downloadError?.key === key) visit.downloadError = undefined;
+    visit.downloads.set(key, request);
+    const selected = async () => {
+      // A concurrent save hides the draft until its attachments are known.
+      // Wait for that revision before either dispatching or reporting an error.
+      while (this.readRoute === visit && this.loading?.id === post) await this.loading.ready;
+      return (
+        this.readRoute === visit &&
+        location.hash === visit.hash &&
+        !!this.post() &&
+        this.page()?.id === page.id &&
+        visit.downloads.get(key) === request
+      );
+    };
     this.drawReading();
-    const post = this.id,
-      page = this.page();
     try {
-      if (!page) return;
       const data =
         entry.kind === 'torrent'
           ? entry.data
@@ -1057,17 +1218,25 @@ export class PublishingUI {
               await api({
                 action: 'inspect_entry',
                 id: post,
+                instance,
                 page: page.id,
                 infohash: id,
                 sha256: entry.data.sha256,
               })
             ).source;
-      await this.addTorrent(data, id, post);
-    } catch (e) {
-      if (location.hash === route) this.error(e);
+      if ((await selected()) && !registered()) await this.addTorrent(data, id, post, instance);
+    } catch (error) {
+      if (!(await selected())) return;
+      if (source === 'header') throw error;
+      if (!registered()) {
+        visit.downloadError = { key, id, message: String(error) };
+        this.error(error);
+      }
     } finally {
-      this.adding.delete(entry.data);
-      if (location.hash === route) this.drawReading();
+      if (visit.downloads.get(key) === request) {
+        visit.downloads.delete(key);
+        if (this.readRoute === visit && location.hash === visit.hash) this.drawReading();
+      }
     }
   }
 
@@ -1075,15 +1244,28 @@ export class PublishingUI {
     this.state = state;
     this.connected = connected;
     if (state) {
-      for (const id of this.sessions.keys())
-        if (!state.publishing.posts.some((f) => f.id === id)) this.forget(id);
-      if (this.loading && !state.publishing.posts.some((f) => f.id === this.loading))
-        this.forget(this.loading);
+      // A restore can reuse both the ID and the revision between snapshots.
+      const current = (id: string, instance?: string) =>
+        state.publishing.posts.some((f) => f.id === id && f.instance === instance);
+      for (const [id, session] of this.sessions)
+        if (!current(id, session.instance)) this.forget(id);
+      if (this.opened && !current(this.opened.id, this.opened.instance))
+        this.forget(this.opened.id);
+      const loading = this.loading;
+      if (loading && !current(loading.id, loading.instance)) this.forget(loading.id);
+    }
+    // A snapshot can render the new route before hashchange runs. Queue
+    // the outgoing draft's save while it still owns the editor.
+    const routeChanged = this.readRoute?.hash !== location.hash;
+    if (routeChanged && this.readRoute) {
+      const session = this.session();
+      if (session && session.edits !== session.saved) void this.flush(this.id).catch(() => {});
     }
     if (this.pendingEdit?.route !== location.hash) this.pendingEdit = null;
     const route = location.hash.split('/'),
       active = route[1] === 'own';
     $('own-view').hidden = !active;
+    if (this.unsavedText.size) this.showUnsavedText(active ? route[2] : '');
     if (active) {
       $('transfer-view').hidden = true;
       $('post-view').hidden = true;
@@ -1095,13 +1277,14 @@ export class PublishingUI {
       this.localHistory.update('own', null, state, connected);
       this.content.leave();
       this.position.leave();
-      this.readRoute = '';
+      this.readRoute = undefined;
       $('own-publication-help').hidden = true;
       this.id = '';
       return;
     }
     const id = route[2] || '';
     if (this.id !== id) {
+      this.loadError = '';
       $('own-publication-help').hidden = true;
       this.id = id;
       this.trail = [];
@@ -1110,8 +1293,11 @@ export class PublishingUI {
     }
     this.reading = route[3] === 'read';
     if (!this.reading) this.position.leave();
-    const routeChanged = this.readRoute !== location.hash;
-    this.readRoute = location.hash;
+    if (routeChanged) {
+      // Even identical .torrent bytes in another post have a different owner.
+      this.reader.entries([], false);
+      this.readRoute = new DraftVisit();
+    }
     if (this.reading) {
       this.position.enter();
       if (this.session()) this.readPage();
@@ -1121,6 +1307,7 @@ export class PublishingUI {
     $('own-view').toggleAttribute('data-unavailable', !f);
     $('own-unavailable').hidden = !!f;
     if (!f) {
+      this.readRoute = undefined;
       this.content.leave();
       this.position.leave();
       $('own-unavailable').querySelector('h3')!.textContent = state
@@ -1128,17 +1315,17 @@ export class PublishingUI {
         : 'Loading…';
       return;
     }
+    this.opened = { id, instance: f.instance };
     let session = this.sessions.get(id);
-    const importingFiles = this.importPreparing.has(id) || !!importing({ kind: 'own', id });
     let previousPage: { id: number; title: string } | undefined;
     if (
       session &&
       f.revision > session.revision &&
       session.edits === session.saved &&
-      !importingFiles
+      !session.importing
     ) {
       previousPage = session.draft.pages.find((page) => page.id === this.current);
-      this.sessions.delete(id);
+      this.dropSession(id);
       this.current = 0;
       session = undefined;
     }
@@ -1152,10 +1339,9 @@ export class PublishingUI {
         : f.title;
     $('own-heading').textContent = title || 'Own post';
     this.indicator();
-    $<HTMLButtonElement>('own-toggle').disabled = !!this.pendingEdit;
+    $<HTMLButtonElement>('own-toggle').disabled = !session || !!this.pendingEdit;
     $('own-retry').hidden = !f?.operation || f.next_retry_at === null;
-    const task = importing({ kind: 'own', id: this.id }),
-      preparing = this.importPreparing.has(this.id) || !!restoration;
+    const task = this.importTask();
     action(
       $('own-publish'),
       task || f?.operation != null ? 'x' : 'arrow-up',
@@ -1163,24 +1349,19 @@ export class PublishingUI {
     );
     if (task && session)
       $('own-draft-status').textContent = `Importing · ${task.done} / ${task.total}`;
-    for (const input of $('own-editor').querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-      'input,textarea',
-    ))
-      input.disabled = !!task || preparing || !session || !connected;
-    for (const id of ['own-add-files', 'own-new-page'])
-      $(id).toggleAttribute('disabled', !!task || preparing || !session || !connected);
-    for (const input of $('own-entries').querySelectorAll<
-      HTMLInputElement | HTMLButtonElement | HTMLSelectElement
-    >('input,button,select'))
-      if (task || preparing) input.disabled = true;
-    const blocked = !connected || !!restoration;
-    $<HTMLButtonElement>('own-retry').disabled = blocked;
-    // Do not open a publication dialog for a route that Edit is about to leave.
-    $<HTMLButtonElement>('own-publish').disabled =
-      blocked ||
-      (!task && (!!f.synchronization || preparing || (!!this.pendingEdit && f.operation == null)));
+    this.updateEditorControls();
+    this.updatePublicationControls(f, task);
+    const visit = this.readRoute;
+    if (visit?.downloadError && state?.transfers.some((t) => t.id === visit.downloadError?.id))
+      visit.downloadError = undefined;
     const problem =
-      this.session()?.error || (restoration && restoration.error) || state?.publishing.error || '';
+      this.loadError ||
+      session?.error ||
+      (restoration && restoration.error) ||
+      state?.publishing.error ||
+      state?.publishing.cleanup_warnings?.[id] ||
+      visit?.downloadError?.message ||
+      '';
     if ($('own-error').firstElementChild!.textContent !== problem)
       $('own-error').firstElementChild!.textContent = problem;
     $('own-error').hidden = !problem;
@@ -1191,51 +1372,79 @@ export class PublishingUI {
         (f.published_revision > 0 && session.revision > f.published_revision
           ? ' · Unpublished changes'
           : '');
-    if (!session && id && this.loading !== id) {
-      this.loading = id;
-      const epoch = this.epochs.get(id) || 0;
-      void api({ action: 'get_post', id })
-        .then((value) => {
-          if (
-            (this.epochs.get(id) || 0) !== epoch ||
-            !this.state?.publishing.posts.some((f) => f.id === id)
-          )
-            return;
-          this.sessions.set(id, {
-            draft: value.draft,
-            revision: value.revision,
-            edits: 0,
-            saved: 0,
-            queue: Promise.resolve(),
-            timer: null,
-            error: '',
-          });
-          if (this.id === id) {
-            const page =
-              previousPage &&
-              value.draft.pages.find(
-                (p: Page) => p.id === previousPage.id && p.title === previousPage.title,
-              );
-            this.current = page?.id ?? value.draft.root;
-            this.trail = this.findTrail(this.current) ?? [this.current];
-            this.rememberIds(value);
-            if (this.reading) this.readPage();
-            this.draw();
-            this.render(this.state, this.connected);
-          }
-        })
-        .catch((e) => {
-          if (this.id === id && (this.epochs.get(id) || 0) === epoch && this.post()) this.error(e);
-        })
-        .finally(() => {
-          if (this.loading === id && (this.epochs.get(id) || 0) === epoch) this.loading = '';
-        });
+    if (!session && id && this.loading?.id !== id) {
+      this.loadDraft(f, previousPage);
     } else if (session && !this.current && !this.reading) {
       this.current = session.draft.root;
       this.trail = [this.current];
       this.draw();
     }
-    if (session && (this.reading || routeChanged)) this.draw();
+    if (!session || this.reading || routeChanged) this.draw();
+  }
+  private loadDraft(
+    post: OwnPost,
+    previousPage?: { id: number; title: string },
+    confirming = false,
+  ) {
+    const { id, instance } = post;
+    const ready: Promise<void> = api({ action: 'get_post', id, instance })
+      .then((value) => {
+        if (this.loading?.ready !== ready) return;
+        const latest = this.state?.publishing.posts.find((p) => p.id === id);
+        if (!latest) return;
+        // An inspection can complete while this response is in flight.
+        // Confirm the selection once against the saved draft: another tab's
+        // next save may already be visible to get_post but not yet to SSE.
+        const pending = this.id === id && this.readRoute?.downloads.size;
+        if (
+          (latest.revision > post.revision && value.revision < latest.revision) ||
+          (pending && !confirming)
+        ) {
+          // A replacement in an intermediate draft ends a click even if the
+          // next save restores the original attachment. Never display this draft.
+          if (pending) {
+            this.rememberTorrents(value.draft, value);
+            this.retainDownloads(value.draft.pages.find((p: Page) => p.id === previousPage?.id));
+          }
+          this.loadDraft(latest, previousPage, true);
+          return;
+        }
+        this.sessions.set(id, {
+          instance,
+          draft: value.draft,
+          pageIds: new Set(value.draft.pages.map((p: Page) => p.id)),
+          revision: value.revision,
+          edits: 0,
+          saved: 0,
+          queue: Promise.resolve(),
+          timer: null,
+          error: '',
+        });
+        this.rememberIds(id, value);
+        if (this.id === id) {
+          this.loadError = '';
+          const page =
+            previousPage &&
+            value.draft.pages.find(
+              (p: Page) => p.id === previousPage.id && p.title === previousPage.title,
+            );
+          this.current = page?.id ?? value.draft.root;
+          this.trail = this.findTrail(this.current) ?? [this.current];
+          if (this.reading) this.readPage();
+          this.draw();
+          this.render(this.state, this.connected);
+        }
+      })
+      .catch((e) => {
+        if (this.id === id && this.loading?.ready === ready && this.post()) {
+          this.loadError = String(e);
+          this.error(e);
+        }
+      })
+      .finally(() => {
+        if (this.loading?.ready === ready) this.loading = undefined;
+      });
+    this.loading = { id, instance, ready };
   }
   private restorationLabel(f: OwnPost) {
     const r = f.restoration!;
@@ -1336,16 +1545,32 @@ export class PublishingUI {
     if ($('own-status').textContent !== label) $('own-status').textContent = label;
   }
   private openPublish: () => Promise<void> = async () => {};
+  private publicationTarget(post = this.post()) {
+    return `${post?.instance ?? this.id}/${post?.operation}`;
+  }
+  private updatePublicationControls(f: OwnPost, task = this.importTask()) {
+    const blocked = !this.connected || (!f.synchronization && !!f.restoration);
+    const sending = this.publicationRequests.has(this.publicationTarget(f));
+    $<HTMLButtonElement>('own-retry').disabled = blocked || sending;
+    // Do not open a publication dialog for a route that Edit is about to leave.
+    $<HTMLButtonElement>('own-publish').disabled =
+      blocked ||
+      (!task &&
+        (sending ||
+          !!f.synchronization ||
+          this.session()?.importing ||
+          ((!this.session() || !!this.pendingEdit) && f.operation == null)));
+  }
   private intent() {
     const f = this.post();
-    return importing({ kind: 'own', id: this.id })
-      ? 'import/' + this.id
-      : f?.operation != null
-        ? `cancel/${this.id}/${f.operation}`
-        : 'publish/' + this.id;
+    const task = this.importTask();
+    if (task) return { target: task };
+    if (f?.operation != null) return `cancel/${this.publicationTarget(f)}`;
+    const session = this.session();
+    return session ? { target: session.draft, version: session.edits } : '';
   }
   private async submit() {
-    const task = importing({ kind: 'own', id: this.id });
+    const task = this.importTask();
     if (task) {
       task.cancel();
       return;
@@ -1360,13 +1585,18 @@ export class PublishingUI {
     const id = this.id,
       p = this.page(),
       s = this.session();
-    if (!p || !s || this.importPreparing.has(id) || importing({ kind: 'own', id })) return;
-    this.importPreparing.add(id);
+    if (!p || !s || s.importing) return;
+    s.importing = true;
     this.render(this.state, this.connected);
     try {
       await this.flush(id);
-      const value = await importFiles({ kind: 'own', id }, p.id, s.revision, files, () =>
-        this.render(this.state, this.connected),
+      if (this.sessions.get(id) !== s) return;
+      const value = await importFiles(
+        { kind: 'own', id, instance: s.instance },
+        p.id,
+        s.revision,
+        files,
+        () => this.render(this.state, this.connected),
       );
       if (this.sessions.get(id) === s) {
         s.revision = value.revision;
@@ -1374,11 +1604,13 @@ export class PublishingUI {
         if (this.id === id) this.draw();
       }
     } catch (e) {
-      s.error = String(e);
-      if (this.id === id) this.error(e);
+      if (this.sessions.get(id) === s) {
+        s.error = String(e);
+        if (this.id === id) this.error(e);
+      }
     } finally {
-      this.importPreparing.delete(id);
-      if (this.id === id) {
+      s.importing = false;
+      if (this.id === id && this.session() === s) {
         this.draw();
         this.render(this.state, this.connected);
       }
@@ -1387,13 +1619,22 @@ export class PublishingUI {
   private async publicationAction(action: 'retry_publication' | 'cancel_publication') {
     const f = this.post();
     if (!this.connected || f?.operation == null) return;
-    const id = f.id,
-      operation = f.operation;
+    const target = this.publicationTarget(f);
+    if (this.publicationRequests.has(target)) return;
+    this.publicationRequests.add(target);
+    let succeeded = false;
     try {
-      for (const name of ['own-retry', 'own-publish']) $<HTMLButtonElement>(name).disabled = true;
-      await api({ action, id, operation });
+      this.updatePublicationControls(f);
+      await api({ action, id: f.id, instance: f.instance, operation: f.operation });
+      succeeded = true;
     } catch (e) {
-      this.error(e);
+      if (this.publicationTarget() === target) this.error(e);
+    } finally {
+      this.publicationRequests.delete(target);
+      const current = this.post();
+      // On success the original snapshot still offers the command we just sent.
+      if (current && (!succeeded || current !== f) && this.publicationTarget(current) === target)
+        this.updatePublicationControls(current);
     }
   }
   private backupControls() {

@@ -1,9 +1,11 @@
 //! Local navigation metadata. Never encoded into torrents or publishing backups.
-use crate::valid_id;
+use crate::{publishing, valid_id};
 use anyhow::{bail, Context, Result};
+use feedtorrent_posts::PostManager;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_NODES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,86 @@ pub struct Input {
     pub stamp: String,
     pub changed_at: u64,
 }
+fn visible_subscription(view: &publishing::View, id: &str, magnet: &str) -> bool {
+    view.profile_magnet.as_deref() != Some(magnet) && !view.posts.iter().any(|post| post.id == id)
+}
+
+pub fn inputs<'a>(
+    posts: impl IntoIterator<Item = feedtorrent_posts::SubscriptionRef<'a>>,
+    publication: &publishing::View,
+    now_us: u64,
+) -> Vec<Input> {
+    let mut input = posts
+        .into_iter()
+        .filter(|f| visible_subscription(publication, f.id, f.magnet))
+        .map(|f| Input {
+            key: format!("followed:{}", f.id),
+            stamp: f.head.unwrap_or_default().to_owned(),
+            changed_at: now_us,
+        })
+        .collect::<Vec<_>>();
+    input.extend(
+        publication
+            .posts
+            .iter()
+            .filter(|f| publication.profile_magnet.as_deref() != Some(&f.magnet))
+            .map(|f| Input {
+                key: format!("own:{}", f.id),
+                stamp: format!("{}:{}", f.revision, f.changed_at_us),
+                changed_at: f.changed_at_us,
+            }),
+    );
+    input
+}
+
+pub fn check_follow(
+    posts: &PostManager,
+    view: &publishing::View,
+    id: &str,
+    magnet: &str,
+) -> Result<()> {
+    if !posts.followed(id)
+        && visible_subscription(view, id, magnet)
+        && posts.subscriptions().count() + view.posts.len() >= MAX_NODES
+        && inputs(posts.subscriptions(), view, 0).len() >= MAX_NODES
+    {
+        bail!("Post organization is full ({MAX_NODES} posts)")
+    }
+    Ok(())
+}
+
+/// No individual identity needs to be examined if even the upper bound fits.
+pub fn fits(subscriptions: usize, owned: usize) -> bool {
+    subscriptions.saturating_add(owned) <= MAX_NODES
+}
+
+pub fn check_publication(
+    posts: &PostManager,
+    current: &publishing::Library,
+    next: &publishing::Library,
+) -> Result<()> {
+    if next.posts.len() <= current.posts.len()
+        || fits(posts.subscriptions().count(), next.posts.len())
+    {
+        return Ok(());
+    }
+    // Taking ownership can replace a followed entry. Importing the key can
+    // also remove its profile from the visible list.
+    let count = |library| {
+        inputs(
+            posts.subscriptions(),
+            &publishing::summary(library, String::new()),
+            0,
+        )
+        .len()
+    };
+    let total = count(next);
+    if total > MAX_NODES && total > count(current) {
+        bail!("Post organization is full ({MAX_NODES} posts)")
+    }
+    Ok(())
+}
+
 impl Organization {
     pub fn view(&self, error: String) -> View {
         View {
@@ -52,7 +134,7 @@ impl Organization {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.version != 1 || self.nodes.len() > 1024 {
+        if self.version != 1 || self.nodes.len() > MAX_NODES {
             bail!("Invalid post organization");
         }
         let keys: BTreeSet<_> = self.nodes.iter().map(|n| n.key.as_str()).collect();
@@ -160,6 +242,12 @@ impl Organization {
         let mut changed = Vec::new();
         for i in input {
             if !next.nodes.iter().any(|n| n.key == i.key) {
+                // Older clients could save more subscriptions than navigation entries.
+                // Keep their existing tree. Extra roots remain visible in the reader
+                // and take vacant slots as posts are removed.
+                if next.nodes.len() == MAX_NODES {
+                    continue;
+                }
                 next.nodes.push(Node {
                     key: i.key.clone(),
                     parent: None,

@@ -17,6 +17,8 @@ use std::{
 struct Owner {
     kind: String,
     id: String,
+    #[serde(skip_serializing)]
+    instance: Option<String>,
 }
 use feedtorrent_core::imports::Input;
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,7 +46,7 @@ struct Batch {
     touched: Instant,
 }
 struct Job {
-    batch: tokio::sync::Mutex<Batch>,
+    batch: Arc<tokio::sync::Mutex<Batch>>,
     cancel: AtomicBool,
 }
 pub struct Service {
@@ -52,10 +54,11 @@ pub struct Service {
     jobs: Mutex<BTreeMap<String, Arc<Job>>>,
 }
 fn manifest_save(batch: &Batch) -> Result<()> {
-    publishing::save(
+    platform_fs::atomic_write(
         &batch.path.join("import.json"),
         &serde_json::to_vec(&batch.manifest)?,
-    )
+    )?;
+    Ok(())
 }
 impl Service {
     pub fn new(dir: &Path) -> Result<Arc<Self>> {
@@ -98,7 +101,7 @@ impl Service {
             .cloned()
             .context("Import expired or cancelled")
     }
-    fn expire(&self) -> Result<()> {
+    fn expire(&self, now: Instant) -> Result<()> {
         let jobs = self
             .jobs
             .lock()
@@ -107,7 +110,7 @@ impl Service {
         for (id, job) in jobs {
             // Upload and commit hold this lease; never expire an active request.
             if let Ok(batch) = job.batch.try_lock() {
-                if batch.touched.elapsed() > Duration::from_secs(1800) {
+                if now.saturating_duration_since(batch.touched) > Duration::from_secs(1800) {
                     job.cancel.store(true, Ordering::Release);
                     // A job cloned just before commit can outlive its map entry.
                     // Committed bytes are collected only by the reference scan.
@@ -124,7 +127,7 @@ impl Service {
         Ok(())
     }
     pub async fn cleanup(&self, app: &App) -> Result<()> {
-        self.expire()?;
+        self.expire(Instant::now())?;
         // Backups and creation commits share this barrier. Workers
         // retain their inputs independently, so defer collection while any runs.
         let _serial = app.creation.gate.lock().await;
@@ -202,7 +205,7 @@ async fn draft(app: &App, owner: &Owner, revision: u64) -> Result<(Draft, bool)>
     }
     match owner.kind.as_str() {
         "creation" => {
-            let d = app.creation.get(&owner.id)?;
+            let d = app.creation.get(&owner.id, owner.instance.as_deref())?;
             if d.revision != revision
                 || d.result.is_some()
                 || !matches!(d.phase.as_str(), "Draft" | "Created" | "Bound")
@@ -214,9 +217,12 @@ async fn draft(app: &App, owner: &Owner, revision: u64) -> Result<(Draft, bool)>
         "own" => {
             let v = app
                 .publishing
-                .call(publishing::Command::GetPost {
-                    id: owner.id.clone(),
-                })
+                .call_for(
+                    publishing::Command::GetPost {
+                        id: owner.id.clone(),
+                    },
+                    owner.instance.clone(),
+                )
                 .await
                 .map_err(anyhow::Error::msg)?;
             if v["revision"].as_u64() != Some(revision) {
@@ -286,7 +292,7 @@ pub async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>) -> Res
             jobs.insert(
                 id.clone(),
                 Arc::new(Job {
-                    batch: tokio::sync::Mutex::new(batch),
+                    batch: Arc::new(tokio::sync::Mutex::new(batch)),
                     cancel: AtomicBool::new(false),
                 }),
             );
@@ -379,8 +385,8 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
     response(
         async {
             let job = app.imports.job(&id)?;
-            let mut batch = job.batch.lock().await;
-            let _serial = app.creation.gate.lock().await;
+            let mut batch = job.batch.clone().lock_owned().await;
+            let guard = app.creation.gate.clone().lock_owned().await;
             if job.cancel.load(Ordering::Acquire) || batch.manifest.committed {
                 bail!("Import cancelled or committed");
             }
@@ -412,40 +418,55 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
             if job.cancel.load(Ordering::Acquire) {
                 bail!("Import cancelled");
             }
-            // Ownership becomes durable before publishing references. On a crash the
-            // unreferenced batch is collectible, while a committed draft always wins.
-            batch.manifest.committed = true;
-            manifest_save(&batch)?;
-            let saved = if m.owner.kind == "creation" {
-                app.creation
-                    .import_draft(&m.owner.id, m.revision, d.clone())
-                    .map(|v| json!({"revision":v.revision,"draft":v.draft}))
-            } else {
-                app.publishing
-                    .call(publishing::Command::SaveDraft {
-                        id: m.owner.id.clone(),
-                        revision: m.revision,
-                        draft: d,
-                    })
-                    .await
-                    .map_err(anyhow::Error::msg)
-            };
-            match saved {
-                Ok(v) => {
-                    let _ = fs::remove_dir_all(&batch.path);
-                    app.imports
-                        .jobs
-                        .lock()
-                        .map_err(|_| anyhow!("Import service stopped"))?
-                        .remove(&id);
-                    Ok(v)
-                }
-                Err(e) => {
+            // Once the manifest is committed, finish the actor call and reconcile
+            // the batch even if the client disconnects before SaveDraft replies.
+            let worker = app.clone();
+            finish_locked(&app.updates.gate, guard, async move {
+                // Ownership becomes durable before publishing references. On a crash the
+                // unreferenced batch is collectible, while a committed draft always wins.
+                batch.manifest.committed = true;
+                if let Err(e) = manifest_save(&batch) {
                     batch.manifest.committed = false;
-                    manifest_save(&batch)?;
-                    Err(e)
+                    return Err(e);
                 }
-            }
+                let saved = if m.owner.kind == "creation" {
+                    worker
+                        .creation
+                        .import_draft(&m.owner.id, m.revision, d.clone())
+                        .map(|v| json!({"revision":v.revision,"draft":v.draft}))
+                } else {
+                    worker
+                        .publishing
+                        .call_for(
+                            publishing::Command::SaveDraft {
+                                id: m.owner.id.clone(),
+                                revision: m.revision,
+                                draft: d,
+                            },
+                            m.owner.instance.clone(),
+                        )
+                        .await
+                        .map_err(anyhow::Error::msg)
+                };
+                match saved {
+                    Ok(v) => {
+                        let _ = fs::remove_dir_all(&batch.path);
+                        worker
+                            .imports
+                            .jobs
+                            .lock()
+                            .map_err(|_| anyhow!("Import service stopped"))?
+                            .remove(&id);
+                        Ok(v)
+                    }
+                    Err(e) => {
+                        batch.manifest.committed = false;
+                        manifest_save(&batch)?;
+                        Err(e)
+                    }
+                }
+            })
+            .await?
         }
         .await,
     )
@@ -485,11 +506,14 @@ mod tests {
         let id = "a".repeat(40);
         let path = service.root.join(format!("import-{id}"));
         fs::create_dir(&path).unwrap();
+        let touched = Instant::now();
+        let expired = touched + Duration::from_secs(1801);
         let batch = Batch {
             manifest: Manifest {
                 owner: Owner {
                     kind: "creation".into(),
                     id: "b".repeat(40),
+                    instance: None,
                 },
                 page: 1,
                 revision: 1,
@@ -499,19 +523,21 @@ mod tests {
             },
             path: path.clone(),
             uploaded: BTreeSet::new(),
-            touched: Instant::now() - Duration::from_secs(1801),
+            touched,
         };
         manifest_save(&batch).unwrap();
         let job = Arc::new(Job {
-            batch: tokio::sync::Mutex::new(batch),
+            batch: Arc::new(tokio::sync::Mutex::new(batch)),
             cancel: AtomicBool::new(false),
         });
         service.jobs.lock().unwrap().insert(id.clone(), job.clone());
+        service.expire(touched + Duration::from_secs(1800)).unwrap();
+        assert!(!service.idle());
         let lease = job.batch.lock().await;
-        service.expire().unwrap();
+        service.expire(expired).unwrap();
         assert!(path.exists());
         drop(lease);
-        service.expire().unwrap();
+        service.expire(expired).unwrap();
         assert!(!path.exists());
         assert!(service.idle());
         fs::create_dir(&path).unwrap();
@@ -520,7 +546,7 @@ mod tests {
         manifest_save(&batch).unwrap();
         drop(batch);
         service.jobs.lock().unwrap().insert(id.clone(), job.clone());
-        service.expire().unwrap();
+        service.expire(expired).unwrap();
         assert!(path.exists());
         assert!(service.idle());
         let unknown = service.root.join("unowned");
