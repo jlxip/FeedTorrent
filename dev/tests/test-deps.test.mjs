@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, copyFile, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, copyFile, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -98,6 +98,7 @@ esac
           ...process.env,
           PATH: join(root, 'bin') + ':' + process.env.PATH,
           FAIL_INSTALL: fail,
+          OPENSSL_ROOT_DIR: '',
         },
         encoding: 'utf8',
       });
@@ -111,6 +112,122 @@ esac
     assert.equal(await readFile(ready, 'utf8'), '');
     assert.equal(run('--ensure', '1').status, 0);
   });
+});
+for (const host of ['Linux', 'Darwin', 'OpenBSD', 'MINGW64_NT']) {
+  test(`an explicit OpenSSL prefix selects and invalidates native inputs on ${host}`, async () => {
+    await fixture(async ({ root }) => {
+      await copyFile('dev/scripts/native-deps.sh', join(root, 'dev/scripts/native-deps.sh'));
+      await mkdir(join(root, '.tools/native'), { recursive: true });
+      const windows = host.startsWith('MINGW');
+      const include = host === 'OpenBSD' ? 'include/eopenssl35' : 'include';
+      const lib = host === 'OpenBSD' ? 'lib/eopenssl35' : host === 'Linux' ? 'lib64' : 'lib';
+      const extension = windows ? 'lib' : 'a';
+      const prefixes = [];
+      for (const name of ['selected tls A', 'selected tls B']) {
+        const prefix = join(root, name);
+        for (const directory of [include + '/openssl', lib, 'boost'])
+          await mkdir(join(prefix, directory), { recursive: true });
+        for (const file of [
+          include + '/openssl/opensslv.h',
+          `${lib}/libssl.${extension}`,
+          `${lib}/libcrypto.${extension}`,
+          'boost/version.hpp',
+        ])
+          await writeFile(join(prefix, file), 'fixture input');
+        prefixes.push(await realpath(prefix));
+      }
+      await writeFile(join(root, 'bin/uname'), '#!/bin/sh\nprintf "%s\\n" "$FIXTURE_OS"\n', {
+        mode: 0o755,
+      });
+      await writeFile(join(root, 'bin/cygpath'), '#!/bin/sh\nprintf "%s\\n" "$2"\n', {
+        mode: 0o755,
+      });
+      await writeFile(join(root, 'bin/cc'), '#!/bin/sh\ncat >/dev/null\n', { mode: 0o755 });
+      await writeFile(join(root, 'bin/brew'), '#!/bin/sh\nexit 77\n', { mode: 0o755 });
+      await writeFile(
+        join(root, 'bin/git'),
+        '#!/bin/sh\nif [ "$3" = rev-parse ]; then echo 6da363d2994f17c0b3c0450d124cf73a31a73847; fi\n',
+        { mode: 0o755 },
+      );
+      const log = join(root, 'cmake.jsonl');
+      await writeFile(
+        join(root, 'bin/cmake'),
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CMAKE_LOG, JSON.stringify(args) + '\\n');
+if (args[0] === '-S') {
+  const build = args[args.indexOf('-B') + 1];
+  fs.mkdirSync(build, { recursive: true });
+  const tls = args.filter(a => /^-DOPENSSL_(INCLUDE_DIR|SSL_LIBRARY|CRYPTO_LIBRARY)=/.test(a))
+    .map(a => a.slice(2).replace('=', ':PATH='));
+  if (tls.length !== 3) throw Error('Explicit TLS inputs missing');
+  fs.writeFileSync(build + '/CMakeCache.txt', 'CMAKE_HOME_DIRECTORY:INTERNAL=' + args[1] + '\\n' + tls.join('\\n') + '\\n');
+}
+`,
+        { mode: 0o755 },
+      );
+      const run = (prefix) =>
+        spawnSync('sh', ['dev/scripts/native-deps.sh', '--ensure'], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: join(root, 'bin') + ':' + process.env.PATH,
+            FIXTURE_OS: host,
+            CMAKE_LOG: log,
+            OPENSSL_ROOT_DIR: prefix,
+            BOOST_ROOT: prefix,
+          },
+          encoding: 'utf8',
+        });
+      const calls = async () => (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+      for (const [index, prefix] of prefixes.entries()) {
+        const built = run(prefix);
+        assert.equal(built.status, 0, built.stderr);
+        const invocations = await calls();
+        assert.equal(invocations.length, (index + 1) * 3);
+        assert(invocations.at(-3).includes(`-DOPENSSL_INCLUDE_DIR=${prefix}/${include}`));
+        assert(
+          invocations.at(-3).includes(`-DOPENSSL_SSL_LIBRARY=${prefix}/${lib}/libssl.${extension}`),
+        );
+        assert(
+          invocations
+            .at(-3)
+            .includes(`-DOPENSSL_CRYPTO_LIBRARY=${prefix}/${lib}/libcrypto.${extension}`),
+        );
+        const reused = run(prefix);
+        assert.equal(reused.status, 0, reused.stderr);
+        assert.equal((await calls()).length, invocations.length);
+      }
+      await rm(join(prefixes[1], lib, `libcrypto.${extension}`));
+      const missing = run(prefixes[1]);
+      assert.notEqual(missing.status, 0);
+      assert.match(missing.stderr, /Missing selected OpenSSL input/);
+      assert.equal((await calls()).length, 6);
+    });
+  });
+}
+test('OpenBSD validation selects the verified OpenSSL maintenance package from stable', () => {
+  const result = spawnSync(
+    'python3',
+    [
+      '-c',
+      `import json,runpy
+m=runpy.run_path('dev/scripts/openbsd-validation.py')
+print(json.dumps({name:[digest,m['package_base'](name)] for name,digest in m['PACKAGES'].items()}))`,
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const packages = JSON.parse(result.stdout);
+  assert.deepEqual(packages['openssl-3.5.10v0.tgz'], [
+    'fa9a137f17f931a8c9cef575aec0ce4ebd9eaa8123e96ccea3b9af47239bf650',
+    'https://cdn.openbsd.org/pub/OpenBSD/8.0/packages-stable/amd64/',
+  ]);
+  assert(!Object.hasOwn(packages, 'openssl-3.5.9v0.tgz'));
+  for (const [name, [, base]] of Object.entries(packages))
+    if (!name.startsWith('openssl-'))
+      assert.equal(base, 'https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/amd64/');
 });
 test('a transient prebuild timeout recovers without repeating successful preparation', async () => {
   await fixture(async ({ invoke, count, sleeps }) => {

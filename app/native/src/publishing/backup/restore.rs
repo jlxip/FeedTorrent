@@ -83,7 +83,7 @@ impl Staging {
             let mut reader = archive::checked_zip(input, MAX_ENTRIES)?;
             for i in 0..reader.len() {
                 let file = reader.by_index(i)?;
-                self.add(file.name().to_owned(), file.size(), file, false)?;
+                self.add(file.name()?.into_owned(), file.size(), file, false)?;
             }
             Ok(false)
         } else {

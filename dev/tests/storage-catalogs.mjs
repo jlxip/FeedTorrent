@@ -183,7 +183,8 @@ export async function storageCatalogs() {
       n._onput = (q, p) => (hold ? n._rpc.error(p, q, [203, 'test write unavailable']) : put(q, p));
       n.on('put', (id) => announcements.add(Buffer.from(id).toString('hex')));
     }
-    app = await startApp(origin, args, { cwd: origin });
+    // Migrating ~215 MB of legacy JSON and 650 entries happens before HTTP starts.
+    app = await startApp(origin, args, { cwd: origin, startupTimeout: 90000 });
     const pub = (body) => app.api('/api/publishing', body);
     const status = async (id) => {
       const p = (await app.api()).publishing.posts.find((p) => p.id === id);

@@ -14,6 +14,51 @@ class EnvironmentTests(unittest.TestCase):
    for name,value in files.items():
     b=value.encode();m=tarfile.TarInfo(name);m.size=len(b);tar.addfile(m,io.BytesIO(b))
   return p
+ def package_archive(self,files,links):
+  p=self.archive(files)
+  with tarfile.open(p,'a') as tar:
+   for name,target,kind in links:
+    m=tarfile.TarInfo(name);m.type=kind;m.linkname=target;tar.addfile(m)
+  return p
+ def test_package_aliases_resolve_inside_private_prefix(self):
+  prefix=self.root/'prefix'
+  archive=self.package_archive({'bin/eopenssl35':'private executable','lib/payload':'library','+CONTENTS':'metadata'},[
+   ('bin/eopenssl','/usr/local/bin/eopenssl35',tarfile.SYMTYPE),
+   ('bin/relative','eopenssl',tarfile.SYMTYPE),
+   ('share/library','../lib/payload',tarfile.SYMTYPE),
+   ('lib/hard','lib/payload',tarfile.LNKTYPE)])
+  module.extract_package(archive,prefix)
+  self.assertEqual(os.readlink(prefix/'bin/eopenssl'),'eopenssl35')
+  for name in ['bin/eopenssl','bin/relative']:
+   self.assertEqual((prefix/name).resolve(),prefix/'bin/eopenssl35');self.assertEqual((prefix/name).read_text(),'private executable')
+  for name in ['share/library','lib/hard']:self.assertEqual((prefix/name).read_text(),'library')
+  self.assertEqual((prefix/'lib/hard').stat().st_ino,(prefix/'lib/payload').stat().st_ino)
+  self.assertFalse((prefix/'+CONTENTS').exists())
+ def test_package_absolute_alias_uses_physical_parent(self):
+  prefix=self.root/'prefix';(prefix/'lib/nested').mkdir(parents=True)
+  (prefix/'aliases').symlink_to('lib/nested',target_is_directory=True)
+  archive=self.package_archive({'bin/real':'expected private file'},[('aliases/tool','/usr/local/bin/real',tarfile.SYMTYPE)])
+  module.extract_package(archive,prefix)
+  self.assertEqual(os.readlink(prefix/'aliases/tool'),'../../bin/real')
+  self.assertEqual((prefix/'aliases/tool').resolve(),prefix/'bin/real')
+  self.assertEqual((prefix/'aliases/tool').read_text(),'expected private file')
+ def test_package_external_paths_and_links_are_rejected(self):
+  prefix=self.root/'prefix';prefix.mkdir();sentinel=self.root/'outside';sentinel.write_text('keep')
+  for name in ['../outside',str(sentinel)]:
+   with self.subTest(name=name),self.assertRaises(tarfile.FilterError):module.extract_package(self.archive({name:'replacement'}),prefix)
+  for kind in [tarfile.SYMTYPE,tarfile.LNKTYPE]:
+   for target in ['../outside',str(sentinel),'/usr/local/../outside','/usr/locality/outside']:
+    with self.subTest(kind=kind,target=target),self.assertRaises(tarfile.FilterError):module.extract_package(self.package_archive({},[('alias',target,kind)]),prefix)
+    self.assertFalse((prefix/'alias').is_symlink())
+  self.assertEqual(sentinel.read_text(),'keep')
+ def test_package_data_filter_rejects_existing_external_parent(self):
+  prefix=self.root/'prefix';prefix.mkdir();outside=self.root/'outside';outside.mkdir();sentinel=outside/'keep';sentinel.write_text('keep')
+  (prefix/'linked').symlink_to(outside,target_is_directory=True)
+  with self.assertRaises(tarfile.FilterError):module.extract_package(self.archive({'linked/keep':'replacement'}),prefix)
+  with self.assertRaises(tarfile.FilterError):module.extract_package(self.package_archive({},[('alias','/usr/local/linked/keep',tarfile.SYMTYPE)]),prefix)
+  with self.assertRaises(tarfile.FilterError):module.extract_package(self.package_archive({},[('linked/alias','/usr/local/bin/real',tarfile.SYMTYPE)]),prefix)
+  self.assertFalse((outside/'alias').is_symlink())
+  self.assertFalse((prefix/'alias').is_symlink());self.assertEqual(sentinel.read_text(),'keep')
  def sync(self,files):
   with patch.object(module,'refresh'),contextlib.redirect_stdout(io.StringIO()):module.sync(self.root,self.archive(files))
  def test_sync_preserves_unchanged_and_unowned_files(self):
@@ -56,7 +101,7 @@ class EnvironmentTests(unittest.TestCase):
    seed();versions['cxx']='compiler-b';module.refresh(self.root);self.assertFalse((self.workspace/'target').exists());self.assertFalse((self.workspace/'.tools/native').exists())
    seed();versions['build']='tools-b';module.refresh(self.root);self.assertFalse((self.workspace/'target').exists());self.assertFalse((self.workspace/'.tools/node-datachannel').exists())
    (self.workspace/'dev/scripts/native-deps.sh').write_text('unrecorded')
-   with self.assertRaises(AssertionError):module.refresh(self.root)
+   with self.assertRaisesRegex(RuntimeError,'Source changed without sync'):module.refresh(self.root)
  def test_failed_command_is_recorded_and_propagated(self):
   module.write(self.root/'environment.json',{});module.write(self.root/'sources.json',{})
   with patch.object(module,'refresh'),contextlib.redirect_stdout(io.StringIO()):code=module.execute(self.root,[sys.executable,'-c','raise SystemExit(7)'])
@@ -72,6 +117,30 @@ class EnvironmentTests(unittest.TestCase):
    self.assertEqual((self.workspace/'lib/backends/libtorrent/vendor/libtorrent/keep').read_text(),'clean checkout')
    self.assertFalse((self.workspace/module.PREVIOUS_VENDOR).exists())
    self.assertFalse(any('clone' in call.args[0] for call in module.subprocess.run.call_args_list))
+ def test_optimized_prepare_rejects_mismatched_download(self):
+  archive=self.archive({'bin/private-fixture':'harmless package'})
+  code=r"""import base64,hashlib,importlib.util,io,sys
+from pathlib import Path
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('validation','dev/scripts/openbsd-validation.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=Path(sys.argv[1]);archive=Path(sys.argv[2]);stage=sys.argv[3];digest=hashlib.sha256(b'expected package').hexdigest()
+listed=digest if stage=='archive' else '00'*32
+manifest=('SHA256 (deps.tgz) = '+base64.b64encode(bytes.fromhex(listed)).decode()+'\n').encode()
+def response(url,**kwargs):return io.BytesIO(manifest if url.endswith('/SHA256') else archive.read_bytes())
+with patch.object(m,'PACKAGES',{'deps.tgz':digest}),patch.object(m.platform,'system',return_value='OpenBSD'),patch.object(m.platform,'release',return_value='8.0'),patch.object(m.platform,'machine',return_value='amd64'),patch.object(m.urllib.request,'urlopen',side_effect=response),patch.object(m,'output',return_value=m.PIN),patch.object(m.subprocess,'run'):
+ m.prepare(root)
+"""
+  for stage,message in [('manifest','Package checksum listing mismatch'),('archive','Downloaded package checksum mismatch')]:
+   with self.subTest(stage=stage):
+    root=self.root/stage;root.mkdir()
+    result=subprocess.run([sys.executable,'-O','-B','-c',code,str(root),str(archive),stage],capture_output=True,text=True)
+    self.assertNotEqual(result.returncode,0);self.assertIn('RuntimeError: '+message,result.stderr)
+    self.assertFalse((root/'prefix/bin/private-fixture').exists());self.assertFalse((root/'prefix/deps.tgz.ready').exists());self.assertFalse((root/'downloads/deps.tgz').exists())
+ def test_optimized_controller_rejects_foreign_owner(self):
+  marker=self.root/'OWNER';marker.write_text('another owner');module.write(self.root/'environment.json',{})
+  result=subprocess.run([sys.executable,'-O','-B','dev/scripts/openbsd-validation.py','--root',str(self.root),'status'],capture_output=True,text=True)
+  self.assertNotEqual(result.returncode,0);self.assertIn('RuntimeError: Validation environment OWNER mismatch',result.stderr)
+  self.assertEqual(marker.read_text(),'another owner');self.assertFalse((self.root/'lease').exists())
  def test_unowned_directory_is_not_adopted(self):
   sentinel=self.root/'user-file';sentinel.write_text('keep');r=subprocess.run([sys.executable,'dev/scripts/openbsd-validation.py','--root',str(self.root),'status'],capture_output=True)
   self.assertNotEqual(r.returncode,0);self.assertEqual(sentinel.read_text(),'keep');self.assertFalse((self.root/'OWNER').exists())

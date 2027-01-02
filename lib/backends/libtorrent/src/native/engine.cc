@@ -1,7 +1,9 @@
 #include "src/native/engine.h"
+#include "src/native/filesystem_path.h"
 #include "src/native/dht_bridge.h"
 #include "src/native/ice_ports.h"
 #include "src/native/metadata_gate.h"
+#include "src/native/peer_history.h"
 #include "src/native/replica_identity.h"
 #include "feedtorrent-libtorrent/src/bridge.rs.h"
 #include <algorithm>
@@ -131,7 +133,7 @@ std::uint64_t TorrentBuilder::step() {
       if (b.input.is_open()) { if (b.input.peek() != EOF) throw std::runtime_error("Source file changed size"); b.input.close(); }
       if (b.file >= b.files.size()) throw std::runtime_error("Incomplete torrent source");
       auto const index = b.file++;
-      auto const source = fs::u8path(b.sources[index]);
+      auto const source = access_path(fs::u8path(b.sources[index]));
       b.padding=bool(b.files[index].flags & lt::file_storage::flag_pad_file);
       b.remaining = b.files[index].size;
       if(b.padding) { if(b.remaining==0)continue; break; }
@@ -297,26 +299,50 @@ struct KnownPeers : ft::metadata_gate {
     return allow_loopback || !loopback_peer(endpoint);
   }
   std::mutex mutex;
-  std::set<lt::tcp::endpoint> endpoints;
+  ft::peer_history<lt::tcp::endpoint> endpoints;
   void remember(lt::tcp::endpoint const &endpoint) {
     auto peer = peer_endpoint(endpoint);
     if (!allows(peer) || peer.port() == 0 || peer.address().is_unspecified() || peer.address().is_multicast()) return;
     std::lock_guard<std::mutex> lock(mutex);
-    endpoints.insert(peer);
+    endpoints.remember(peer);
+  }
+  void connected(lt::tcp::endpoint const& endpoint) {
+    auto peer = peer_endpoint(endpoint);
+    if (!allows(peer) || peer.port() == 0 || peer.address().is_unspecified() || peer.address().is_multicast()) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    endpoints.connected(peer);
+  }
+  void disconnected(lt::tcp::endpoint const& endpoint) {
+    std::lock_guard<std::mutex> lock(mutex);
+    endpoints.disconnected(peer_endpoint(endpoint));
   }
   std::set<lt::tcp::endpoint> snapshot() {
     std::lock_guard<std::mutex> lock(mutex);
-    return endpoints;
+    return endpoints.snapshot();
   }
 };
 // Metadata-only upload_mode must not make a native seed reject the peer
 // before the host validates metadata and releases the existing payload guard.
-struct MetadataPeerGuard final : lt::peer_plugin {
+struct ObservedPeer final : lt::peer_plugin {
   std::shared_ptr<KnownPeers> known;
   lt::peer_connection_handle peer;
-  bool released = false;
-  MetadataPeerGuard(std::shared_ptr<KnownPeers> state, lt::peer_connection_handle connection)
-      : known(std::move(state)), peer(std::move(connection)) {}
+  lt::tcp::endpoint endpoint;
+  bool tracking = true;
+  bool released;
+  ObservedPeer(std::shared_ptr<KnownPeers> state, lt::peer_connection_handle connection)
+      : known(std::move(state)), peer(std::move(connection)), endpoint(peer.remote()),
+        released(!known->pending.load()) {
+    // Include registered connections still negotiating; they have the same
+    // native connection budget and must not age out of the known-peer view.
+    known->connected(endpoint);
+  }
+  ~ObservedPeer() override { release_connection(); }
+  void on_disconnect(lt::error_code const&) override { release_connection(); }
+  void release_connection() {
+    if (!tracking) return;
+    tracking = false;
+    known->disconnected(endpoint);
+  }
   bool can_disconnect(lt::error_code const& ec) override {
     return !known->pending.load() ||
         (ec != lt::errors::upload_upload_connection && ec != lt::errors::uninteresting_upload_peer);
@@ -348,9 +374,7 @@ struct PeerObserver final : lt::torrent_plugin {
     // RTC streams bypass libtorrent's ordinary add_peer IP filter. Reject them
     // before the BitTorrent handshake, after native connection registration.
     if (!known->allows(peer.remote())) return std::make_shared<BlockedPeer>(peer);
-    known->remember(peer.remote());
-    if (known->pending.load()) return std::make_shared<MetadataPeerGuard>(known, peer);
-    return {};
+    return std::make_shared<ObservedPeer>(known, peer);
   }
 };
 struct Session::Impl {
@@ -864,7 +888,7 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
   }
   // This local-only sidecar is never part of metainfo or received from peers.
   // Storage mappings are installed before adding the torrent, not after checking starts.
-  auto mapping = fs::u8path(str(path)).parent_path() / (key + ".external");
+  auto mapping = access_path(fs::u8path(str(path)).parent_path() / (key + ".external"));
   if (fs::exists(mapping)) {
     if (!p.ti || !fs::is_regular_file(fs::symlink_status(mapping)))
       throw std::runtime_error("Invalid external source manifest");
@@ -881,17 +905,17 @@ void Session::add(rust::Str id, rust::Slice<const std::uint8_t> bytes,
         if (index >= 0) throw std::runtime_error("Ambiguous external source");
         index = int(i);
       }
-      auto original = fs::u8path(line.substr(tab + 1));
-      if (index < 0 || index >= p.ti->num_files() || !original.is_absolute() ||
+      auto const original_name = fs::u8path(line.substr(tab + 1));
+      auto original = access_path(original_name);
+      if (index < 0 || index >= p.ti->num_files() || !original_name.is_absolute() ||
           !fs::is_regular_file(fs::symlink_status(original)))
         throw std::runtime_error("External source missing or not a regular file");
-      for (auto parent = original.parent_path(); !parent.empty(); parent = parent.parent_path()) {
-        if (fs::is_symlink(fs::symlink_status(parent))) throw std::runtime_error("External source symlinks are not supported");
-        if (parent == parent.parent_path()) break;
+      for (auto parent = source_parent(original_name); !parent.empty(); parent = source_parent(parent)) {
+        if (fs::is_symlink(fs::symlink_status(access_path(parent)))) throw std::runtime_error("External source symlinks are not supported");
       }
       if (fs::file_size(original) != std::uintmax_t(p.ti->layout().file_size(lt::file_index_t(index))))
         throw std::runtime_error("External source changed size");
-      p.renamed_files[lt::file_index_t(index)] = original.u8string();
+      p.renamed_files[lt::file_index_t(index)] = original_name.u8string();
       originals.push_back({original, fs::file_size(original), fs::last_write_time(original)});
     }
     if (originals.empty()) throw std::runtime_error("Empty external source manifest");

@@ -124,9 +124,8 @@ test('staged, unstaged, untracked and dirty submodule changes prevent a bump', a
 test('package verification rejects stale executables, mismatched tags and version side effects', async () =>
   fixture(async ({ root }) => {
     const binary = join(root, 'feedtorrent');
-    const script = async (body) =>
-      writeFile(binary, `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
-    await script('console.log("feedtorrent v0.0.5-alpha")');
+    const script = async (body) => writeFile(binary, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    await script('/usr/bin/printf "%s\\n" "feedtorrent v0.0.5-alpha"');
     assert.equal(await verifyVersion(binary, '0.0.5-alpha'), 'v0.0.5-alpha');
     assert.equal(await verifyVersion(binary, '0.0.5-alpha', 'v0.0.5-alpha'), 'v0.0.5-alpha');
     await assert.rejects(
@@ -134,7 +133,7 @@ test('package verification rejects stale executables, mismatched tags and versio
       /Release tag differs/,
     );
     await assert.rejects(verifyVersion(binary, '0.0.6-alpha'), /Executable differs/);
-    await script('require("node:fs").mkdirSync("user");console.log("feedtorrent v0.0.5-alpha")');
+    await script('/bin/mkdir user && /usr/bin/printf "%s\\n" "feedtorrent v0.0.5-alpha"');
     await assert.rejects(verifyVersion(binary, '0.0.5-alpha'), /created application data/);
   }));
 

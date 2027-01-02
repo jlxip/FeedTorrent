@@ -5,11 +5,11 @@ Use a separate OpenBSD build host: prepare once, sync a source-only tar, then ex
 Never run this on Piensa or another production server.
 No global installation or access to the user's application data is performed.
 """
-import argparse,base64,fcntl,hashlib,json,os,platform,shutil,subprocess,sys,tarfile,time,urllib.request,uuid
-from pathlib import Path
+import argparse,base64,fcntl,hashlib,json,os,platform,posixpath,shutil,subprocess,sys,tarfile,time,urllib.request,uuid
+from pathlib import Path,PurePosixPath
 PACKAGES={
  'icu4c-78.3v0.tgz':'576e4e482c603a82056f06335c2f23b2c48816dffd55b2b004a74489b3630e67',
- 'openssl-3.5.9v0.tgz':'dc9c953c9a9d73a851b5c1c9d063fd69dc7195ba37e9f8907c98b0452063a86b',
+ 'openssl-3.5.10v0.tgz':'fa9a137f17f931a8c9cef575aec0ce4ebd9eaa8123e96ccea3b9af47239bf650',
  'boost-1.91.0p1v0.tgz':'b4c1bec827ff42b7b65913eae2b953493cb9924983f2e577706337b7a997da24',
  'brotli-1.2.0.tgz':'7b58f9aafe244fa921d86c18408e5458abd0d47e0b0bd9edb41a22e4ffe72fbb',
  'nghttp2-1.70.0.tgz':'0c4ea7b5100472943a541de0e8d37964d11ef5f9dd136ec68a60a38cea19f987',
@@ -26,23 +26,39 @@ NATIVE_INPUTS={str(BACKEND/'src/native'/name) for name in (
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def output(args,**kw):return subprocess.check_output(args,text=True,**kw).strip()
 def write(p,value):p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(value,indent=2)+'\n')
+def package_base(name):
+ channel='packages-stable' if name=='openssl-3.5.10v0.tgz' else 'packages'
+ return 'https://cdn.openbsd.org/pub/OpenBSD/8.0/'+channel+'/amd64/'
+def package_filter(member,destination):
+ path=PurePosixPath(member.name)
+ if path.is_absolute() or '..' in path.parts:raise tarfile.FilterError('Package member must stay inside the private prefix: '+member.name)
+ if member.issym() and member.linkname.startswith('/'):
+  target=PurePosixPath(member.linkname)
+  if not target.is_relative_to('/usr/local') or '..' in target.parts:raise tarfile.AbsoluteLinkError(member)
+  # Package aliases use /usr/local, but the SDK must resolve them privately.
+  prefix=Path(destination).resolve();parent=(prefix/path.parent).resolve()
+  member=member.replace(linkname=posixpath.relpath(prefix/target.relative_to('/usr/local'),parent))
+ return tarfile.data_filter(member,destination)
+def extract_package(archive,prefix):
+ with tarfile.open(archive) as tar:tar.extractall(prefix,members=[m for m in tar.getmembers() if not m.name.startswith('+')],filter=package_filter)
 def prepare(root):
  if platform.system()!='OpenBSD' or platform.release()!='8.0' or platform.machine()!='amd64':raise RuntimeError('Package manifest supports OpenBSD 8.0 amd64 only; update and verify it for a different host.')
- downloads=root/'downloads';downloads.mkdir(exist_ok=True);url='https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/amd64/'
- manifest=None
+ downloads=root/'downloads';downloads.mkdir(exist_ok=True);manifests={}
  prefix=root/'prefix';prefix.mkdir(exist_ok=True)
  for name,digest in PACKAGES.items():
+  url=package_base(name)
   archive=downloads/name
   if not archive.exists() or sha(archive)!=digest:
-   if manifest is None:manifest=urllib.request.urlopen(url+'SHA256',timeout=90).read().decode()
-   declared=next(line.split(' = ',1)[1].strip() for line in manifest.splitlines() if line.startswith('SHA256 ('+name+') = '))
-   assert declared==base64.b64encode(bytes.fromhex(digest)).decode(),name
+   if url not in manifests:manifests[url]=urllib.request.urlopen(url+'SHA256',timeout=90).read().decode()
+   declared=next((line.split(' = ',1)[1].strip() for line in manifests[url].splitlines() if line.startswith('SHA256 ('+name+') = ')),None)
+   if declared!=base64.b64encode(bytes.fromhex(digest)).decode():raise RuntimeError('Package checksum listing mismatch: '+name)
    temp=archive.with_suffix('.partial')
    with urllib.request.urlopen(url+name,timeout=90) as src,temp.open('wb') as dest:shutil.copyfileobj(src,dest)
-   assert sha(temp)==digest,name;temp.replace(archive)
+   if sha(temp)!=digest:raise RuntimeError('Downloaded package checksum mismatch: '+name)
+   temp.replace(archive)
   marker=prefix/(name+'.ready')
   if not marker.exists() or marker.read_text()!=digest:
-   with tarfile.open(archive) as tar:tar.extractall(prefix,members=[m for m in tar.getmembers() if not m.name.startswith('+')],filter='data')
+   extract_package(archive,prefix)
    marker.write_text(digest)
  if not (root/'local').exists():(root/'local').symlink_to(prefix,target_is_directory=True)
  env=environment(root)
@@ -58,7 +74,7 @@ def prepare(root):
   subprocess.run(['git','-C',str(vendor),'fetch','--depth','1','origin',PIN],check=True)
   subprocess.run(['git','-C',str(vendor),'checkout','--detach',PIN],check=True)
  subprocess.run(['git','-C',str(vendor),'submodule','update','--init','--depth','1','deps/try_signal'],check=True)
- assert output(['git','-C',str(vendor),'rev-parse','HEAD'])==PIN
+ if output(['git','-C',str(vendor),'rev-parse','HEAD'])!=PIN:raise RuntimeError('Unexpected libtorrent revision')
  subprocess.run(['git','-C',str(vendor),'diff','--exit-code','HEAD'],check=True)
 def environment(root):
  env=os.environ.copy();env.update(PATH=str(root/'prefix/bin')+':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',LD_LIBRARY_PATH=str(root/'prefix/lib')+':'+str(root/'prefix/lib/eopenssl35')+':/usr/local/lib:/usr/local/lib/eopenssl35',NODE_ICU_DATA=str(root/'prefix/share/icu/78.3'),OPENSSL_ROOT_DIR=str(root/'prefix'),BOOST_ROOT=str(root/'prefix'),NODE_PREFIX=str(root/'prefix'),NATIVE_JOBS='2',CARGO_BUILD_JOBS='2');return env
@@ -85,9 +101,10 @@ def refresh(root):
  # npm's lockfile prerequisite handles JS dependency changes.
  workspace=root/'workspace';sources=json.loads((root/'sources.json').read_text());env=environment(root)
  for name,digest in PACKAGES.items():
-  assert (root/'prefix'/(name+'.ready')).read_text()==digest,name
-  assert sha(root/'downloads'/name)==digest,name
- for name,digest in sources.items():assert sha(source_path(workspace,name))==digest,'Source changed without sync: '+name
+  if (root/'prefix'/(name+'.ready')).read_text()!=digest:raise RuntimeError('Package readiness marker mismatch: '+name)
+  if sha(root/'downloads'/name)!=digest:raise RuntimeError('Cached package checksum mismatch: '+name)
+ for name,digest in sources.items():
+  if sha(source_path(workspace,name))!=digest:raise RuntimeError('Source changed without sync: '+name)
  native={'cxx':output(['c++','--version']),'platform':platform.platform(),'packages':PACKAGES,'script':sources['dev/scripts/native-deps.sh'],'cmake':{name:digest for name,digest in sources.items() if name.startswith('dev/cmake/') or name in NATIVE_INPUTS or name=='.gitmodules'}}
  flags={k:env[k] for k in ['CC','CXX','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS','CMAKE_PREFIX_PATH','OPENSSL_ROOT_DIR','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET'] if env.get(k)}
  if flags:native['flags']=flags
@@ -122,7 +139,8 @@ def execute(root,command):
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,default=Path.home()/'.cache/feedtorrent-validation');s=p.add_subparsers(dest='action',required=True);s.add_parser('prepare');q=s.add_parser('sync');q.add_argument('archive');q=s.add_parser('exec');q.add_argument('command',nargs=argparse.REMAINDER);s.add_parser('status');a=p.parse_args();root=a.root.expanduser().resolve();root.mkdir(parents=True,exist_ok=True)
  marker=root/'OWNER';expected='FeedTorrent reusable validation environment v1\n'
- if marker.exists():assert marker.read_text()==expected
+ if marker.exists():
+  if marker.read_text()!=expected:raise RuntimeError('Validation environment OWNER mismatch')
  elif list(root.iterdir()):raise RuntimeError('Refusing unowned nonempty directory')
  else:marker.write_text(expected)
  with (root/'lease').open('w') as lease:

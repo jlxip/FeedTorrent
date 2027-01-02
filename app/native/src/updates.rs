@@ -501,7 +501,11 @@ impl Service {
         let op = operation.clone();
         let mut cancelled = self.cancel.subscribe();
         tokio::spawn(async move {
-            let result = tokio::select! { biased; _=cancelled.changed()=>Err(anyhow!("Application update cancelled")),r=s.prepare(&app,&offer,&op)=>r };
+            // A blocking extraction outlives its awaiter. Retain its handle
+            // across cancellation and clean its output before admitting a retry.
+            let mut unpacking = None;
+            let result = tokio::select! { biased; _=cancelled.changed()=>Err(anyhow!("Application update cancelled")),r=s.prepare(&app,&offer,&op,&mut unpacking)=>r };
+            drain_blocking(&mut unpacking).await;
             match result {
                 Ok(prepared) => {
                     s.change(|v| v.phase = "restarting".into());
@@ -522,7 +526,13 @@ impl Service {
         });
         Ok((operation, recovery))
     }
-    async fn prepare(&self, app: &App, offer: &Offer, op: &str) -> Result<install::Prepared> {
+    async fn prepare(
+        &self,
+        app: &App,
+        offer: &Offer,
+        op: &str,
+        unpacking: &mut Option<tokio::task::JoinHandle<Result<install::Package>>>,
+    ) -> Result<install::Prepared> {
         let context = self.context.as_ref().map_err(|e| anyhow!(e.clone()))?;
         let stage = context.stage(op)?;
         let response = self
@@ -564,8 +574,12 @@ impl Service {
         self.change(|v| v.phase = "verifying".into());
         let offer = offer.clone();
         let bytes = archive;
-        let unpacked =
-            tokio::task::spawn_blocking(move || install::unpack(stage, bytes, &offer)).await??;
+        *unpacking = Some(tokio::task::spawn_blocking(move || {
+            install::unpack(stage, bytes, &offer)
+        }));
+        let unpacked = unpacking.as_mut().unwrap().await;
+        unpacking.take();
+        let unpacked = unpacked??;
         self.change(|v| v.phase = "probing".into());
         install::probe(&unpacked, &self.probe_client).await?;
         self.gate.waiting(true);
@@ -591,6 +605,11 @@ impl Service {
         }
         self.change(|v| v.phase = "preparing".into());
         context.prepare(unpacked, op).await
+    }
+}
+async fn drain_blocking<T>(pending: &mut Option<tokio::task::JoinHandle<T>>) {
+    if let Some(task) = pending.take() {
+        drop(task.await);
     }
 }
 async fn bounded(
@@ -659,6 +678,42 @@ pub async fn command(State(app): State<Arc<App>>, Json(action): Json<Action>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cancelled_extraction_is_drained_and_cleaned_before_completion() {
+        struct Output(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Output {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cleaned, mut cleanup) = tokio::sync::oneshot::channel();
+        let mut pending = Some(tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            blocked.recv().unwrap();
+            Output(Some(cleaned))
+        }));
+        running.await.unwrap();
+        let (cancel, mut cancelled) = watch::channel(false);
+        cancel.send_replace(true);
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => {},
+            _ = pending.as_mut().unwrap() => panic!("work must remain blocked"),
+        }
+        let draining = drain_blocking(&mut pending);
+        tokio::pin!(draining);
+        let waiting = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(draining.as_mut(), cx).is_pending())
+        })
+        .await;
+        // Release even if the contract assertion fails, so the runtime can exit.
+        release.send(()).unwrap();
+        assert!(waiting);
+        draining.await;
+        assert_eq!(cleanup.try_recv(), Ok(()));
+    }
     #[test]
     fn release_order_and_channels() {
         assert!(version("v1.0.0-rc10").unwrap() > version("1.0.0-rc9").unwrap());

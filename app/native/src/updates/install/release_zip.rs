@@ -100,10 +100,11 @@ pub(super) fn extract(stage: &Path, root: &str, bytes: &[u8]) -> Result<()> {
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i)?;
         let name = entry.name_raw();
+        let decoded_name = entry.name()?;
         if entry.size() == 0
             && REQUIRED
                 .iter()
-                .any(|file| entry.name() == format!("{root}/{file}"))
+                .any(|file| decoded_name == format!("{root}/{file}"))
         {
             bail!("Empty required Windows package file");
         }
@@ -128,7 +129,7 @@ pub(super) fn extract(stage: &Path, root: &str, bytes: &[u8]) -> Result<()> {
         {
             bail!("Invalid Windows ZIP entry header");
         }
-        names.insert(root, entry.name())?;
+        names.insert(root, &decoded_name)?;
         total = total
             .checked_add(entry.size())
             .context("Package size overflow")?;
@@ -141,7 +142,7 @@ pub(super) fn extract(stage: &Path, root: &str, bytes: &[u8]) -> Result<()> {
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let path = entry
-            .name()
+            .name()?
             .split('/')
             .fold(stage.to_owned(), |p, name| p.join(name));
         platform_fs::private_dir_all(path.parent().unwrap())?;

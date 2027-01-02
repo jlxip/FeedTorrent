@@ -172,7 +172,11 @@ try {
   const flags = ['--dht-bootstrap', network.bootstrap.map((n) => `${n.host}:${n.port}`).join(',')];
   app = await startApp(join(root, 'app'), flags);
 
-  await symlink(join(sources, 'folder'), join(sources, 'unsafe-link'));
+  await symlink(
+    join(sources, 'folder'),
+    join(sources, 'unsafe-link'),
+    process.platform === 'win32' ? 'junction' : undefined,
+  );
   await assert.rejects(() => sourceEntries([join(sources, 'unsafe-link')]), /symlink/i);
   const settings = (await app.api()).settings;
   await app.command({ type: 'configure', settings: { ...settings, seed_by_default: false } });

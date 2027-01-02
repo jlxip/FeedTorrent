@@ -34,6 +34,10 @@ struct Pending {
     error: Option<DhtError>,
 }
 impl DhtState {
+    pub(super) fn contains_request(&self, id: u64) -> bool {
+        self.requests.contains_key(&id)
+    }
+
     // A pump in start_dht can complete another consumer's lookup. Hold
     // its target until both the traversal and delivery to the owner end,
     // so a queued put must recheck the signature on the next attempt.

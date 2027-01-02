@@ -145,10 +145,12 @@ fn main() {
     build.compile("feedtorrent-bridge");
     println!("cargo:rerun-if-changed=src/bridge.rs");
     println!("cargo:rerun-if-changed=src/native/engine.h");
+    println!("cargo:rerun-if-changed=src/native/filesystem_path.h");
     println!("cargo:rerun-if-changed=src/native/engine.cc");
     println!("cargo:rerun-if-changed=src/native/ice_ports.h");
     println!("cargo:rerun-if-changed=src/native/replica_windows.h");
     println!("cargo:rerun-if-changed=src/native/metadata_gate.h");
+    println!("cargo:rerun-if-changed=src/native/peer_history.h");
     println!("cargo:rerun-if-changed=src/native/replica_identity.h");
     println!("cargo:rerun-if-changed=src/native/dht_bridge.h");
     println!("cargo:rerun-if-changed=../../../Cargo.toml");

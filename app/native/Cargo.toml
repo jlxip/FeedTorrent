@@ -11,6 +11,8 @@ feedtorrent-bep = { path = "../../lib/bep" }
 feedtorrent-libtorrent = { path = "../../lib/backends/libtorrent" }
 anyhow = "1.0"
 axum = "0.8"
+hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,7 +31,10 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 semver = "=1.0.28"
 sha2 = "=0.11.1"
 http-body = "=1.0.1"
-zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
@@ -41,6 +46,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

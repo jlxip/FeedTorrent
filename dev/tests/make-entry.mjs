@@ -90,10 +90,11 @@ try {
     'basecoat-dropdown-menu-1.0.2.min.js',
   ])
     await writeFile(join(project, 'app/ui/vendor', file), file);
-  await writeFile(
-    join(project, 'dev/tests/rtc-admission.mjs'),
-    '// Native policy is covered by its own suite.\n',
-  );
+  for (const suite of ['rtc-admission', 'peer-history'])
+    await writeFile(
+      join(project, `dev/tests/${suite}.mjs`),
+      '// Native policy is covered by its own suite.\n',
+    );
   await copyFile('dev/scripts/unit.mjs', join(project, 'dev/scripts/unit.mjs'));
   await copyFile('dev/scripts/native.mjs', join(project, 'dev/scripts/native.mjs'));
   await copyFile('dev/scripts/clippy.sh', join(project, 'dev/scripts/clippy.sh'));

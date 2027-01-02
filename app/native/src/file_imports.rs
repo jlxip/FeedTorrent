@@ -4,13 +4,9 @@ use axum::extract::Path as RoutePath;
 use feedtorrent_posts::publishing::{Draft, SourceFile};
 use serde_json::{json, Value};
 use std::io::Read;
-use std::{
-    collections::BTreeSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-};
+use std::{collections::BTreeSet, sync::Mutex};
+mod cancellation;
+use cancellation::Cancellation;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +43,22 @@ struct Batch {
 }
 struct Job {
     batch: Arc<tokio::sync::Mutex<Batch>>,
-    cancel: AtomicBool,
+    cancel: Cancellation,
+}
+struct UploadFile(PathBuf);
+impl UploadFile {
+    fn new(directory: &Path, index: usize) -> Result<(Self, File)> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| anyhow!("Cannot obtain upload entropy"))?;
+        let path = directory.join(format!("{index}-{}.part", feedtorrent_posts::hex(&random)));
+        let file = platform_fs::private_file(&path)?;
+        Ok((Self(path), file))
+    }
+}
+impl Drop for UploadFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 pub struct Service {
     root: PathBuf,
@@ -63,15 +74,22 @@ fn manifest_save(batch: &Batch) -> Result<()> {
 impl Service {
     pub fn new(dir: &Path) -> Result<Arc<Self>> {
         let root = dir.join("publishing-assets");
-        fs::create_dir_all(&root)?;
+        platform_fs::private_dir_all(&root)?;
+        platform_fs::protect_dir(&root)?;
         let service = Arc::new(Self {
             root: fs::canonicalize(root)?,
             jobs: Mutex::new(BTreeMap::new()),
         });
-        // Only manifests created for this exact data directory authorize deletion.
+        // A valid manifest for this exact directory owns the whole reserved
+        // batch subtree for collection. It does not authorize changing security
+        // descriptors of shared/external objects; privacy repair checks entries.
         for entry in fs::read_dir(&service.root)? {
             let path = entry?.path();
             if let Some(m) = service.owned(&path) {
+                #[cfg(windows)]
+                if m.committed {
+                    service.protect_retained(&path, &m)?;
+                }
                 if !m.committed {
                     fs::remove_dir_all(path)?;
                 }
@@ -87,11 +105,44 @@ impl Service {
         if !valid_id(name) {
             return None;
         }
-        let m: Manifest = serde_json::from_slice(&fs::read(path.join("import.json")).ok()?).ok()?;
-        (m.directory == self.root.parent()?.to_str()?).then_some(m)
+        // Start is bounded by the 32 MiB API body limit. Persisting adds only
+        // these server fields; include their JSON size so edge-size inputs fit.
+        let directory = self.root.parent()?.to_str()?;
+        let extra =
+            serde_json::to_vec(&json!({"directory": directory, "committed": false})).ok()?;
+        let limit = MAX_SAVED_STATE_BYTES.checked_add(extra.len())? as u64;
+        let file = platform_fs::read_single_file(&path.join("import.json")).ok()?;
+        if file.metadata().ok()?.len() > limit {
+            return None;
+        }
+        let m: Manifest = serde_json::from_reader(BufReader::new(file.take(limit + 1))).ok()?;
+        (m.directory == directory).then_some(m)
+    }
+    #[cfg(windows)]
+    fn protect_retained(&self, path: &Path, manifest: &Manifest) -> Result<()> {
+        // These are the only retained payload names created from this manifest.
+        // Never recurse into, or change ACLs on, unrecognized entries.
+        platform_fs::protect_dir(path)?;
+        platform_fs::protect_file(&path.join("import.json"))?;
+        for index in 0..manifest.files.len() {
+            let file = path.join(index.to_string());
+            match fs::symlink_metadata(&file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => platform_fs::protect_file(&file).with_context(|| {
+                    format!("Cannot protect retained import {}", file.display())
+                })?,
+            }
+        }
+        Ok(())
     }
     pub fn idle(&self) -> bool {
         self.jobs.lock().is_ok_and(|jobs| jobs.is_empty())
+    }
+    fn batch_directory(&self, id: &str) -> Result<PathBuf> {
+        let path = self.root.join(format!("import-{id}"));
+        platform_fs::private_dir(&path)?;
+        Ok(path)
     }
     fn job(&self, id: &str) -> Result<Arc<Job>> {
         self.jobs
@@ -111,7 +162,7 @@ impl Service {
             // Upload and commit hold this lease; never expire an active request.
             if let Ok(batch) = job.batch.try_lock() {
                 if now.saturating_duration_since(batch.touched) > Duration::from_secs(1800) {
-                    job.cancel.store(true, Ordering::Release);
+                    job.cancel.cancel();
                     // A job cloned just before commit can outlive its map entry.
                     // Committed bytes are collected only by the reference scan.
                     if !batch.manifest.committed {
@@ -254,7 +305,6 @@ pub async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>) -> Res
             let mut random = [0; 20];
             getrandom::fill(&mut random).map_err(|_| anyhow!("Cannot obtain import entropy"))?;
             let id = feedtorrent_posts::hex(&random);
-            let path = app.imports.root.join(format!("import-{id}"));
             let manifest = Manifest {
                 owner: input.owner,
                 page: input.page,
@@ -278,7 +328,7 @@ pub async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>) -> Res
             if jobs.len() >= 16 {
                 bail!("Too many unfinished imports");
             }
-            fs::create_dir(&path)?;
+            let path = app.imports.batch_directory(&id)?;
             let batch = Batch {
                 manifest,
                 path: path.clone(),
@@ -293,7 +343,7 @@ pub async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>) -> Res
                 id.clone(),
                 Arc::new(Job {
                     batch: Arc::new(tokio::sync::Mutex::new(batch)),
-                    cancel: AtomicBool::new(false),
+                    cancel: Cancellation::new(),
                 }),
             );
             Ok(json!({"id":id,"total":total}))
@@ -308,11 +358,10 @@ pub async fn upload(
 ) -> Response {
     response(
         async {
-            use axum::body::HttpBody;
             use tokio::io::AsyncWriteExt;
             let job = app.imports.job(&id)?;
             let mut batch = job.batch.lock().await;
-            if job.cancel.load(Ordering::Acquire) || batch.manifest.committed {
+            if job.cancel.is_cancelled() || batch.manifest.committed {
                 bail!("Import cancelled or committed");
             }
             let f = batch
@@ -321,22 +370,17 @@ pub async fn upload(
                 .get(index)
                 .context("Unknown import file")?;
             let size = f.size;
-            let path = batch.path.join(format!("{index}.part"));
+            // Each attempt owns a private file; a retry never truncates an
+            // earlier attempt or exposes bytes through inherited permissions.
+            let (staged, file) = UploadFile::new(&batch.path, index)?;
             let result = async {
-                let mut output = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&path)
-                    .await?;
+                let mut output = tokio::fs::File::from_std(file);
                 let mut count = 0u64;
-                while let Some(frame) =
-                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
-                {
-                    if job.cancel.load(Ordering::Acquire) {
+                while let Some(frame) = job.cancel.next_frame(&mut body).await? {
+                    if job.cancel.is_cancelled() {
                         bail!("Import cancelled");
                     }
-                    if let Ok(bytes) = frame?.into_data() {
+                    if let Ok(bytes) = frame.into_data() {
                         count = count
                             .checked_add(bytes.len() as u64)
                             .context("File size overflow")?;
@@ -344,22 +388,22 @@ pub async fn upload(
                             bail!("Upload exceeds declared size");
                         }
                         output.write_all(&bytes).await?;
+                        // Tokio may queue the write. Drain it before another
+                        // cancellable body wait can release this staging file.
+                        output.flush().await?;
                     }
                 }
-                if count != size || job.cancel.load(Ordering::Acquire) {
+                if count != size || job.cancel.is_cancelled() {
                     bail!("Incomplete or cancelled upload");
                 }
                 output.sync_all().await?;
                 drop(output);
-                tokio::fs::rename(&path, batch.path.join(index.to_string())).await?;
+                platform_fs::replace(&staged.0, &batch.path.join(index.to_string()))?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;
             batch.touched = Instant::now();
-            if let Err(e) = result {
-                let _ = fs::remove_file(path);
-                return Err(e);
-            }
+            result?;
             batch.uploaded.insert(index);
             Ok(json!({"ok":true}))
         }
@@ -387,7 +431,7 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
             let job = app.imports.job(&id)?;
             let mut batch = job.batch.clone().lock_owned().await;
             let guard = app.creation.gate.clone().lock_owned().await;
-            if job.cancel.load(Ordering::Acquire) || batch.manifest.committed {
+            if job.cancel.is_cancelled() || batch.manifest.committed {
                 bail!("Import cancelled or committed");
             }
             if batch.uploaded.len() != batch.manifest.files.len() {
@@ -415,7 +459,7 @@ pub async fn commit(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
                 )?;
             }
             d.validate()?;
-            if job.cancel.load(Ordering::Acquire) {
+            if job.cancel.is_cancelled() {
                 bail!("Import cancelled");
             }
             // Once the manifest is committed, finish the actor call and reconcile
@@ -475,7 +519,7 @@ pub async fn cancel(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
     response(
         async {
             let job = app.imports.job(&id)?;
-            job.cancel.store(true, Ordering::Release);
+            job.cancel.cancel();
             let batch = job.batch.lock().await;
             if !batch.manifest.committed {
                 fs::remove_dir_all(&batch.path)?;
@@ -494,6 +538,454 @@ pub async fn cancel(State(app): State<Arc<App>>, RoutePath(id): RoutePath<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    fn assert_private_acl(path: &Path) {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"
+                $ErrorActionPreference = 'Stop'
+                $path = $env:FT_TEST_PRIVATE_PATH
+                $access = [Security.AccessControl.AccessControlSections]::Access
+                $acl = if ([IO.Directory]::Exists($path)) {
+                    [IO.Directory]::GetAccessControl($path, $access)
+                } else {
+                    [IO.File]::GetAccessControl($path, $access)
+                }
+                $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+                $allowed = @($me, 'S-1-3-4', 'S-1-5-18')
+                if (!$acl.AreAccessRulesProtected -or !$rules.Count) { throw 'Missing private DACL' }
+                foreach ($rule in $rules) {
+                    if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $allowed) {
+                        throw 'Non-private import ACL'
+                    }
+                }
+                "#,
+            ])
+            .env("FT_TEST_PRIVATE_PATH", platform_fs::display_path(path))
+            .output()
+            .expect("Inspect Windows import ACL with PowerShell .NET");
+        assert!(
+            output.status.success(),
+            "Private import ACL for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn upload_staging_is_private_and_retries_replace_only_completed_files() {
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-import-private-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let service = Service::new(&dir).unwrap();
+        let batch = service.batch_directory(&"a".repeat(40)).unwrap();
+        let final_path = batch.join("0");
+        let (first, mut output) = UploadFile::new(&batch, 0).unwrap();
+        output.write_all(b"first").unwrap();
+        output.sync_all().unwrap();
+        drop(output);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&service.root, &batch] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            assert_eq!(
+                fs::metadata(&first.0).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        for path in [&service.root, &batch, &first.0] {
+            assert_private_acl(path);
+        }
+        platform_fs::replace(&first.0, &final_path).unwrap();
+        let (retry, mut output) = UploadFile::new(&batch, 0).unwrap();
+        assert_ne!(first.0, retry.0);
+        output.write_all(b"retry").unwrap();
+        output.sync_all().unwrap();
+        drop(output);
+        assert_eq!(fs::read(&final_path).unwrap(), b"first");
+        platform_fs::replace(&retry.0, &final_path).unwrap();
+        drop(first);
+        drop(retry);
+        assert_eq!(fs::read(&final_path).unwrap(), b"retry");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&final_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        assert_private_acl(&final_path);
+        let (interrupted, output) = UploadFile::new(&batch, 0).unwrap();
+        let interrupted_path = interrupted.0.clone();
+        drop(output);
+        drop(interrupted);
+        assert!(!interrupted_path.exists());
+        assert_eq!(fs::read(&final_path).unwrap(), b"retry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_import_root_restricts_inherited_file_acl_and_preserves_parent() {
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-import-legacy-acl-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let root = dir.join("publishing-assets");
+        let batch = root.join(format!("import-{}", "a".repeat(40)));
+        let retained = batch.join("0");
+        let explicit = batch.join("1");
+        let unowned = batch.join("unowned");
+        let external = dir.join("external");
+        let acl = |script: &str| {
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("FT_TEST_PARENT", platform_fs::display_path(&dir))
+                .env("FT_TEST_RETAINED", platform_fs::display_path(&retained))
+                .env("FT_TEST_EXPLICIT", platform_fs::display_path(&explicit))
+                .env("FT_TEST_UNOWNED", platform_fs::display_path(&unowned))
+                .env("FT_TEST_EXTERNAL", platform_fs::display_path(&external))
+                .output()
+                .expect("Inspect retained import ACL with PowerShell .NET");
+            assert!(
+                output.status.success(),
+                "Retained import ACL: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        acl(r#"
+            $ErrorActionPreference = 'Stop'
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetAccessRuleProtection($true, $false)
+            $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+            $propagate = [Security.AccessControl.PropagationFlags]::None
+            $allow = [Security.AccessControl.AccessControlType]::Allow
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            foreach ($value in @($me, 'S-1-5-18')) {
+                $sid = [Security.Principal.SecurityIdentifier]::new($value)
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                    $sid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit, $propagate, $allow))
+            }
+            $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $users, [Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $propagate, $allow))
+            [IO.Directory]::SetAccessControl($env:FT_TEST_PARENT, $acl)
+        "#);
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&batch).unwrap();
+        fs::write(&retained, b"retained draft input").unwrap();
+        fs::write(&explicit, b"explicit draft input").unwrap();
+        fs::create_dir(&unowned).unwrap();
+        fs::write(&external, b"unowned bytes").unwrap();
+        fs::hard_link(&external, unowned.join("0")).unwrap();
+        acl(r#"
+            $ErrorActionPreference = 'Stop'
+            $file = [IO.File]::GetAccessControl($env:FT_TEST_EXPLICIT)
+            $file.SetAccessRuleProtection($true, $true)
+            [IO.File]::SetAccessControl($env:FT_TEST_EXPLICIT, $file)
+        "#);
+        manifest_save(&Batch {
+            manifest: Manifest {
+                owner: Owner {
+                    kind: "creation".into(),
+                    id: "b".repeat(40),
+                    instance: None,
+                },
+                page: 1,
+                revision: 1,
+                files: vec![
+                    Input {
+                        path: vec!["retained.bin".into()],
+                        size: 20,
+                    },
+                    Input {
+                        path: vec!["explicit.bin".into()],
+                        size: 20,
+                    },
+                ],
+                directory: dir.to_str().unwrap().into(),
+                committed: true,
+            },
+            path: batch.clone(),
+            uploaded: BTreeSet::new(),
+            touched: Instant::now(),
+        })
+        .unwrap();
+        let parent_before = acl(r#"
+            $ErrorActionPreference = 'Stop'
+            $access = [Security.AccessControl.AccessControlSections]::Access
+            $file = [IO.File]::GetAccessControl($env:FT_TEST_RETAINED, $access)
+            $rules = $file.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            $inheritedRead = @($rules | Where-Object {
+                $_.IsInherited -and $_.AccessControlType -eq 'Allow' -and
+                $_.IdentityReference.Value -eq 'S-1-5-32-545' -and
+                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData)
+            })
+            if ($file.AreAccessRulesProtected -or !$inheritedRead.Count) { throw 'Expected inherited Users read permission' }
+            $file = [IO.File]::GetAccessControl($env:FT_TEST_EXPLICIT, $access)
+            $rules = $file.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            $explicitRead = @($rules | Where-Object {
+                !$_.IsInherited -and $_.AccessControlType -eq 'Allow' -and
+                $_.IdentityReference.Value -eq 'S-1-5-32-545' -and
+                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData)
+            })
+            if (!$file.AreAccessRulesProtected -or !$explicitRead.Count) { throw 'Expected explicit Users read permission' }
+            $sections = $access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group
+            foreach ($path in @($env:FT_TEST_PARENT, $env:FT_TEST_UNOWNED)) {
+                [IO.Directory]::GetAccessControl($path, $sections).GetSecurityDescriptorSddlForm($sections)
+            }
+            [IO.File]::GetAccessControl($env:FT_TEST_EXTERNAL, $sections).GetSecurityDescriptorSddlForm($sections)
+        "#);
+        let service = Service::new(&dir).unwrap();
+        service
+            .collect_confirmed(&BTreeSet::from([retained.to_str().unwrap().to_owned()]))
+            .unwrap();
+        assert_private_acl(&root);
+        assert_private_acl(&batch);
+        assert_private_acl(&batch.join("import.json"));
+        assert_private_acl(&explicit);
+        let parent_after = acl(r#"
+            $ErrorActionPreference = 'Stop'
+            $access = [Security.AccessControl.AccessControlSections]::Access
+            $file = [IO.File]::GetAccessControl($env:FT_TEST_RETAINED, $access)
+            $rules = $file.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $allowed = @($me, 'S-1-3-4', 'S-1-5-18')
+            if (!$rules.Count) { throw 'Missing retained file DACL' }
+            foreach ($rule in $rules) {
+                if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $allowed) {
+                    throw 'Non-private retained import ACL'
+                }
+            }
+            $sections = $access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group
+            foreach ($path in @($env:FT_TEST_PARENT, $env:FT_TEST_UNOWNED)) {
+                [IO.Directory]::GetAccessControl($path, $sections).GetSecurityDescriptorSddlForm($sections)
+            }
+            [IO.File]::GetAccessControl($env:FT_TEST_EXTERNAL, $sections).GetSecurityDescriptorSddlForm($sections)
+        "#);
+        assert_eq!(parent_before, parent_after);
+        assert_eq!(fs::read(&retained).unwrap(), b"retained draft input");
+        assert_eq!(fs::read(&explicit).unwrap(), b"explicit draft input");
+        assert_eq!(fs::read(&external).unwrap(), b"unowned bytes");
+        assert_eq!(fs::read(unowned.join("0")).unwrap(), b"unowned bytes");
+        // A declared shared file cannot be relabeled as private either.
+        fs::hard_link(&external, batch.join("2")).unwrap();
+        let mut manifest = service.owned(&batch).unwrap();
+        manifest.files.push(Input {
+            path: vec!["shared.bin".into()],
+            size: 13,
+        });
+        platform_fs::atomic_write(
+            &batch.join("import.json"),
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(Service::new(&dir).is_err());
+        let unchanged = acl(r#"
+            $ErrorActionPreference = 'Stop'
+            $sections = [Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group
+            foreach ($path in @($env:FT_TEST_PARENT, $env:FT_TEST_UNOWNED)) {
+                [IO.Directory]::GetAccessControl($path, $sections).GetSecurityDescriptorSddlForm($sections)
+            }
+            [IO.File]::GetAccessControl($env:FT_TEST_EXTERNAL, $sections).GetSecurityDescriptorSddlForm($sections)
+        "#);
+        assert_eq!(parent_before, unchanged);
+        assert_eq!(fs::read(&external).unwrap(), b"unowned bytes");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_read_budget_accepts_its_boundary_and_preserves_oversized_input() {
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-import-limit-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        let service = Service::new(&dir).unwrap();
+        let batch = service.batch_directory(&"a".repeat(40)).unwrap();
+        let directory = service.root.parent().unwrap().to_str().unwrap();
+        let bytes = serde_json::to_vec(&Manifest {
+            owner: Owner {
+                kind: "creation".into(),
+                id: "b".repeat(40),
+                instance: None,
+            },
+            page: 1,
+            revision: 1,
+            files: vec![],
+            directory: directory.into(),
+            committed: true,
+        })
+        .unwrap();
+        // The API body plus the two fields added by persistence is the contract.
+        let limit = MAX_SAVED_STATE_BYTES as u64
+            + serde_json::to_vec(&json!({"directory": directory, "committed": false}))
+                .unwrap()
+                .len() as u64;
+        let path = batch.join("import.json");
+        let mut output = File::create(&path).unwrap();
+        output.write_all(&bytes).unwrap();
+        std::io::copy(
+            &mut std::io::repeat(b' ').take(limit - bytes.len() as u64),
+            &mut output,
+        )
+        .unwrap();
+        drop(output);
+        assert!(service.owned(&batch).is_some());
+        let mut output = OpenOptions::new().append(true).open(&path).unwrap();
+        output.write_all(b" ").unwrap();
+        drop(output);
+        // Still valid JSON, now exactly one byte over the permitted file size.
+        assert!(service.owned(&batch).is_none());
+        assert_eq!(fs::metadata(&path).unwrap().len(), limit + 1);
+        let mut input = File::open(&path).unwrap();
+        let mut prefix = vec![0; bytes.len()];
+        input.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, bytes);
+        let mut count = 0;
+        let mut buffer = [0; 8192];
+        loop {
+            let size = input.read(&mut buffer).unwrap();
+            if size == 0 {
+                break;
+            }
+            assert!(buffer[..size].iter().all(|byte| *byte == b' '));
+            count += size as u64;
+        }
+        assert_eq!(count, limit + 1 - bytes.len() as u64);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ownership_requires_a_regular_single_link_manifest() {
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-import-owner-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        let service = Service::new(&dir).unwrap();
+        let path = service.root.join(format!("import-{}", "a".repeat(40)));
+        fs::create_dir(&path).unwrap();
+        let bytes = serde_json::to_vec(&Manifest {
+            owner: Owner {
+                kind: "creation".into(),
+                id: "b".repeat(40),
+                instance: None,
+            },
+            page: 1,
+            revision: 1,
+            files: vec![],
+            directory: service.root.parent().unwrap().to_str().unwrap().into(),
+            committed: false,
+        })
+        .unwrap();
+        let outside = dir.join("saved-manifest");
+        fs::write(&outside, &bytes).unwrap();
+        let manifest = path.join("import.json");
+        fs::hard_link(&outside, &manifest).unwrap();
+        assert!(service.owned(&path).is_none());
+        Service::new(&dir).unwrap();
+        assert!(path.exists());
+        fs::remove_file(&manifest).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &manifest).unwrap();
+            assert!(service.owned(&path).is_none());
+            Service::new(&dir).unwrap();
+            assert!(path.exists());
+            fs::remove_file(&manifest).unwrap();
+        }
+        assert_eq!(fs::read(&outside).unwrap(), bytes);
+        fs::write(&manifest, &bytes).unwrap();
+        assert!(service.owned(&path).is_some());
+        Service::new(&dir).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(&outside).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_import_root_protects_retained_files_without_changing_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut random = [0; 20];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-import-legacy-{}",
+            feedtorrent_posts::hex(&random)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let root = dir.join("publishing-assets");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = root.join(format!("import-{}", "a".repeat(40)));
+        fs::create_dir(&path).unwrap();
+        let retained = path.join("0");
+        fs::write(&retained, b"retained draft input").unwrap();
+        fs::set_permissions(&retained, fs::Permissions::from_mode(0o644)).unwrap();
+        manifest_save(&Batch {
+            manifest: Manifest {
+                owner: Owner {
+                    kind: "creation".into(),
+                    id: "b".repeat(40),
+                    instance: None,
+                },
+                page: 1,
+                revision: 1,
+                files: vec![],
+                directory: dir.to_str().unwrap().into(),
+                committed: true,
+            },
+            path,
+            uploaded: BTreeSet::new(),
+            touched: Instant::now(),
+        })
+        .unwrap();
+        let service = Service::new(&dir).unwrap();
+        service
+            .collect_confirmed(&BTreeSet::from([retained.to_str().unwrap().to_owned()]))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&retained).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&retained).unwrap(), b"retained draft input");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn cleanup_protects_active_uploads_references_and_unowned_assets() {
         let mut random = [0; 20];
@@ -528,7 +1020,7 @@ mod tests {
         manifest_save(&batch).unwrap();
         let job = Arc::new(Job {
             batch: Arc::new(tokio::sync::Mutex::new(batch)),
-            cancel: AtomicBool::new(false),
+            cancel: Cancellation::new(),
         });
         service.jobs.lock().unwrap().insert(id.clone(), job.clone());
         service.expire(touched + Duration::from_secs(1800)).unwrap();

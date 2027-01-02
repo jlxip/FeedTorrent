@@ -31,7 +31,10 @@ use tokio::{
 
 const LOOKUPS: usize = 8;
 const RESPONSES: usize = 32;
+// Transport admission has its own budget: idle sockets own no response lease.
+const CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(120);
+mod transport;
 type Reply = oneshot::Sender<Result<Value, Failure>>;
 #[derive(Clone, Debug)]
 enum Update {
@@ -481,6 +484,7 @@ pub struct Gateway {
     rx: mpsc::Receiver<Job>,
     permits: Arc<Semaphore>,
     running: Option<Running>,
+    connections: Arc<Semaphore>,
     pub view: View,
     pending: BTreeMap<u64, Pending>,
 }
@@ -493,6 +497,7 @@ impl Gateway {
             tx,
             rx,
             permits: Arc::new(Semaphore::new(RESPONSES)),
+            connections: Arc::new(Semaphore::new(CONNECTIONS)),
             running: None,
             view: View::default(),
             pending: BTreeMap::new(),
@@ -524,7 +529,7 @@ impl Gateway {
         self.view = View::default();
         if let Prepared::Listen(listener, listen, allow) = prepared {
             self.allow_publish.store(allow, Ordering::Release);
-            let (stopped, mut stop) = watch::channel(false);
+            let (stopped, stop) = watch::channel(false);
             let state = HttpState {
                 allow_publish: self.allow_publish.clone(),
                 jobs: self.tx.clone(),
@@ -533,16 +538,11 @@ impl Gateway {
             };
             // The descriptor was bound before persistence; conversion/serving
             // takes place on the runtime, never on the native owner thread.
+            let connections = self.connections.clone();
             self.runtime.spawn(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)
                     .expect("prepared nonblocking gateway listener");
-                let _ = axum::serve(listener, router(state))
-                    .with_graceful_shutdown(async move {
-                        if !*stop.borrow() {
-                            let _ = stop.changed().await;
-                        }
-                    })
-                    .await;
+                transport::serve(listener, router(state), connections, stop).await;
             });
             self.running = Some(Running { stopped });
             self.view = View {

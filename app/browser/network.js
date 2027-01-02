@@ -2,19 +2,69 @@ import { DhtDiscovery } from './dht-discovery.js';
 
 const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 
-function unhex(value) {
-  if (typeof value !== 'string' || value.length % 2 || !/^[a-f0-9]*$/i.test(value))
+function unhex(value, min = 0, max = Infinity) {
+  if (
+    typeof value !== 'string' ||
+    value.length < min * 2 ||
+    value.length > max * 2 ||
+    value.length % 2 ||
+    !/^[a-f0-9]*$/i.test(value)
+  )
     throw Error('Invalid hexadecimal response');
   return Uint8Array.from(value.match(/../g) || [], (byte) => parseInt(byte, 16));
 }
 
-export const publicRecord = (value) => ({
-  key: Array.from(unhex(value.key)),
-  salt: Array.from(unhex(value.salt || '')),
-  signature: Array.from(unhex(value.signature)),
-  sequence: String(value.sequence),
-  value: Array.from(unhex(value.value)),
-});
+export function publicRecord(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw Error('Invalid DHT record');
+  const sequence = value.sequence;
+  if (
+    (typeof sequence !== 'string' && !(Number.isSafeInteger(sequence) && sequence >= 0)) ||
+    !/^(0|[1-9][0-9]{0,18})$/.test(String(sequence)) ||
+    BigInt(sequence) > 9223372036854775807n
+  )
+    throw Error('Invalid DHT sequence');
+  return {
+    key: Array.from(unhex(value.key, 32, 32)),
+    salt: Array.from(unhex(value.salt ?? '', 0, 64)),
+    signature: Array.from(unhex(value.signature, 64, 64)),
+    sequence: String(sequence),
+    value: Array.from(unhex(value.value, 1, 1000)),
+  };
+}
+
+// A maximal record needs less than 3 KiB of compact JSON. Leave room for
+// formatting and extensions, but bound bytes before decoding or parsing.
+export async function readGatewayJSON(response, signal, limit = 16 * 1024) {
+  signal?.throwIfAborted();
+  const reader = response.body?.getReader();
+  if (!reader) throw Error('Missing DHT gateway response');
+  const cancel = () => void reader.cancel(signal.reason).catch(() => {});
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const declared = response.headers.get('Content-Length');
+    if (declared !== null && Number(declared) > limit)
+      throw Error('DHT gateway response exceeds limit');
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let size = 0,
+      text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw Error('DHT gateway response exceeds limit');
+      text += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(text + decoder.decode());
+  } catch (error) {
+    await reader.cancel(error).catch(() => {});
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
 
 const networkError = (message) => Object.assign(Error(message), { transient: true });
 
@@ -45,8 +95,12 @@ export class Network {
         credentials: 'omit',
         referrerPolicy: 'no-referrer',
       });
-      const body = response.ok ? JSON.parse(await response.text()) : null;
-      return { ok: response.ok, status: response.status, body };
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return { ok: false, status: response.status, body: null };
+      }
+      const body = await readGatewayJSON(response, abort);
+      return { ok: true, status: response.status, body };
     } catch (error) {
       if (abort.aborted) throw networkError('DHT gateway request interrupted');
       throw networkError(String(error.message || error));
@@ -169,6 +223,9 @@ export class Network {
     let selection = Promise.resolve();
     const allowed = (provider) => !exclude.has(provider.id) && (!only || only.has(provider.id));
     const accept = async (record) => {
+      // Preserve an observation already being verified, but never start
+      // another queued validation after this lookup has been canceled.
+      if (signal.aborted) return;
       if (hex(record.key) !== key || hex(record.salt) !== salt)
         throw Error('DHT source returned a different identity');
       const known = await this.storage.wasm({
@@ -225,6 +282,7 @@ export class Network {
           onRecord:
             onRecord || author
               ? (record) => {
+                  if (signal.aborted) return;
                   provisional = provisional
                     .then(() => accept(record))
                     .catch((error) => {

@@ -2,6 +2,9 @@ import { bencode } from './webtorrent.js';
 
 const EXTENSION = 'dht_bridge';
 const VERSION = 1;
+// Several observations can precede the final response. Bound the total
+// admitted work, while leaving the final response its own slot.
+export const MAX_PROVISIONAL_RECORDS = 32;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const bytes = (value, size) => {
   if (!(value instanceof Uint8Array) || (size !== undefined && value.length !== size))
@@ -51,7 +54,17 @@ export function attachDhtBridge(wire, onReady) {
       if (!pending.has(id)) return;
       try {
         const status = decoder.decode(bytes(response.status));
-        const { op } = pending.get(id);
+        const request = pending.get(id);
+        const { op } = request;
+        if (status === 'record' && ++request.records > MAX_PROVISIONAL_RECORDS) {
+          request.cancel(
+            Object.assign(Error('DHT bridge observation limit exceeded'), {
+              code: 'limit',
+              transient: true,
+            }),
+          );
+          return;
+        }
         if (status === 'stored' && op === 'put') {
           if (
             !Number.isSafeInteger(response.acks) ||
@@ -134,7 +147,7 @@ export function attachDhtBridge(wire, onReady) {
           ),
         timeout,
       );
-      pending.set(id, { op, resolve, reject, timer, signal, abort, onRecord });
+      pending.set(id, { op, resolve, reject, timer, signal, abort, onRecord, cancel, records: 0 });
       signal?.addEventListener('abort', abort, { once: true });
       try {
         wire.extended(EXTENSION, message);

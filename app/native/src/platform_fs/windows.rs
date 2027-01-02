@@ -29,7 +29,7 @@ use windows_sys::{
             FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, READ_CONTROL, WRITE_DAC,
         },
-        System::Threading::CreateEventW,
+        System::{SystemServices::MAXIMUM_ALLOWED, Threading::CreateEventW},
     },
 };
 
@@ -173,6 +173,10 @@ pub(crate) fn single_link(path: &Path, _: &Metadata) -> io::Result<bool> {
     Ok(info(&open_entry(path)?)?.nNumberOfLinks == 1)
 }
 
+pub(super) fn single_file(file: &File) -> io::Result<bool> {
+    Ok(info(file)?.nNumberOfLinks == 1)
+}
+
 // The event's existence is the lock. A handle can move between threads, and
 // the kernel removes the object on the last close, even after a crash.
 pub(super) fn lock_root(directory: &File) -> io::Result<OwnedHandle> {
@@ -230,7 +234,7 @@ fn private<T>(create: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>) -> io:
 // single-link manifests, through the same handle that was inspected.
 pub(crate) fn protect_file(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    set_private_acl(path).with_context(|| {
+    set_private_acl(path, false).with_context(|| {
         format!(
             "Cannot protect {}. Use a folder where you can change file permissions.",
             display_path(path).display()
@@ -238,15 +242,41 @@ pub(crate) fn protect_file(path: &Path) -> anyhow::Result<()> {
     })
 }
 
-fn set_private_acl(path: &Path) -> io::Result<()> {
-    // SetSecurityInfo also reads the existing descriptor for a non-elevated owner.
+// Only application-owned directories may have their existing ACL replaced.
+pub(crate) fn protect_dir(path: &Path) -> io::Result<()> {
+    set_private_acl(path, true)
+}
+
+fn set_private_acl(path: &Path, directory: bool) -> io::Result<()> {
+    // SetSecurityInfo documents MAXIMUM_ALLOWED handles as non-propagating:
+    // https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo
+    // Use this for directories so changing one checked object cannot change
+    // unexamined children. Files still request only their required rights.
     let file = no_follow()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+        .custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if directory {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                } else {
+                    0
+                },
+        )
+        .access_mode(if directory {
+            MAXIMUM_ALLOWED
+        } else {
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC
+        })
         .share_mode(FILE_SHARE_READ)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || is_link(&meta) || info(&file)?.nNumberOfLinks != 1 {
-        return Err(io::Error::other("Unsafe private manifest"));
+    if is_link(&meta)
+        || if directory {
+            !meta.is_dir()
+        } else {
+            !meta.is_file() || info(&file)?.nNumberOfLinks != 1
+        }
+    {
+        return Err(io::Error::other("Unsafe private object"));
     }
     private(|attributes| {
         let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
@@ -262,7 +292,9 @@ fn set_private_acl(path: &Path) -> io::Result<()> {
         if present == 0 || acl.is_null() {
             return Err(io::Error::other("Missing private ACL"));
         }
-        // SAFETY: the live file handle has WRITE_DAC. Owner and group are unchanged.
+        // SAFETY: the live handle identifies the checked object. SetSecurityInfo
+        // fails if MAXIMUM_ALLOWED did not grant WRITE_DAC; that error propagates.
+        // Owner and group are unchanged.
         let error = unsafe {
             SetSecurityInfo(
                 file.as_raw_handle(),

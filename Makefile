@@ -96,12 +96,13 @@ test-integration-prebuilt: web-assets native-deps test-deps
 	$(NATIVE_TEST) -- $(NATIVE_SUITES)
 test-unit: web-assets native-deps
 	node dev/tests/rtc-admission.mjs
+	node dev/tests/peer-history.mjs
 	node dev/scripts/unit.mjs $(UNIT_ARGS)
 test-build: $(NPM_READY) root
 	node dev/tests/make-entry.mjs
 	python3 dev/tests/validation-env.py
 	python3 dev/tests/promote.py
-	node --test dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/native-link.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
+	node --test dev/tests/browser-network.test.mjs dev/tests/client-records-http.test.mjs dev/tests/client-enumeration.test.mjs dev/tests/client-artifact.test.mjs dev/tests/client-replicas.test.mjs dev/tests/client-seeds.test.mjs dev/tests/client.test.mjs dev/tests/application-updates-fixture.test.mjs dev/tests/package.test.mjs dev/tests/runweb.test.mjs dev/tests/release.test.mjs dev/tests/pre-commit.test.mjs dev/tests/validation.test.mjs dev/tests/test-deps.test.mjs dev/tests/disk-image.test.mjs dev/tests/test-ports.test.mjs dev/tests/program-version.test.mjs dev/tests/webtorrent-fixture.test.mjs dev/tests/openbsd-result.test.mjs dev/tests/native-runner.test.mjs dev/tests/native-link.test.mjs dev/tests/prebuilt.test.mjs dev/tests/rust-cache.test.mjs dev/tests/post-fixtures.test.mjs
 test-integration: validation-preflight
 	@if $(VALIDATION_CHECKOUT); then \
 	  FEEDTORRENT_VALIDATION_MAKE="$(VALIDATION_MAKE)" FEEDTORRENT_VALIDATION_NATIVE_JOBS="$(NATIVE_TEST_JOBS)" node dev/scripts/validate.mjs --capture-native -- $(NATIVE_SUITES); \

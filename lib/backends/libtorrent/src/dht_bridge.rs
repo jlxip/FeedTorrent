@@ -7,7 +7,10 @@ use feedtorrent_bep::{
     bep46::TorrentPointer,
     Result,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 const METAINFO: &[u8] = include_bytes!("../../../../app/browser/dht-control.torrent");
 const MAX_PENDING: usize = 8;
@@ -17,6 +20,19 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) struct Bridge {
     mode: Option<bool>,
     operations: BTreeMap<u64, BridgeOperation>,
+    // Cancelled and timed-out work still owns native resources until terminal.
+    in_flight: BTreeSet<u64>,
+}
+
+impl Bridge {
+    fn retain_pending(&mut self, mut native_pending: impl FnMut(u64) -> bool) {
+        self.in_flight
+            .retain(|id| self.operations.contains_key(id) || native_pending(*id));
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.in_flight.len() < MAX_PENDING
+    }
 }
 
 struct BridgeOperation {
@@ -79,6 +95,8 @@ impl LibtorrentBackend {
     }
 
     pub(super) fn start_bridge_operations(&mut self) {
+        self.bridge
+            .retain_pending(|id| self.dht.contains_request(id));
         let Some(allow_publish) = self.bridge.mode else {
             return;
         };
@@ -96,13 +114,14 @@ impl LibtorrentBackend {
         }
         for request in self.session.pin_mut().bridge_requests_poll() {
             let token = request.token;
-            let response = if self.bridge.operations.len() >= MAX_PENDING {
+            let response = if !self.bridge.has_capacity() {
                 "busy"
             } else if request.publish && !allow_publish {
                 "forbidden"
             } else if let Some(request) = parse_operation(request) {
                 match self.start_dht(request, DhtOptions { timeout: TIMEOUT }) {
                     Ok(id) => {
+                        self.bridge.in_flight.insert(id.0);
                         self.bridge.operations.insert(
                             id.0,
                             BridgeOperation {
@@ -184,5 +203,41 @@ impl LibtorrentBackend {
             signature: record.map_or_else(Vec::new, |r| r.signature().to_vec()),
             value: record.map_or_else(Vec::new, |r| r.value().as_bytes().to_vec()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_and_timed_out_work_retains_capacity_until_native_terminal() {
+        let mut bridge = Bridge::default();
+        let mut native_pending = BTreeSet::new();
+        for id in 0..MAX_PENDING as u64 {
+            native_pending.insert(id);
+            bridge.in_flight.insert(id);
+            bridge.operations.insert(
+                id,
+                BridgeOperation {
+                    token: id,
+                    observed: None,
+                },
+            );
+        }
+        assert!(!bridge.has_capacity());
+        // A disconnected recipient, timeout, or mode change removes the
+        // consumer, but the synthetic native backend has not finished yet.
+        bridge.operations.clear();
+        bridge.retain_pending(|id| native_pending.contains(&id));
+        assert!(!bridge.has_capacity());
+        native_pending.remove(&0);
+        bridge.retain_pending(|id| native_pending.contains(&id));
+        assert!(bridge.has_capacity());
+        assert_eq!(bridge.in_flight.len(), MAX_PENDING - 1);
+        // Unrelated backend work neither owns nor releases bridge capacity.
+        native_pending.insert(100);
+        bridge.retain_pending(|id| native_pending.contains(&id));
+        assert!(!bridge.in_flight.contains(&100));
     }
 }

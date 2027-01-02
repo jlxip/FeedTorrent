@@ -266,7 +266,7 @@ pub fn checked_zip<R: Read + Seek>(mut input: R, max_entries: usize) -> Result<Z
             || entry
                 .unix_mode()
                 .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000))
-            || entry.name_raw() != entry.name().as_bytes()
+            || entry.name_raw() != entry.name()?.as_bytes()
             || !matches!(
                 entry.compression(),
                 CompressionMethod::Stored | CompressionMethod::Deflated
@@ -298,7 +298,7 @@ pub fn keys_header(bytes: &[u8]) -> Result<String> {
     let mut zip = checked_zip(Cursor::new(bytes), 1)?;
     let entry = zip.by_index(0)?;
     let size = entry.size();
-    if entry.name() != MANIFEST || size > MAX_KEYS {
+    if entry.name()? != MANIFEST || size > MAX_KEYS {
         bail!("Use a keys-only FeedTorrent backup");
     }
     let mut value = String::new();

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { request } from 'node:http';
 import { readFile, writeFile, readdir, mkdir, stat, rm, rename, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import bencode from 'bencode';
 import { managedPath } from './author-fixture.mjs';
 import { startApp, temporary, cleanup, wait } from './helpers.mjs';
+import { checkPrivateFile } from './private-file.mjs';
 // No other client is needed to exercise a request queued before a restore.
 async function checkPreviousDraft(app, previous, current) {
   const { id, instance, revision, operation, post, copy_files, draft } = previous;
@@ -114,9 +116,10 @@ async function checkMetainfoVariants(app, state, recovered, password, meta, rest
 export async function checkFileImports() {
   const root = await temporary();
   let app, restored;
-  const raw = async (path, method = 'POST', body) => {
+  const raw = async (path, method = 'POST', body, signal) => {
     const r = await fetch(app.url + '/api/file-imports' + path, {
       method,
+      signal,
       headers: {
         Origin: app.url,
         Cookie: app.cookie,
@@ -151,6 +154,57 @@ export async function checkFileImports() {
     for (let i = 0; i < files.length; i++) await raw(`/${batch.id}/${i}`, 'PUT', files[i][1]);
     return batch;
   };
+  const partialUpload = (batch, index, size) => {
+    const folder = join(root, 'app/state/publishing-assets', 'import-' + batch.id);
+    const upload = request(app.url + `/api/file-imports/${batch.id}/${index}`, {
+      method: 'PUT',
+      headers: { Origin: app.url, Cookie: app.cookie, 'Content-Length': size },
+    });
+    let error,
+      responseStatus,
+      closed = false;
+    upload.on('error', (value) => {
+      error = value;
+    });
+    upload.on('response', (response) => {
+      responseStatus = response.statusCode;
+      response.resume();
+    });
+    upload.once('close', () => {
+      closed = true;
+    });
+    return {
+      folder,
+      open: () => !closed && !error && responseStatus === undefined,
+      async stage(chunk) {
+        assert(chunk.length > 0 && chunk.length < size);
+        upload.write(chunk);
+        const partial = await wait(
+          async () => {
+            if (error) throw error;
+            if (responseStatus !== undefined)
+              throw Error(`Partial upload completed early: ${responseStatus}`);
+            const parts = (await readdir(folder)).filter((name) =>
+              new RegExp(`^${index}-[0-9a-f]{32}\\.part$`).test(name),
+            );
+            if (parts.length === 0) return false;
+            assert.equal(parts.length, 1);
+            const path = join(folder, parts[0]);
+            return (await stat(path)).size === chunk.length && path;
+          },
+          'upload has staged the partial request body',
+          10000,
+        );
+        await checkPrivateFile(partial);
+        assert.deepEqual(await readFile(partial), chunk);
+        return partial;
+      },
+      async close() {
+        upload.destroy();
+        await wait(() => closed, 'partial upload connection closed', 10000);
+      },
+    };
+  };
   const commit = async (batch) => ({ batch, ...(await raw('/' + batch.id + '/commit')) });
   const upload = async (d, files) => commit(await stage(d, files));
   try {
@@ -177,6 +231,30 @@ export async function checkFileImports() {
     const draftDir = join(root, 'app/state/posts/drafts', d.id);
     const draftPath = join(draftDir, 'draft.json');
     const firstBatch = await stage(d, files);
+    const firstFolder = join(root, 'app/state/publishing-assets', 'import-' + firstBatch.id);
+    const firstManifest = JSON.parse(await readFile(join(firstFolder, 'import.json'), 'utf8'));
+    assert.equal(firstManifest.committed, false);
+    // Both failed attempts use the real upload handler after a complete upload.
+    // Neither attempt may replace the durable bytes that the commit will use.
+    await assert.rejects(() => raw(`/${firstBatch.id}/1`, 'PUT', Buffer.from('xy')), /Incomplete/);
+    assert.deepEqual(await readFile(join(firstFolder, '1')), data);
+    assert.deepEqual(
+      (await readdir(firstFolder)).filter((name) => name.endsWith('.part')),
+      [],
+    );
+    const interruptedUpload = partialUpload(firstBatch, 1, data.length);
+    try {
+      await interruptedUpload.stage(Buffer.from('z'));
+      assert.deepEqual(await readFile(join(firstFolder, '1')), data);
+    } finally {
+      await interruptedUpload.close();
+    }
+    await wait(
+      async () => !(await readdir(firstFolder)).some((name) => name.endsWith('.part')),
+      'interrupted upload staging removed',
+      10000,
+    );
+    assert.deepEqual(await readFile(join(firstFolder, '1')), data);
     if (process.platform !== 'win32' && process.getuid() !== 0) {
       const folder = join(root, 'app/state/publishing-assets', 'import-' + firstBatch.id);
       const mode = (await stat(folder)).mode & 0o777;
@@ -270,6 +348,23 @@ export async function checkFileImports() {
     await raw('/' + canceled.id, 'DELETE');
     await assert.rejects(() => raw('/' + canceled.id + '/commit'), /expired|cancelled/);
     assert.deepEqual(await get(d.id), baseline);
+    const silent = await begin(d, [[['cancel-open'], data]]);
+    const silentUpload = partialUpload(silent, 0, data.length);
+    try {
+      await silentUpload.stage(Buffer.from('z'));
+      assert(silentUpload.open(), 'upload must still await the rest of its body');
+      // Do not send EOF or disconnect: cancellation must wake the upload itself.
+      const result = await raw('/' + silent.id, 'DELETE', undefined, AbortSignal.timeout(10000));
+      assert.equal(result.ok, true);
+      await assert.rejects(stat(silentUpload.folder), { code: 'ENOENT' });
+      await assert.rejects(
+        () => raw('/' + silent.id + '/commit', 'POST', undefined, AbortSignal.timeout(10000)),
+        /expired|cancelled/,
+      );
+      assert.deepEqual(await get(d.id), baseline);
+    } finally {
+      await silentUpload.close();
+    }
     const limit = await begin(d, [[['large.torrent'], Buffer.alloc(8 * 1024 * 1024 + 1)]]);
     await raw('/' + limit.id + '/0', 'PUT', Buffer.alloc(8 * 1024 * 1024 + 1));
     await assert.rejects(() => raw('/' + limit.id + '/commit'), /8 MiB/);
@@ -408,7 +503,7 @@ export async function checkFileImports() {
     await mkdir(fake);
     await writeFile(
       join(fake, 'import.json'),
-      JSON.stringify({ directory: '/other', committed: false }),
+      JSON.stringify({ ...firstManifest, directory: '/other' }),
     );
     await app.stop();
     app = await startApp(join(root, 'app'));

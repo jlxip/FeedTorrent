@@ -12,7 +12,7 @@ use unix as os;
 mod windows;
 pub(crate) use os::{
     available, identity, is_link, move_new, path_identity, private_dir, private_dir_all,
-    private_file, replace, single_link, sync_dir, validate_path,
+    private_file, protect_dir, replace, single_link, sync_dir, validate_path,
 };
 #[cfg(windows)]
 use windows as os;
@@ -81,10 +81,26 @@ impl DirectoryLock {
 }
 
 pub(crate) fn read_file(path: &Path) -> io::Result<File> {
-    let file = os::no_follow().read(true).open(path)?;
+    let mut options = os::no_follow();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Classify special files without waiting for a FIFO writer. Regular
+        // files retain ordinary read semantics; reject other types below.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || is_link(&meta) {
         return Err(io::Error::other("Not a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_single_file(path: &Path) -> io::Result<File> {
+    let file = read_file(path)?;
+    if !os::single_file(&file)? {
+        return Err(io::Error::other("Not a single-link file"));
     }
     Ok(file)
 }
@@ -193,6 +209,99 @@ pub(crate) fn append_file(path: &Path, create: bool) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_reader_rejects_fifo_without_waiting_for_a_writer() {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::FileTypeExt},
+            process::Command,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+        const CHILD_PATH: &str = "FEEDTORRENT_FIFO_READ_FIXTURE";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            assert!(read_single_file(Path::new(&path)).is_err());
+            return;
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("feedtorrent-fifo-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("import.json");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live NUL-terminated path in our temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // Bound the entire open in a child so a future blocking regression
+        // cannot leave the test process or a background thread stuck.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform_fs::tests::regular_reader_rejects_fifo_without_waiting_for_a_writer",
+                "--nocapture",
+            ])
+            .env(CHILD_PATH, &path)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let preserved = fs::symlink_metadata(&path).unwrap().file_type().is_fifo();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "FIFO classification did not finish successfully"
+        );
+        assert!(preserved);
+    }
+
+    #[test]
+    fn single_file_reader_preserves_bytes_and_rejects_shared_or_symbolic_entries() {
+        use std::io::Read;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "feedtorrent-single-file-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let original = dir.join("original");
+        fs::write(&original, b"ordinary file").unwrap();
+        let mut bytes = vec![];
+        read_single_file(&original)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"ordinary file");
+        let shared = dir.join("shared");
+        fs::hard_link(&original, &shared).unwrap();
+        assert!(read_single_file(&shared).is_err());
+        assert!(read_single_file(&original).is_err());
+        #[cfg(unix)]
+        {
+            let symbolic = dir.join("symbolic");
+            std::os::unix::fs::symlink(&original, &symbolic).unwrap();
+            assert!(read_single_file(&symbolic).is_err());
+        }
+        assert_eq!(fs::read(&original).unwrap(), b"ordinary file");
+        fs::remove_file(shared).unwrap();
+        assert!(read_single_file(&original).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn staging_never_reuses_or_extends_a_catalog_filename() {

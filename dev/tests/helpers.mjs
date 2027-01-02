@@ -121,7 +121,7 @@ export async function startApp(root, extra = [], options = {}) {
         return logs.match(/FeedTorrent (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
       },
       'app startup',
-      15000,
+      options.startupTimeout ?? 15000,
     );
     const response = await fetch(url + '/');
     cookie = response.headers.get('set-cookie')?.split(';')[0];
