@@ -16,6 +16,7 @@ import {
   withoutRepositoryEnvironment,
 } from './validation-inputs.mjs';
 import {
+  commitUI,
   impact,
   isDocumentation,
   uiSpec,
@@ -42,16 +43,17 @@ const capture = captureUI || captureNative;
 const staged = args.delete('--staged');
 const status = args.delete('--status');
 const all = args.delete('--all');
+const quickCommit = staged && !all;
 const focused = [...args].find((arg) => arg.startsWith('--only='));
 args.delete(focused);
 if (
   args.size ||
-  (staged && (status || focused || capture)) ||
+  (staged && (focused || capture)) ||
   (capture && (focused || status || all)) ||
   (captureUI && captureNative) ||
   (separator >= 0 && !capture)
 )
-  throw Error('Usage: validate.mjs [--status | --staged] [--all] [--only=kind:path]');
+  throw Error('Usage: validate.mjs [--status] [--staged] [--all] [--only=kind:path]');
 const originalEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
 const commonOptions = { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 };
 const git = (...argv) =>
@@ -329,12 +331,17 @@ function collectUI() {
     .trim()
     .split('\n')
     .map((line) => {
-      const match = line.match(/^\[[^\]]+\] › (.+\.spec\.ts) › .+$/);
+      const match = line.match(/^\[[^\]]+\] › ((.+\.spec\.ts) › .+)$/);
       if (!match) throw Error(`Cannot identify UI test: ${line}`);
-      return { id: 'ui:' + line, spec: 'dev/tests/' + match[1] };
+      return { id: 'ui:' + line, spec: 'dev/tests/' + match[2], name: match[1] };
     });
   if (new Set(result.map((test) => test.id)).size !== result.length)
     throw Error('Duplicate UI test identity');
+  if (quickCommit) {
+    const names = new Set(result.map((test) => test.name));
+    for (const name of commitUI)
+      if (!names.has(name)) throw Error(`Missing pre-commit UI test: ${name}`);
+  }
   return result;
 }
 
@@ -346,7 +353,8 @@ function uiDependenciesReady() {
 }
 
 function browserCases() {
-  return ['extended', 'cross'].flatMap((mode) =>
+  const modes = quickCommit ? ['cross'] : ['extended', 'cross'];
+  return modes.flatMap((mode) =>
     ['chromium', 'firefox', 'webkit'].map((engine) => ({
       ...block(`browser:${mode}:${engine}`, node('dev/tests/browser.mjs')),
       env: {
@@ -581,12 +589,17 @@ async function main() {
       await run(['make', 'test-deps']);
     }
     const removed = [...ui.uiFiles].some((file) => !existsSync(file));
-    const items = collectUI().filter((item) => ui.uiAll || removed || ui.uiFiles.has(item.spec));
+    const collected = collectUI();
     // A deleted spec has no current case. Any changed spec still present must collect.
     for (const file of ui.uiFiles) {
-      if (existsSync(file) && !items.some((entry) => entry.spec === file))
+      if (existsSync(file) && !collected.some((entry) => entry.spec === file))
         throw Error(`No UI tests collected for ${file}`);
     }
+    const items = collected.filter(
+      (item) =>
+        (ui.uiAll || removed || ui.uiFiles.has(item.spec)) &&
+        (!quickCommit || commitUI.has(item.name)),
+    );
     if (items.length) groups.set('ui', items);
   }
 

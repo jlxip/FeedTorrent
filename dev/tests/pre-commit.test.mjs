@@ -4,8 +4,18 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, copyFile, readFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { commitUI } from '../scripts/validation-impact.mjs';
 
 const hook = resolve('.githooks/pre-commit');
+const fixtureList = `
+  import { commitUI } from './validation-impact.mjs';
+  const names = [...commitUI];
+  if (process.env.OMIT_OPERATION) names.pop();
+  for (const name of names) console.log('[chrome] › ' + name);
+  console.log('[firefox] › ' + names[0]);
+  console.log('[chrome] › fixture.spec.ts › sample');
+  console.log('[chrome] › ' + names[0] + ' on error');
+`;
 const localVariables = execFileSync('git', ['rev-parse', '--local-env-vars'], { encoding: 'utf8' })
   .trim()
   .split('\n');
@@ -41,7 +51,7 @@ async function fixture(run) {
       'test-ports',
     ])
       await copyFile(`dev/scripts/${file}.mjs`, join(project, `dev/scripts/${file}.mjs`));
-    await put('dev/scripts/ui.mjs', 'console.log("[chrome] › fixture.spec.ts › sample");\n');
+    await put('dev/scripts/ui.mjs', fixtureList);
     await put('.gitignore', '/.runtime/\n/dev/node_modules/\n');
     await put('Makefile', 'ALL_NATIVE_SUITES = posts\n');
     await put('source.txt', 'original\n');
@@ -360,6 +370,45 @@ test('the OpenBSD hook formats UI specs without running Playwright', async () =>
   });
 });
 
+test('the hook limits Playwright to everyday operations without shrinking full validation', async () => {
+  await fixture(async ({ git, put, project, validate, usePlatform }) => {
+    if (process.platform === 'openbsd') await usePlatform('linux');
+    await mkdir(join(project, 'dev/tests'));
+    await put('dev/tests/fixture.spec.ts', 'export {};\n');
+    git(['add', 'dev/tests/fixture.spec.ts']);
+    const flags = ['--status', '--staged'];
+    const regression = validate(flags);
+    assert.equal(regression.status, 0, regression.stderr);
+    assert.match(regression.stdout, /check-fmt:/);
+    assert.doesNotMatch(regression.stdout, /ui:|browser:/);
+
+    await put('source.txt', 'modified\n');
+    git(['add', 'source.txt']);
+    const staged = validate(flags);
+    assert.equal(staged.status, 0, staged.stderr);
+    assert.match(staged.stdout, /browser: 0 current, 3 pending/);
+    assert.match(staged.stdout, /browser:cross:webkit/);
+    assert.doesNotMatch(staged.stdout, /browser:extended|fixture\.spec| on error/);
+    assert.match(staged.stdout, /ui:\[firefox\]/);
+    assert.equal(staged.stdout.match(/  ui:\[/g).length, commitUI.size + 1);
+    for (const name of commitUI) assert(staged.stdout.includes(name));
+    for (const args of [['--status'], [...flags, '--all']]) {
+      const full = validate(args);
+      assert.equal(full.status, 0, full.stderr);
+      assert.match(full.stdout, /browser: 0 current, 6 pending/);
+      assert.match(full.stdout, /fixture\.spec/);
+      assert.match(full.stdout, / on error/);
+    }
+    const focused = validate(['--status', '--only=ui:fixture.spec.ts']);
+    assert.equal(focused.status, 0, focused.stderr);
+    assert.match(focused.stdout, /ui: 0 current, 1 pending/);
+    assert.match(focused.stdout, /fixture\.spec/);
+    const missing = validate(flags, { OMIT_OPERATION: '1' });
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /Missing pre-commit UI test/);
+  });
+});
+
 test('the hook retains only unaffected UI results across concurrent edits', async () => {
   await fixture(async ({ git, project, put, commit, invoke, validate, usePlatform }) => {
     // The stub UI runner must be scheduled for its concurrent edits to happen.
@@ -381,8 +430,8 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
       await put(path, 'fixture');
     await put('app/ui/services.ts', 'export {};\n');
     await put('docs/why.md', 'original');
-    const first = 'dev/tests/first.spec.ts',
-      second = 'dev/tests/second.spec.ts';
+    const first = 'dev/tests/first-run.spec.ts',
+      second = 'dev/tests/library.spec.ts';
     await put(first, 'first');
     await put(second, 'second');
     await put(
@@ -391,8 +440,8 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
       import { appendFileSync } from 'node:fs';
       import { journal, recordTest } from './validation-results.mjs';
       if (process.argv.includes('--list')) {
-        for (const name of ['first', 'second'])
-          console.log('[chrome] › ' + name + '.spec.ts › sample');
+        const { commitUI } = await import('./validation-impact.mjs');
+        for (const name of commitUI) console.log('[chrome] › ' + name);
       } else {
         for (const id of Object.keys(journal.items)) recordTest(id, false, 0);
         if (process.env.EDIT) appendFileSync(process.env.EDIT, ' edit');
@@ -428,12 +477,16 @@ test('the hook retains only unaffected UI results across concurrent edits', asyn
     const status = validate(['--status']);
     assert.equal(status.status, 0, status.stderr);
     assert.match(status.stdout, /ui: 1 current, 1 pending/);
-    assert.match(status.stdout, /first.spec.ts .*last attempt did not pass/);
-    assert.doesNotMatch(status.stdout, /second.spec.ts/);
+    assert.match(status.stdout, /first-run\.spec\.ts .*last attempt did not pass/);
+    assert.doesNotMatch(status.stdout, /library\.spec\.ts/);
     const shared = edit('app/ui/services.ts');
     assert.equal(shared.status, 1);
     assert.match(shared.stderr, /unstaged changes/);
-    assert.match(validate(['--status']).stdout, /ui: 0 current, 2 pending/);
+    const invalidated = validate(['--status']);
+    assert.equal(invalidated.status, 0, invalidated.stderr);
+    assert(invalidated.stdout.includes(`ui: 0 current, ${commitUI.size} pending`));
+    assert.match(invalidated.stdout, /first-run\.spec\.ts .*last attempt did not pass/);
+    assert.match(invalidated.stdout, /library\.spec\.ts .*inputs changed/);
   });
 });
 

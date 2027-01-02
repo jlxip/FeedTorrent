@@ -14,8 +14,16 @@ const types = {
   '.css': 'text/css',
 };
 
+const bridges = await readFile(new URL('../fixtures/web-bridges.js', import.meta.url));
+export async function testAsset(file) {
+  const bytes = await readFile(file);
+  return /\/browser\/(runtime|network)\.js$/.test(file)
+    ? Buffer.concat([bytes, Buffer.from('\n'), bridges])
+    : bytes;
+}
+
 // Each test gets a separate origin and profile directory.
-export async function browserSite({ prefix = '/', respond } = {}) {
+export async function browserSite({ prefix = '/', respond, mockBridges = false } = {}) {
   const root = await temporary();
   const assets = resolve('dist/browser');
   const server = createServer(async (req, res) => {
@@ -28,7 +36,7 @@ export async function browserSite({ prefix = '/', respond } = {}) {
       const file = resolve(assets, './' + (path.slice(prefix.length) || 'index.html'));
       if (!file.startsWith(assets + sep)) throw Error('Invalid path');
       res.setHeader('Content-Type', types[extname(file)] || 'application/octet-stream');
-      res.end(await readFile(file));
+      res.end(await (mockBridges ? testAsset(file) : readFile(file)));
     } catch {
       res.writeHead(404);
       res.end();

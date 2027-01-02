@@ -6,19 +6,18 @@ mod configuration;
 mod content;
 mod creation;
 mod desktop;
-mod dht_gateway;
 mod file_imports;
 mod images;
 mod library;
 mod lifecycle;
 mod local_http;
-mod migration;
 mod organization;
 mod peers;
 mod platform_fs;
 mod post_read;
 mod post_state;
 mod posts;
+mod profile;
 mod publishing;
 mod publishing_keys;
 mod removals;
@@ -103,8 +102,6 @@ struct Store {
     #[serde(default)]
     layout: storage::Layout,
     settings: Settings,
-    #[serde(default)]
-    webtorrent_defaults_updated: bool,
     records: Vec<Record>,
     #[serde(default)]
     image_preferences: images::Preferences,
@@ -119,7 +116,6 @@ struct Snapshot {
     initial_post: Option<String>,
     application_version: &'static str,
     capabilities: feedtorrent_core::capabilities::Capabilities,
-    dht_gateway: dht_gateway::View,
     engine: &'static str,
     image_preferences: images::Preferences,
     publisher_names: BTreeMap<String, String>,
@@ -231,11 +227,7 @@ fn default_store() -> Store {
     Store {
         version: 5,
         layout: Default::default(),
-        webtorrent_defaults_updated: true,
         settings: Settings {
-            browser_gateways: vec![],
-            browser_dht_mode: None,
-            dht_gateway: dht_gateway::Config::default(),
             dht_bridge: Default::default(),
             download_dir: "torrents".into(),
             peer_port: 6881,
@@ -249,8 +241,6 @@ fn default_store() -> Store {
         publisher_names: Default::default(),
     }
 }
-#[cfg(test)]
-use migration::migrate_store;
 fn ensure_directory(path: &Path) -> Result<PathBuf> {
     platform_fs::validate_path(path)?;
     fs::create_dir_all(path).with_context(|| format!("Cannot create {}", path.display()))?;
@@ -274,7 +264,6 @@ enum TransferFailure {
 }
 
 struct Engine {
-    gateway: dht_gateway::Gateway,
     refresh_serial: u64,
     // None until a refresh completes. Track subsequent handle replacements
     // so publication checks cannot use their old results.
@@ -329,14 +318,12 @@ impl Engine {
         dir: PathBuf,
         mut store: Store,
         locks: storage::Locks,
-        mut gateway: dht_gateway::Gateway,
         claims: posts::RecoveryClaims,
     ) -> Result<Self> {
         if store.layout.current.as_os_str().is_empty() {
             store.layout.current = ensure_directory(Path::new(&store.settings.download_dir))?;
             store.layout.profile = dir.clone();
         }
-        gateway.start(&store.settings.dht_gateway);
         let mut native = LibtorrentBackend::new(
             dir.to_str().context("Non-UTF-8 state directory")?,
             store.settings.peer_port,
@@ -353,8 +340,7 @@ impl Engine {
             initial_post: post_state::load(&dir)?.initial_post,
             application_version: env!("CARGO_PKG_VERSION"),
             capabilities: feedtorrent_core::capabilities::Capabilities::native(),
-            dht_gateway: gateway.view.clone(),
-            engine: "libtorrent-rasterbar 2.1.2",
+            engine: "libtorrent-rasterbar 2.1.3",
             transfers: vec![],
             library_posts: vec![],
             settings: store.settings.clone(),
@@ -376,7 +362,6 @@ impl Engine {
             cleanup: vec![],
         };
         let mut e = Self {
-            gateway,
             refresh_serial: 0,
             stale_transfers: None,
             // An unfinished Remove must still commit its post suppression.
@@ -602,7 +587,6 @@ impl Engine {
         } else {
             None
         };
-        let prepared = self.gateway.prepare(&settings.dht_gateway)?;
         let previous = self.store.settings.clone();
         self.native.configure_webtorrent(
             &settings.webtorrent_trackers,
@@ -633,7 +617,6 @@ impl Engine {
                 .configure_bridge(self.store.settings.dht_bridge.publication_permission())?;
             return Err(error);
         }
-        self.gateway.apply(prepared);
         // Keep the accepted form visible even if a different part of refresh fails.
         self.view.settings.clone_from(&self.store.settings);
         Ok(())
@@ -925,8 +908,7 @@ impl Engine {
             initial_post: self.view.initial_post.clone(),
             application_version: env!("CARGO_PKG_VERSION"),
             capabilities: feedtorrent_core::capabilities::Capabilities::native(),
-            dht_gateway: self.gateway.view.clone(),
-            engine: "libtorrent-rasterbar 2.1.2",
+            engine: "libtorrent-rasterbar 2.1.3",
             transfers,
             library_posts: vec![],
             settings: self.store.settings.clone(),
@@ -1513,8 +1495,6 @@ async fn run() -> Result<()> {
     let preview_bootstrap = args.dht_bootstrap.clone().unwrap_or_default();
     let http_ports = local_http::ports(args.http_port, args.isolated)?;
     resources::prepare()?;
-    #[cfg(not(windows))]
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
     let profile = match &args.data_dir {
         Some(path) => path.clone(),
         None => default_profile()?,
@@ -1525,11 +1505,6 @@ async fn run() -> Result<()> {
         platform_fs::private_dir_all(&profile)?;
     }
     let dir = ensure_directory(&profile)?;
-    // Only the legacy reader needs the former Downloads/FeedTorrent default.
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.clone());
     #[cfg(windows)]
     updates::guard_profile(&dir)?;
     let lock = OpenOptions::new()
@@ -1542,7 +1517,7 @@ async fn run() -> Result<()> {
         .context("FeedTorrent is already running with this data directory")?;
     #[cfg(windows)]
     updates::profile_ready()?;
-    let (mut store, locks) = migration::open(&dir, &args, &home)?;
+    let (mut store, locks) = profile::open(&dir, &args)?;
     if let Some(port) = args.peer_port {
         store.settings.peer_port = port;
     }
@@ -1554,8 +1529,7 @@ async fn run() -> Result<()> {
         initial_post: None,
         application_version: env!("CARGO_PKG_VERSION"),
         capabilities: feedtorrent_core::capabilities::Capabilities::native(),
-        dht_gateway: dht_gateway::View::default(),
-        engine: "libtorrent-rasterbar 2.1.2",
+        engine: "libtorrent-rasterbar 2.1.3",
         transfers: vec![],
         library_posts: vec![],
         settings: store.settings.clone(),
@@ -1596,7 +1570,6 @@ async fn run() -> Result<()> {
     };
     let (init_tx, init_rx) = oneshot::channel();
     let (stop, stopping) = mpsc::channel();
-    let gateway = dht_gateway::Gateway::new(tokio::runtime::Handle::current());
     let post_read = Arc::new(post_read::Service::new(&dir)?);
     let engine_post_read = post_read.clone();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1604,7 +1577,7 @@ async fn run() -> Result<()> {
     let thread = std::thread::spawn(move || -> Result<()> {
         let claims = posts::RecoveryClaims::from_view(&publication_view.borrow());
         let mut engine =
-            match Engine::new(&args, dir, store, locks, gateway, claims).and_then(|mut engine| {
+            match Engine::new(&args, dir, store, locks, claims).and_then(|mut engine| {
                 engine.updates = Some(views.clone());
                 engine.native.set_bridge_wake(wake)?;
                 engine.post_read = Some(engine_post_read);
@@ -1689,7 +1662,6 @@ async fn run() -> Result<()> {
                 engine.publication_native = Some(bridge);
             }
             engine.post_tick();
-            engine.gateway.tick(&mut engine.native);
             engine.cleanup_tick();
             if refresh.elapsed() >= Duration::from_secs(1) {
                 engine.publish_view(&views);
@@ -1706,7 +1678,6 @@ async fn run() -> Result<()> {
         }
         drop(checks);
         engine.cleanup_check = None;
-        engine.gateway.stop();
         if !engine.storage_interrupted {
             engine.persist()?;
         }
@@ -1969,69 +1940,13 @@ mod tests {
     }
 
     #[test]
-    fn default_and_one_time_registry_migration() {
-        let home = Path::new("/fixture-home");
-        let mut store = default_store();
+    fn default_registry() {
+        let store = default_store();
         assert_eq!(store.version, 5);
         assert_eq!(store.settings.download_dir, "torrents");
         assert!(store.settings.seed_by_default);
-        let legacy: Settings =
-            serde_json::from_str(r#"{"download_dir":"downloads","peer_port":6881}"#).unwrap();
-        assert!(legacy.seed_by_default);
-        store.version = 1;
-        store.settings.download_dir = home.join("Downloads/FeedTorrent").display().to_string();
-        store.records.push(Record {
-            id: "1".repeat(40),
-            magnet: true,
-            path: PathBuf::from("/existing/payload"),
-            active: false,
-            seed: true,
-            held: false,
-            kind: String::new(),
-            post: None,
-        });
-        migrate_store(&mut store, home).unwrap();
-        assert_eq!(store.settings.download_dir, "user/downloads");
-        assert_eq!(store.records[0].path, Path::new("/existing/payload"));
-        store.settings.download_dir = home.join("Downloads/FeedTorrent").display().to_string();
-        migrate_store(&mut store, home).unwrap();
-        assert!(store
-            .settings
-            .download_dir
-            .ends_with("Downloads/FeedTorrent"));
-        store.version = 1;
-        store.settings.download_dir = "/custom".into();
-        migrate_store(&mut store, home).unwrap();
-        assert_eq!(store.settings.download_dir, "/custom");
-        store.version = 99;
-        assert!(migrate_store(&mut store, home).is_err());
     }
-    #[test]
-    fn saved_tracker_defaults_migrate_once_for_existing_seeds() {
-        let home = Path::new("/fixture-home");
-        let defaults = webtorrent::default_trackers();
-        let old = &defaults[..3];
-        let mut saved = serde_json::json!(default_store());
-        saved
-            .as_object_mut()
-            .unwrap()
-            .remove("webtorrent_defaults_updated");
-        saved["settings"]["webtorrent_trackers"] = serde_json::json!(old);
-        saved["settings"]["dht_bridge"] = serde_json::json!("read_only");
-        let mut store: Store = serde_json::from_value(saved).unwrap();
-        migrate_store(&mut store, home).unwrap();
-        assert_eq!(store.settings.webtorrent_trackers, defaults);
-        assert_eq!(
-            store.settings.dht_bridge.publication_permission(),
-            Some(false)
-        );
 
-        store.settings.webtorrent_trackers = old.to_vec();
-        let mut reopened: Store =
-            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
-        migrate_store(&mut reopened, home).unwrap();
-        assert_eq!(reopened.settings.webtorrent_trackers, old);
-    }
     #[test]
     fn identifiers_and_commands_are_strict() {
         assert!(valid_id("56f31e2d486209003454e245d11561cd252be30f"));

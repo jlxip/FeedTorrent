@@ -284,7 +284,7 @@ test('a prepared catalog counts repeated payloads once while validating each par
   });
   const job = new PublicationJob({
     publicKey: identity.key,
-    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    sources: { trackers: ['ws://127.0.0.1'] },
     io: { call: host.execute.bind(host) },
   });
   const entry = { kind: 'data', infoHash: child, metadata: payload };

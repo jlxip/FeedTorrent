@@ -1,4 +1,4 @@
-import { createServer, request } from 'node:http';
+import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
@@ -38,55 +38,13 @@ export function signedRecord(hash, sequence, salt = identity.salt, extensions = 
     infoHash: hash,
   };
 }
-export async function clientServer(gateway) {
+export async function clientServer() {
   const assets = resolve('dist/client'),
     fixtures = resolve('dev/fixtures'),
-    puts = [],
-    events = [],
     sockets = new Set();
-  let uncertain = false;
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
-      if (url.pathname.startsWith('/dht/') && gateway) {
-        const chunks = [];
-        for await (const b of req) chunks.push(b);
-        const body = Buffer.concat(chunks);
-        if (req.method === 'PUT') puts.push(JSON.parse(body));
-        const upstream = await new Promise((yes, no) => {
-          const q = request(
-            new URL(req.url, gateway),
-            {
-              method: req.method,
-              headers: {
-                ...(req.headers.accept ? { accept: req.headers.accept } : {}),
-                ...(req.headers['content-type']
-                  ? { 'content-type': req.headers['content-type'] }
-                  : {}),
-              },
-            },
-            yes,
-          );
-          q.once('error', no);
-          q.end(body);
-        });
-        const event = { method: req.method, status: upstream.statusCode, url: req.url, body: '' };
-        events.push(event);
-        upstream.on('data', (bytes) => {
-          event.body += bytes.toString();
-        });
-        if (uncertain && req.method === 'PUT' && upstream.statusCode === 200) {
-          uncertain = false;
-          upstream.resume();
-          res
-            .writeHead(503, { 'Content-Type': 'application/json' })
-            .end('{"error":"ACK lost after acceptance"}');
-          return;
-        }
-        res.writeHead(upstream.statusCode, upstream.headers);
-        upstream.pipe(res);
-        return;
-      }
       if (url.pathname === '/') {
         res
           .writeHead(200, { 'Content-Type': 'text/html' })
@@ -129,11 +87,6 @@ export async function clientServer(gateway) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {
     url: 'http://127.0.0.1:' + server.address().port,
-    puts,
-    events,
-    uncertain: () => {
-      uncertain = true;
-    },
     stop: () =>
       new Promise((r) => {
         server.close(r);

@@ -1,4 +1,4 @@
-use crate::{application::State, creation, publishing, settings::Settings};
+use crate::{application::State, creation, publishing};
 use anyhow::{bail, Context, Result};
 use feedtorrent_posts::PostManager;
 use serde_json::{json, Value};
@@ -200,10 +200,6 @@ pub fn web_legacy(value: &Value, now: u64) -> Result<State> {
         settings["seed_by_default"] = json!(true);
         if let Some(fields) = settings.as_object_mut() {
             fields.remove("dht_bridge");
-        }
-        settings["dht_gateway"] = serde_json::to_value(crate::settings::Gateway::default())?;
-        if settings["browser_gateways"].is_null() {
-            settings["browser_gateways"] = json!(Settings::web().browser_gateways);
         }
         result.settings = serde_json::from_value(settings)?;
         result.webtorrent_defaults_updated = false;

@@ -4,7 +4,6 @@ export interface Identity {
   salt?: string;
 }
 export interface Sources {
-  gateways: string[];
   trackers: string[];
 }
 export interface SignedRecord {
@@ -35,8 +34,18 @@ export interface Protocol {
   call(value: object): any;
   verify(key: Uint8Array, payload: Uint8Array, signature: Uint8Array): boolean;
 }
+export interface BridgeObservation {
+  provider: string;
+  record: Omit<SignedRecord, 'infoHash'>;
+  final?: boolean;
+}
 export interface Transport {
-  call(op: string, args?: object, signal?: AbortSignal): Promise<any>;
+  call(
+    op: string,
+    args?: object,
+    signal?: AbortSignal,
+    onRecord?: (value: BridgeObservation) => void,
+  ): Promise<any>;
   close(): void;
 }
 export interface Storage {
@@ -69,6 +78,8 @@ export interface PublicationStatus {
   magnet?: string;
   catalogMagnet?: string;
   replicas: ReplicaStatus;
+  acknowledged: boolean;
+  verified: boolean;
   seedError?: { code: string; message: string };
   error?: { code: string; message: string };
 }
@@ -134,10 +145,19 @@ export function createStorage(options?: {
   indexedDB?: IDBFactory;
   legacySalt?: string;
 }): Storage;
-export function loadProtocol(url?: URL | string): Promise<Protocol>;
+export function loadProtocol(url?: URL | string, signal?: AbortSignal): Promise<Protocol>;
 export class TorrentPort implements Transport {
-  constructor(port: MessagePort, onProgress?: (session: string, value: object) => void);
-  call(op: string, args?: object, signal?: AbortSignal): Promise<any>;
+  constructor(
+    port: MessagePort,
+    onProgress?: (session: string, value: object) => void,
+    onClose?: () => void,
+  );
+  call(
+    op: string,
+    args?: object,
+    signal?: AbortSignal,
+    onRecord?: (value: BridgeObservation) => void,
+  ): Promise<any>;
   close(): void;
 }
 
@@ -162,6 +182,7 @@ export interface RecordService {
     sources: Sources,
     options?: {
       signal?: AbortSignal;
+      io?: Transport;
       timeout?: number;
       onRecord?: (record: SignedRecord) => void | Promise<void>;
       onStatus?: (value: object) => void;
@@ -212,6 +233,7 @@ export interface PublisherEngine {
   }) => PublisherJob;
 }
 export function createRecords(options: {
+  io?: Transport;
   storage: Storage;
   identity: Required<Identity>;
   verify: SignatureVerifier;

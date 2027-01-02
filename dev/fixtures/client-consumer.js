@@ -74,3 +74,24 @@ window.clientHarness = async ({ namespace, iceServers = [], ...options }) => {
     },
   };
 };
+
+// Inject the Window port contract for tests of the Worker policy in isolation.
+window.testSources = { trackers: ['ws://127.0.0.1'] };
+window.testBridge = (read, put) => {
+  let accepted;
+  return {
+    async call(op, args, signal, progress) {
+      if (op === 'dhtWriters') return ['writer'];
+      if (op === 'dhtPut') {
+        const ack = await put(args);
+        accepted = args.record;
+        return ack;
+      }
+      if (op !== 'dhtRead') return;
+      if (args.one && accepted && args.exclude.includes('writer'))
+        return [{ provider: 'reader', record: accepted }];
+      const record = await read((value) => progress({ provider: 'peer', record: value }), signal);
+      return [{ provider: 'peer', record }];
+    },
+  };
+};

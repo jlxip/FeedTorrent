@@ -27,13 +27,26 @@ export function verifyPrebuilt(manifest, expected) {
     assert.equal(manifest[name], expected[name], 'Prebuilt mismatch: ' + name);
   assert.deepEqual(manifest.web, expected.web, 'Prebuilt Web files differ');
   assert.deepEqual(manifest.client, expected.client, 'Prebuilt client files differ');
-  for (const file of ['index.js', 'worker.js', 'protocol.wasm', 'webtorrent.js', 'index.d.ts'])
+  for (const file of [
+    'index.js',
+    'worker.js',
+    'protocol.wasm',
+    'webtorrent.js',
+    'index.d.ts',
+    'dht-control.torrent',
+    'dht-transport.js',
+  ])
     assert(manifest.client?.[file], 'Incomplete prebuilt client');
   assert(
     manifest.web['index.html'] &&
       manifest.web['browser/entry.js'] &&
       manifest.web['browser/feedtorrent.wasm'],
     'Incomplete prebuilt Web',
+  );
+  assert.equal(
+    manifest.web['browser/dht-control.torrent'],
+    manifest.client['dht-control.torrent'],
+    'DHT control swarm differs between Web and client',
   );
   assert.equal(manifest.dirty, expected.dirty, 'Prebuilt source status differs');
   return true;

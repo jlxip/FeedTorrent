@@ -66,8 +66,7 @@ pub(crate) fn check_root(dir: &Path, root: &Path) -> Result<()> {
         &platform_fs::comparison_key(dir),
         &platform_fs::comparison_key(root),
     );
-    // A future migration may retire previous/ and the transaction folders.
-    // Preserve custom roots such as the historical user/downloads path.
+    // Reserve backup and transaction folders even if currently absent.
     let reserved = [
         "posts",
         "previous",
@@ -255,7 +254,6 @@ pub(crate) fn resume(dir: &Path, locks: &mut Locks) -> Result<()> {
 impl Relocation {
     fn commit(&self, dir: &Path, progress: impl FnMut(&str)) -> Result<()> {
         moves::execute(dir, &self.moves, progress)?;
-        crate::migration::record_moves(dir, &self.moves)?;
         write_registry(dir, &self.candidate)?;
         fs::remove_file(dir.join(CHANGE))?;
         platform_fs::sync_dir(dir)?;

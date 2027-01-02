@@ -634,7 +634,6 @@ export class BrowserApp {
       },
       initial_post: this.data.initial_post || null,
       engine: 'WebTorrent / Rust WASM',
-      dht_gateway: { running: false, listen: '', error: '' },
       dht_nodes: 0,
       listen_port: 0,
       warning: this.lastWarning,

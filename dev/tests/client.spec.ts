@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { temporary, startApp, dhtNetwork, wait, complete, cleanup } from './helpers.mjs';
-import { checkSignature, freePort } from './dht-gateway-fixture.mjs';
+import { checkSignature } from './dht-fixture.mjs';
 import { signaling } from './webtorrent-fixture.mjs';
 import { clientServer, stunServer, identity, signedRecord, now } from './client-fixture.mjs';
 
@@ -123,112 +123,107 @@ test('client readers retain the last pointer below an unsupported signed version
       async ({ identity, old, middle, pointer, unsupported, later, next }) => {
         const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
         const protocol = await loadProtocol();
-        const original = globalThis.fetch;
         const publication = (storage = createStorage({ name: crypto.randomUUID() })) =>
           createRecords({ storage, identity, verify: protocol.verify });
         const read = async (records, value) => {
-          globalThis.fetch = async () => Response.json(value);
-          return records.resolveRecord({ gateways: [location.origin] });
+          return records.resolveRecord(window.testSources, { io: window.testBridge(() => value) });
         };
         const code = (promise) =>
           promise.then(
             (record) => record?.sequence,
             (error) => error.code,
           );
+
+        const storage = createStorage({ name: crypto.randomUUID() });
+        const first = publication(storage);
+        await first.observeRecord(old);
+        const fallback = await read(first, unsupported);
+        const db = await storage.openDatabase();
+        const row = await new Promise((resolve, reject) => {
+          const request = db
+            .transaction('names')
+            .objectStore('names')
+            .get(storage.recordKey(identity.key, identity.salt));
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        }).finally(() => db.close());
+        // A legacy tab verifies the row as a single pointer before replacing
+        // it. It must not mistake the fallback for the highest signed value.
+        const legacy = await code(Promise.resolve().then(() => first.verifyRecord(row)));
+        const versions = [
+          fallback?.sequence,
+          (await read(first, middle))?.sequence,
+          (await first.cachedRecord()).sequence,
+          // A second signed value at the unsupported version now proves
+          // a conflict, even across separate lookups.
+          await code(read(first, pointer)),
+          await code(first.observeRecord(pointer)),
+          await code(first.cachedRecord()),
+          (await read(first, next))?.sequence,
+        ];
+        const second = publication();
+        await second.observeRecord(pointer);
+        const disputed = [
+          await code(read(second, unsupported)),
+          await code(second.cachedRecord()),
+          await code(read(second, later)),
+          await code(second.cachedRecord()),
+          (await read(second, next))?.sequence,
+        ];
+        const retry = publication();
+        await retry.observeRecord(old);
+        const held = publication(),
+          reversed = publication();
+        await held.observeRecord(pointer);
+        await reversed.observeRecord(pointer);
+        const duringQuota = [],
+          higherFirst = [];
+        const put = IDBObjectStore.prototype.put;
+        const recovered = [];
         try {
-          const storage = createStorage({ name: crypto.randomUUID() });
-          const first = publication(storage);
-          await first.observeRecord(old);
-          const fallback = await read(first, unsupported);
-          const db = await storage.openDatabase();
-          const row = await new Promise((resolve, reject) => {
-            const request = db
-              .transaction('names')
-              .objectStore('names')
-              .get(storage.recordKey(identity.key, identity.salt));
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-          }).finally(() => db.close());
-          // A legacy tab verifies the row as a single pointer before replacing
-          // it. It must not mistake the fallback for the highest signed value.
-          const legacy = await code(Promise.resolve().then(() => first.verifyRecord(row)));
-          const versions = [
-            fallback?.sequence,
-            (await read(first, middle))?.sequence,
-            (await first.cachedRecord()).sequence,
-            // A second signed value at the unsupported version now proves
-            // a conflict, even across separate lookups.
-            await code(read(first, pointer)),
-            await code(first.observeRecord(pointer)),
-            await code(first.cachedRecord()),
-            (await read(first, next))?.sequence,
-          ];
-          const second = publication();
-          await second.observeRecord(pointer);
-          const disputed = [
-            await code(read(second, unsupported)),
-            await code(second.cachedRecord()),
-            await code(read(second, later)),
-            await code(second.cachedRecord()),
-            (await read(second, next))?.sequence,
-          ];
-          const retry = publication();
-          await retry.observeRecord(old);
-          const held = publication(),
-            reversed = publication();
-          await held.observeRecord(pointer);
-          await reversed.observeRecord(pointer);
-          const duringQuota = [],
-            higherFirst = [];
-          const put = IDBObjectStore.prototype.put;
-          const recovered = [];
-          try {
-            IDBObjectStore.prototype.put = function (...args) {
-              if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
-              return put.apply(this, args);
-            };
-            recovered.push(await code(read(retry, unsupported)), await code(read(retry, middle)));
-            // A higher unsupported signature does not settle a fork at
-            // the last readable version, even if neither write succeeds.
-            duringQuota.push(
-              await code(read(held, unsupported)),
-              await code(held.cachedRecord()),
-              await new Promise((resolve, reject) => {
-                const stop = held.watchRecord((state) => {
-                  stop();
-                  resolve(state.blocked);
-                }, reject);
-              }),
-              await code(read(held, later)),
-            );
-            higherFirst.push(
-              await code(read(reversed, later)),
-              await code(read(reversed, unsupported)),
-              await code(reversed.cachedRecord()),
-            );
-          } finally {
-            IDBObjectStore.prototype.put = put;
-          }
-          recovered.push(
-            await code(retry.cachedRecord()),
-            await code(read(retry, pointer)),
-            await code(retry.cachedRecord()),
-            await code(read(retry, next)),
-          );
+          IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
+            return put.apply(this, args);
+          };
+          recovered.push(await code(read(retry, unsupported)), await code(read(retry, middle)));
+          // A higher unsupported signature does not settle a fork at
+          // the last readable version, even if neither write succeeds.
           duringQuota.push(
-            await code(read(held, old)),
+            await code(read(held, unsupported)),
             await code(held.cachedRecord()),
-            await code(read(held, next)),
+            await new Promise((resolve, reject) => {
+              const stop = held.watchRecord((state) => {
+                stop();
+                resolve(state.blocked);
+              }, reject);
+            }),
+            await code(read(held, later)),
           );
           higherFirst.push(
-            await code(read(reversed, old)),
+            await code(read(reversed, later)),
+            await code(read(reversed, unsupported)),
             await code(reversed.cachedRecord()),
-            await code(read(reversed, next)),
           );
-          return { legacy, versions, disputed, recovered, duringQuota, higherFirst };
         } finally {
-          globalThis.fetch = original;
+          IDBObjectStore.prototype.put = put;
         }
+        recovered.push(
+          await code(retry.cachedRecord()),
+          await code(read(retry, pointer)),
+          await code(retry.cachedRecord()),
+          await code(read(retry, next)),
+        );
+        duringQuota.push(
+          await code(read(held, old)),
+          await code(held.cachedRecord()),
+          await code(read(held, next)),
+        );
+        higherFirst.push(
+          await code(read(reversed, old)),
+          await code(reversed.cachedRecord()),
+          await code(read(reversed, next)),
+        );
+        return { legacy, versions, disputed, recovered, duringQuota, higherFirst };
       },
       {
         identity,
@@ -385,69 +380,67 @@ test('client records retain a mixed signed conflict in either stream order', asy
       async ({ identity, old, readable, unsupported, next }) => {
         const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
         const protocol = await loadProtocol();
-        const original = globalThis.fetch;
-        const frame = (type, value) =>
-          'event: ' + type + '\ndata: ' + JSON.stringify(value) + '\n\n';
         const code = (promise) =>
           promise.then(
             (record) => record?.sequence ?? null,
             (error) => error.code,
           );
         const results = [];
-        try {
-          for (const initial of [null, old]) {
-            for (const [one, two] of [
-              [readable, unsupported],
-              [unsupported, readable],
-            ]) {
-              const name = crypto.randomUUID();
-              const open = () =>
-                createRecords({
-                  storage: createStorage({ name }),
-                  identity,
-                  verify: protocol.verify,
-                });
-              const records = open();
-              if (initial) await records.observeRecord(initial);
-              globalThis.fetch = async () =>
-                new Response(frame('record', one) + frame('done', { record: two, error: null }), {
-                  headers: { 'Content-Type': 'text/event-stream' },
-                });
-              const result = await code(records.resolveRecord({ gateways: [location.origin] }));
-              const restored = open();
-              const cached = await code(restored.cachedRecord());
-              globalThis.fetch = async () => new Response(null, { status: 404 });
-              const offline = await code(restored.resolveRecord({ gateways: [location.origin] }));
-              const later = await code(restored.observeRecord(next));
-              // A tab from before mixed forks verified every conflictProof
-              // element as a pointer. A newer edition must be readable there.
-              const storage = createStorage({ name });
-              const db = await storage.openDatabase();
-              const row = await new Promise((resolve, reject) => {
-                const request = db
-                  .transaction('names')
-                  .objectStore('names')
-                  .get(storage.recordKey(identity.key, identity.salt));
-                request.onsuccess = () => resolve(request.result);
-                request.onerror = () => reject(request.error);
-              }).finally(() => db.close());
-              const compatible = await code(
-                Promise.resolve().then(() => {
-                  for (const branch of row.conflictProof ?? []) restored.verifyRecord(branch);
-                  // The old reader must still reject rollbacks. The new
-                  // reader retains the signed pair without exposing a non-pointer.
-                  if (row.previousMixedProof?.length !== 2 || restored.rowState(row).proof !== null)
-                    throw Error('Missing mixed evidence');
-                  return restored.verifyRecord(row);
+
+        for (const initial of [null, old]) {
+          for (const [one, two] of [
+            [readable, unsupported],
+            [unsupported, readable],
+          ]) {
+            const name = crypto.randomUUID();
+            const open = () =>
+              createRecords({
+                storage: createStorage({ name }),
+                identity,
+                verify: protocol.verify,
+              });
+            const records = open();
+            if (initial) await records.observeRecord(initial);
+            const result = await code(
+              records.resolveRecord(window.testSources, {
+                io: window.testBridge((progress) => {
+                  progress(one);
+                  return two;
                 }),
-              );
-              results.push([result, cached, offline, later, compatible]);
-            }
+              }),
+            );
+            const restored = open();
+            const cached = await code(restored.cachedRecord());
+            const offline = await code(
+              restored.resolveRecord(window.testSources, { io: window.testBridge(() => null) }),
+            );
+            const later = await code(restored.observeRecord(next));
+            // A tab from before mixed forks verified every conflictProof
+            // element as a pointer. A newer edition must be readable there.
+            const storage = createStorage({ name });
+            const db = await storage.openDatabase();
+            const row = await new Promise((resolve, reject) => {
+              const request = db
+                .transaction('names')
+                .objectStore('names')
+                .get(storage.recordKey(identity.key, identity.salt));
+              request.onsuccess = () => resolve(request.result);
+              request.onerror = () => reject(request.error);
+            }).finally(() => db.close());
+            const compatible = await code(
+              Promise.resolve().then(() => {
+                for (const branch of row.conflictProof ?? []) restored.verifyRecord(branch);
+                // The old reader must still reject rollbacks. The new
+                // reader retains the signed pair without exposing a non-pointer.
+                if (row.previousMixedProof?.length !== 2 || restored.rowState(row).proof !== null)
+                  throw Error('Missing mixed evidence');
+                return restored.verifyRecord(row);
+              }),
+            );
+            results.push([result, cached, offline, later, compatible]);
           }
-          return results;
-        } finally {
-          globalThis.fetch = original;
         }
+        return results;
       },
       {
         identity,
@@ -476,8 +469,7 @@ test('client publication needs a matching acknowledgement for a configured targe
           await import('/client/worker.js');
         const protocol = await loadProtocol();
         const target = protocol.call({ op: 'identity', ...identity }).target;
-        const fetchOriginal = globalThis.fetch,
-          clock = Date.now;
+        const clock = Date.now;
         const states = [];
         try {
           Date.now = () => Number(record.sequence);
@@ -492,7 +484,6 @@ test('client publication needs a matching acknowledgement for a configured targe
           ]) {
             const storage = createStorage({ name: 'ack-' + crypto.randomUUID() });
             const records = createRecords({ storage, identity, verify: protocol.verify });
-            records.resolveRecord = async () => null;
             const { PublicationJob } = createPublisher({
               storage,
               identity,
@@ -503,12 +494,13 @@ test('client publication needs a matching acknowledgement for a configured targe
               publicKey: identity.key,
               verify: protocol.verify,
               sign: () => record,
-              io: { async call() {} },
-              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+              io: window.testBridge(
+                () => null,
+                () => ({ acknowledged_nodes: count, target: reply }),
+              ),
+              sources: window.testSources,
             });
             if (configured) job.target = target;
-            globalThis.fetch = async () =>
-              new Response(JSON.stringify({ acknowledged_nodes: count, target: reply }));
             try {
               const status = await job.start({ infoHash: record.infoHash, parts: [] });
               states.push([status.state, status.error?.code ?? null]);
@@ -519,7 +511,6 @@ test('client publication needs a matching acknowledgement for a configured targe
           return states;
         } finally {
           Date.now = clock;
-          globalThis.fetch = fetchOriginal;
         }
       },
       { identity, record: signedRecord('ab'.repeat(20), String(now)) },
@@ -545,8 +536,7 @@ test('a stopped client publication retains only its confirmed catalog and sequen
         const { createPublisher, createStorage, loadProtocol, createRecords } =
           await import('/client/worker.js');
         const protocol = await loadProtocol();
-        const fetchOriginal = globalThis.fetch,
-          clock = Date.now;
+        const clock = Date.now;
         let puts = 0,
           signs = 0;
         const results = [];
@@ -555,7 +545,6 @@ test('a stopped client publication retains only its confirmed catalog and sequen
           for (const stopDuringSigning of [false, true]) {
             const storage = createStorage({ name: 'stop-' + crypto.randomUUID() });
             const records = createRecords({ storage, identity, verify: protocol.verify });
-            records.resolveRecord = async () => null;
             const { PublicationJob } = createPublisher({
               storage,
               identity,
@@ -570,14 +559,16 @@ test('a stopped client publication retains only its confirmed catalog and sequen
                 if (stopDuringSigning) void job.stop();
                 return record;
               },
-              io: { async call() {} },
-              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+              io: window.testBridge(
+                () => null,
+                () => {
+                  puts++;
+                  return { target: job.target, acknowledged_nodes: 1 };
+                },
+              ),
+              sources: window.testSources,
             });
             job.target = protocol.call({ op: 'identity', ...identity }).target;
-            globalThis.fetch = async () => {
-              puts++;
-              return Response.json({ target: job.target, acknowledged_nodes: 1 });
-            };
             const start = async (infoHash: string) =>
               job
                 .start({ infoHash, parts: [] })
@@ -590,7 +581,6 @@ test('a stopped client publication retains only its confirmed catalog and sequen
           }
         } finally {
           Date.now = clock;
-          globalThis.fetch = fetchOriginal;
         }
         return { puts, signs, results };
       },
@@ -614,7 +604,7 @@ test('a stopped client publication retains only its confirmed catalog and sequen
   }
 });
 
-test('client discovery reports one final status after a gateway error or a signed fork', async ({
+test('client discovery reports one final status after a bridge error or a signed fork', async ({
   page,
 }) => {
   const server = await clientServer();
@@ -624,47 +614,48 @@ test('client discovery reports one final status after a gateway error or a signe
       async ({ identity, a, b, unsupported, older }) => {
         const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
         const protocol = await loadProtocol();
-        const original = globalThis.fetch;
         const records = createRecords({
           storage: createStorage({ name: crypto.randomUUID() }),
           identity,
           verify: protocol.verify,
         });
+        let resultRecord;
         const run = async () => {
           const terminal = [];
           const result = await records
-            .resolveRecord(
-              { gateways: [location.origin] },
-              {
-                onStatus: ({ state }) => {
-                  if (state !== 'checking') terminal.push(state);
-                },
+            .resolveRecord(window.testSources, {
+              io: {
+                call: async () => [
+                  resultRecord
+                    ? { provider: 'a', record: resultRecord }
+                    : { provider: 'a', error: { conflict: true } },
+                ],
               },
-            )
+              onStatus: ({ state }) => {
+                if (state !== 'checking') terminal.push(state);
+              },
+            })
             .then(
               (record) => record?.sequence ?? null,
               (error) => error.code,
             );
           return [result, terminal];
         };
-        try {
-          globalThis.fetch = async () => new Response(null, { status: 409 });
-          const empty = await run();
-          globalThis.fetch = async () => Response.json(unsupported);
-          const incompatible = await run();
-          const rollback = await records.observeRecord(older).then(
-            (v) => v.sequence,
-            (e) => e.code,
-          );
-          await records.observeRecord(a);
-          const fallback = await run();
-          globalThis.fetch = async () => new Response(null, { status: 409 });
-          const cached = await run();
-          globalThis.fetch = async () => new Response(JSON.stringify(b));
-          return [empty, incompatible, rollback, fallback, cached, await run()];
-        } finally {
-          globalThis.fetch = original;
-        }
+
+        resultRecord = null;
+        const empty = await run();
+        resultRecord = unsupported;
+        const incompatible = await run();
+        const rollback = await records.observeRecord(older).then(
+          (v) => v.sequence,
+          (e) => e.code,
+        );
+        await records.observeRecord(a);
+        const fallback = await run();
+        resultRecord = null;
+        const cached = await run();
+        resultRecord = b;
+        return [empty, incompatible, rollback, fallback, cached, await run()];
       },
       {
         identity,
@@ -675,7 +666,7 @@ test('client discovery reports one final status after a gateway error or a signe
       },
     );
     expect(results).toEqual([
-      ['GATEWAY_CONFLICT', ['unavailable']],
+      ['BRIDGE_CONFLICT', ['unavailable']],
       ['INVALID_PUBLICATION', ['unavailable']],
       'PUBLICATION_CONFLICT',
       ['9007199254740993', ['unavailable']],
@@ -697,7 +688,6 @@ test('client discovery can read an undisputed edition after the lookup times out
       async ({ identity, record }) => {
         const { loadProtocol, createRecords, createStorage } = await import('/client/worker.js');
         const protocol = await loadProtocol();
-        const original = globalThis.fetch;
         const lookup = async (mode: string) => {
           const records = createRecords({
             storage: createStorage({ name: crypto.randomUUID() }),
@@ -709,72 +699,56 @@ test('client discovery can read an undisputed edition after the lookup times out
           if (mode === 'cancel before lookup') caller.abort(false);
           const seen: string[] = [],
             states: string[] = [];
-          globalThis.fetch = async (url, options) => {
-            if (String(url).includes('/fast/'))
-              return mode === 'missing'
-                ? new Response(null, { status: 404 })
-                : Response.json(record);
+          const io = window.testBridge(async (progress, signal) => {
+            if (mode === 'other bridge') progress(record);
             if (mode === 'cancel on delivery') await records.observeRecord(record);
             if (mode === 'cancel')
               caller.abort(Object.assign(Error('Cancelled'), { code: 'CANCELLED' }));
-            const signal = options!.signal!;
-            return new Promise<Response>((_, reject) => {
+            return new Promise((_, reject) => {
               if (signal.aborted) reject(signal.reason);
               else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
             });
-          };
-          const source = location.origin;
-          const gateways =
-            mode === 'other gateway' || mode === 'missing'
-              ? [source + '/fast', source + '/slow']
-              : [source];
+          });
           const result = await records
-            .resolveRecord(
-              { gateways },
-              {
-                signal: mode.startsWith('cancel') ? caller.signal : undefined,
-                timeout: 250,
-                publishing: mode === 'publish',
-                onRecord: (r) => {
-                  seen.push(r.sequence);
-                  if (mode === 'cancel on delivery') caller.abort(null);
-                },
-                onStatus: ({ state, error }) => {
-                  if (mode === 'cancel at start') {
-                    if (state === 'checking') caller.abort(false);
-                    else states.push(error?.code);
-                  } else if (state !== 'checking') states.push(state);
-                },
+            .resolveRecord(window.testSources, {
+              io,
+              signal: mode.startsWith('cancel') ? caller.signal : undefined,
+              timeout: 250,
+              publishing: mode === 'publish',
+              onRecord: (r) => {
+                seen.push(r.sequence);
+                if (mode === 'cancel on delivery') caller.abort(null);
               },
-            )
+              onStatus: ({ state, error }) => {
+                if (mode === 'cancel at start') {
+                  if (state === 'checking') caller.abort(false);
+                  else states.push(error?.code);
+                } else if (state !== 'checking') states.push(state);
+              },
+            })
             .then(
               (r) => r?.sequence,
               (e) => e.code ?? e,
             );
           return [result, seen, states];
         };
-        try {
-          return [
-            await lookup('cache'),
-            await lookup('other gateway'),
-            await lookup('empty'),
-            await lookup('missing'),
-            await lookup('cancel before lookup'),
-            await lookup('cancel at start'),
-            await lookup('cancel'),
-            await lookup('cancel on delivery'),
-            await lookup('publish'),
-          ];
-        } finally {
-          globalThis.fetch = original;
-        }
+
+        return [
+          await lookup('cache'),
+          await lookup('other bridge'),
+          await lookup('empty'),
+          await lookup('cancel before lookup'),
+          await lookup('cancel at start'),
+          await lookup('cancel'),
+          await lookup('cancel on delivery'),
+          await lookup('publish'),
+        ];
       },
       { identity, record: signedRecord('ac'.repeat(20), '8') },
     );
     expect(results).toEqual([
       ['8', ['8'], ['unavailable']],
       ['8', ['8'], ['unavailable']],
-      ['PUBLICATION_UNAVAILABLE', [], ['unavailable']],
       ['PUBLICATION_UNAVAILABLE', [], ['unavailable']],
       [false, [], []],
       ['CANCELLED', [], ['CANCELLED']],
@@ -787,7 +761,7 @@ test('client discovery can read an undisputed edition after the lookup times out
   }
 });
 
-test('client discovery distinguishes early SSE from completion and reserves concurrent sequences', async ({
+test('client discovery distinguishes provisional records from completion and reserves concurrent sequences', async ({
   page,
 }) => {
   const server = await clientServer();
@@ -818,12 +792,7 @@ test('client discovery distinguishes early SSE from completion and reserves conc
               check(e.code === code, 'Expected ' + code + ', got ' + e.code);
             }
           };
-        const fetchOriginal = globalThis.fetch,
-          frame = (event, value) =>
-            new TextEncoder().encode(
-              'event: ' + event + '\ndata: ' + JSON.stringify(value) + '\n\n',
-            ),
-          sources = { gateways: [location.origin], trackers: [] };
+        const sources = window.testSources;
         // A direct caller can bring a signed base without a local cache.
         const reserveAfter = (expected) =>
           publisher.reservePublication({
@@ -846,150 +815,129 @@ test('client discovery distinguishes early SSE from completion and reserves conc
           observed = [],
           settled = false,
           attempts = 0;
-        try {
-          globalThis.fetch = async () =>
-            new Response(
-              new ReadableStream({
-                start(controller) {
-                  controller.enqueue(frame('record', a));
-                  finish = () => {
-                    controller.enqueue(frame('done', { record: b, error: null }));
-                    controller.close();
-                  };
-                },
-              }),
-              { headers: { 'Content-Type': 'text/event-stream' } },
-            );
-          const lookup = records
-            .resolveRecord(sources, { onRecord: (v) => observed.push(v.sequence) })
-            .then((v) => {
-              settled = true;
-              return v;
-            });
-          while (!observed.length) await new Promise((r) => setTimeout(r, 0));
-          check(!settled, 'Early record pretended traversal completed');
-          finish();
-          check((await lookup).sequence === b.sequence, 'Terminal newer record was lost');
-          globalThis.fetch = async () => {
-            attempts++;
-            return new Response(JSON.stringify({ ...c, signature: '00'.repeat(64) }));
-          };
-          await records.resolveRecord(sources);
-          check(attempts === 1, 'Invalid signature was retried');
-          check(
-            (await records.cachedRecord()).sequence === b.sequence,
-            'Bad record changed high water',
-          );
-          const sign = (hash, sequence) => {
-            const v = [c, d, e].find(
-              (v) =>
-                v.sequence === sequence &&
-                v.infoHash === Array.from(hash, (x) => x.toString(16).padStart(2, '0')).join(''),
-            );
-            if (!v) throw Error('Unexpected signing request');
+
+        const io = window.testBridge(
+          (progress) =>
+            new Promise((resolve) => {
+              progress(a);
+              finish = () => resolve(b);
+            }),
+        );
+        const lookup = records
+          .resolveRecord(sources, { io, onRecord: (v) => observed.push(v.sequence) })
+          .then((v) => {
+            settled = true;
             return v;
-          };
-          const before = await records.cachedRecord();
-          await reject(
-            publisher.reservePublication({
-              publicKey: identity.key,
-              infoHash: c.infoHash,
-              known: before,
-              verify: protocol.verify,
-              sign: async () => c,
-            }),
-            'INVALID_PUBLICATION',
+          });
+        while (!observed.length) await new Promise((r) => setTimeout(r, 0));
+        check(!settled, 'Early record pretended traversal completed');
+        finish();
+        check((await lookup).sequence === b.sequence, 'Terminal newer record was lost');
+        await records.resolveRecord(sources, {
+          io: window.testBridge(() => {
+            attempts++;
+            return { ...c, signature: '00'.repeat(64) };
+          }),
+        });
+        check(attempts === 1, 'Invalid signature was retried');
+        check(
+          (await records.cachedRecord()).sequence === b.sequence,
+          'Bad record changed high water',
+        );
+        const sign = (hash, sequence) => {
+          const v = [c, d, e].find(
+            (v) =>
+              v.sequence === sequence &&
+              v.infoHash === Array.from(hash, (x) => x.toString(16).padStart(2, '0')).join(''),
           );
-          await reject(
-            publisher.reservePublication({
-              publicKey: identity.key,
-              infoHash: c.infoHash,
-              known: before,
-              verify: protocol.verify,
-              sign: () => ({ ...c, sequence: '0' }),
-            }),
-            'INVALID_PUBLICATION',
-          );
-          // A matching pointer and sequence in another publication do not
-          // satisfy the caller's precondition. Do not spend a sequence.
-          for (const [known, expected] of [
-            [before, otherSalt],
-            [otherSalt, before],
-            [before, { ...before, signature: '00'.repeat(64) }],
-          ]) {
-            await reject(
-              publisher.reservePublication({
-                publicKey: identity.key,
-                infoHash: c.infoHash,
-                known,
-                expected,
-                verify: protocol.verify,
-                sign,
-              }),
-              'INVALID_PUBLICATION',
-            );
-          }
-          const one = await publisher.reservePublication({
+          if (!v) throw Error('Unexpected signing request');
+          return v;
+        };
+        const before = await records.cachedRecord();
+        await reject(
+          publisher.reservePublication({
             publicKey: identity.key,
             infoHash: c.infoHash,
             known: before,
             verify: protocol.verify,
-            sign,
-          });
-          check(one.sequence === c.sequence, 'Reservation rounded its sequence');
-          const concurrent = await Promise.all(
-            [d, e].map((v) =>
-              publisher.reservePublication({
-                publicKey: identity.key,
-                infoHash: v.infoHash,
-                known: before,
-                verify: protocol.verify,
-                sign,
-              }),
-            ),
-          );
-          check(
-            concurrent[0].sequence === d.sequence && concurrent[1].sequence === e.sequence,
-            'Concurrent reservations reused or rounded a sequence',
-          );
-          await records.observeRecord(c);
+            sign: async () => c,
+          }),
+          'INVALID_PUBLICATION',
+        );
+        await reject(
+          publisher.reservePublication({
+            publicKey: identity.key,
+            infoHash: c.infoHash,
+            known: before,
+            verify: protocol.verify,
+            sign: () => ({ ...c, sequence: '0' }),
+          }),
+          'INVALID_PUBLICATION',
+        );
+        // A matching pointer and sequence in another publication do not
+        // satisfy the caller's precondition. Do not spend a sequence.
+        for (const [known, expected] of [
+          [before, otherSalt],
+          [otherSalt, before],
+          [before, { ...before, signature: '00'.repeat(64) }],
+        ]) {
           await reject(
             publisher.reservePublication({
               publicKey: identity.key,
               infoHash: c.infoHash,
-              known: c,
-              expected: b,
+              known,
+              expected,
               verify: protocol.verify,
               sign,
             }),
-            'PUBLICATION_CONFLICT',
+            'INVALID_PUBLICATION',
           );
-          const controller = new AbortController();
-          let callbacks = 0;
-          globalThis.fetch = async () =>
-            new Response(
-              new ReadableStream({
-                start(stream) {
-                  stream.enqueue(frame('record', c));
-                  controller.signal.addEventListener(
-                    'abort',
-                    () => stream.error(controller.signal.reason),
-                    { once: true },
-                  );
-                },
-              }),
-              { headers: { 'Content-Type': 'text/event-stream' } },
-            );
-          const cancelled = records.resolveRecord(sources, {
-            signal: controller.signal,
-            onRecord: () => callbacks++,
-          });
-          controller.abort(Object.assign(Error('cancelled'), { code: 'CANCELLED' }));
-          await reject(cancelled, 'CANCELLED');
-          check(callbacks === 0, 'Cancelled lookup emitted a late record');
-        } finally {
-          globalThis.fetch = fetchOriginal;
         }
+        const one = await publisher.reservePublication({
+          publicKey: identity.key,
+          infoHash: c.infoHash,
+          known: before,
+          verify: protocol.verify,
+          sign,
+        });
+        check(one.sequence === c.sequence, 'Reservation rounded its sequence');
+        const concurrent = await Promise.all(
+          [d, e].map((v) =>
+            publisher.reservePublication({
+              publicKey: identity.key,
+              infoHash: v.infoHash,
+              known: before,
+              verify: protocol.verify,
+              sign,
+            }),
+          ),
+        );
+        check(
+          concurrent[0].sequence === d.sequence && concurrent[1].sequence === e.sequence,
+          'Concurrent reservations reused or rounded a sequence',
+        );
+        await records.observeRecord(c);
+        await reject(
+          publisher.reservePublication({
+            publicKey: identity.key,
+            infoHash: c.infoHash,
+            known: c,
+            expected: b,
+            verify: protocol.verify,
+            sign,
+          }),
+          'PUBLICATION_CONFLICT',
+        );
+        const controller = new AbortController();
+        let callbacks = 0;
+        const cancelled = records.resolveRecord(sources, {
+          io: window.testBridge(() => c),
+          signal: controller.signal,
+          onRecord: () => callbacks++,
+        });
+        controller.abort(Object.assign(Error('cancelled'), { code: 'CANCELLED' }));
+        await reject(cancelled, 'CANCELLED');
+        check(callbacks === 0, 'Cancelled lookup emitted a late record');
       },
       {
         identity,
@@ -1011,44 +959,62 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
   browser,
 }, info) => {
   const root = await temporary();
-  let app: any, network: any, tls: any, stun: any, server: any, context: any;
+  let app: any, verifier: any, network: any, tls: any, stun: any, server: any, context: any;
   try {
     network = await dhtNetwork({ verify: checkSignature });
     await wait(() => network.nodes.every((n) => n.nodes.toArray().length === 2), 'SDK DHT routing');
     tls = await signaling(join(root, 'tls'));
     stun = await stunServer();
-    app = await startApp(
-      join(root, 'native'),
-      ['--dht-bootstrap', network.bootstrap.map((n) => n.host + ':' + n.port).join(',')],
-      { env: tls.env },
-    );
-    const listen = '127.0.0.1:' + (await freePort());
-    await app.command({
-      type: 'configure',
-      settings: {
-        ...(await app.api()).settings,
-        webtorrent_trackers: [tls.url],
-        webtorrent_stun_server: stun.address,
-        dht_gateway: { enabled: true, listen, allow_publish: true },
-      },
-    });
-    server = await clientServer('http://' + listen);
+    const startBridge = async (name: string, mode: string) => {
+      const node = await startApp(
+        join(root, name),
+        ['--dht-bootstrap', network.bootstrap.map((n) => n.host + ':' + n.port).join(',')],
+        { env: tls.env },
+      );
+      try {
+        await node.command({
+          type: 'configure',
+          settings: {
+            ...(await node.api()).settings,
+            webtorrent_trackers: [tls.url],
+            webtorrent_stun_server: stun.address,
+            dht_bridge: mode,
+          },
+        });
+        return node;
+      } catch (error) {
+        await node.stop();
+        throw error;
+      }
+    };
+    app = await startBridge('native', 'read_write');
+    server = await clientServer();
+    const httpDhtRequests: string[] = [];
     context = await browser.newContext({ ignoreHTTPSErrors: true });
+    context.on('request', (req) => {
+      if (new URL(req.url()).pathname.includes('/dht/')) httpDhtRequests.push(req.url());
+    });
     const page = await context.newPage();
     await page.goto(server.url);
     await page.waitForFunction(() => typeof window.clientHarness === 'function');
     const bytes = Array.from({ length: 600001 }, (_, i) => (i * 31 + 17) % 251),
-      sources = { gateways: [server.url], trackers: [tls.url] },
+      sources = { trackers: [tls.url] },
       iceServers = [{ urls: stun.url }];
     const hash = await page.evaluate(
       async (options) => {
         window.owner = await window.clientHarness(options);
+        const host = window.owner.host,
+          run = host.execute.bind(host);
+        window.puts = [];
+        host.execute = async (op, args, ...rest) => {
+          if (op === 'dhtPut') window.puts.push(args);
+          return run(op, args, ...rest);
+        };
         return window.owner.call('prepare', { bytes: options.bytes });
       },
       { namespace: 'owner-' + info.project.name, identity, sources, iceServers, now, bytes },
     );
     let record = signedRecord(hash, now);
-    server.uncertain();
     const published = await page.evaluate(
       async ({ bytes, record }) => {
         window.published = await window.owner.call('publish', { bytes, record });
@@ -1056,19 +1022,31 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
       },
       { bytes, record },
     );
-    expect(published.status.state).toBe('unconfirmed');
-    expect(published.status.replicas.complete).toBe(0);
-    const uncertain = await page.evaluate(() =>
+    expect(published.status).toMatchObject({
+      state: 'unconfirmed',
+      acknowledged: true,
+      verified: false,
+      replicas: { complete: 0 },
+    });
+    expect((await app.api()).posts).toEqual([]);
+    verifier = await startBridge('verifier', 'read_only');
+    const verified = await page.evaluate(() =>
       window.owner.call('announce', { id: window.published.id }),
     );
-    expect(uncertain.replicas.complete).toBe(0);
-    expect(['unconfirmed', 'seeding']).toContain(uncertain.state);
-    if (uncertain.state === 'unconfirmed')
-      expect(uncertain.error.code).toBe('PUBLICATION_UNAVAILABLE');
-    expect(server.puts).toHaveLength(2);
-    expect(server.puts[1]).toEqual(server.puts[0]);
-    // A separate explicit revision exercises the normal ACK path; the uncertain
-    // attempt above never acquires success from an unverified local assumption.
+    expect(verified).toMatchObject({
+      state: 'seeding',
+      acknowledged: true,
+      verified: true,
+      replicas: { complete: 0 },
+    });
+    expect(await page.evaluate(() => window.puts.length)).toBe(1);
+    const renewed = await page.evaluate(() =>
+      window.owner.call('announce', { id: window.published.id }),
+    );
+    expect(renewed).toMatchObject({ state: 'seeding', acknowledged: true, verified: true });
+    const puts = await page.evaluate(() => window.puts);
+    expect(puts).toHaveLength(2);
+    expect(puts[1]).toEqual(puts[0]);
     const name = 'Independent consumer revision';
     const nextHash = await page.evaluate(
       ({ bytes, name }) => window.owner.call('prepare', { bytes, name }),
@@ -1113,6 +1091,11 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
     await expect
       .poll(() => page.evaluate(() => window.owner.call('status', { id: window.published.id })))
       .toMatchObject({ replicas: { complete: 1 } });
+    await page.evaluate(() => window.owner.close());
+    await app.command({
+      type: 'configure',
+      settings: { ...(await app.api()).settings, dht_bridge: 'disabled' },
+    });
     await page.evaluate(
       async (options) => {
         window.reader = await window.clientHarness(options);
@@ -1212,17 +1195,16 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
     expect(warm).toEqual(bytes);
     await page.evaluate(async () => {
       await window.reader.close();
-      await window.owner.close();
     });
     expect(stun.requests).toBeGreaterThan(0);
+    expect(httpDhtRequests).toEqual([]);
   } finally {
     if (server)
       await writeFile(
         info.outputPath('client-network.json'),
         JSON.stringify(
           {
-            gateway: server.events,
-            puts: server.puts,
+            verifier: verifier?.logs,
             native: app ? await app.api().catch((e) => String(e)) : null,
             logs: app?.logs,
           },
@@ -1233,6 +1215,7 @@ test('independent Worker consumer publishes, reads verified ranges and observes 
     await context?.close();
     await server?.stop();
     await app?.stop();
+    await verifier?.stop();
     await tls?.stop();
     await stun?.stop();
     await network?.stop();
@@ -1270,31 +1253,28 @@ test('client publication stops before signing over a fork of its unconfirmed res
         const job = new publisher.PublicationJob({
           publicKey: identity.key,
           verify,
-          io: { async call() {} },
-          sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+          io: window.testBridge(() => {
+            calls.push('read');
+            return remote;
+          }),
+          sources: window.testSources,
           sign() {
             calls.push('sign');
             throw Error('Unexpected signature');
           },
         });
-        const original = globalThis.fetch;
         try {
-          globalThis.fetch = async (_url, options) => {
-            calls.push(options.method ?? 'GET');
-            return Response.json(remote);
-          };
           await job.start({ parts: [], infoHash: old.infoHash });
           return ['accepted', calls];
         } catch (error) {
           return [error.code, calls];
         } finally {
-          globalThis.fetch = original;
           await job.stop();
         }
       },
       { identity, old, reserved, remote },
     );
-    expect(result).toEqual(['PUBLICATION_CONFLICT', ['GET']]);
+    expect(result).toEqual(['PUBLICATION_CONFLICT', ['read']]);
   } finally {
     await server.stop();
   }
@@ -1311,81 +1291,71 @@ test('client announcement compares a streamed fork with the signed reservation b
       async ({ identity, hash, old, reserved, pairs }) => {
         const { createStorage, loadProtocol, createRecords, createPublisher } =
           await import('/client/worker.js');
-        const protocol = await loadProtocol(),
-          original = globalThis.fetch;
+        const protocol = await loadProtocol();
         const results = [];
-        try {
-          for (const [a, b, withCache, full] of pairs) {
-            const storage = createStorage({ name: crypto.randomUUID() }),
-              records = createRecords({ storage, identity, verify: protocol.verify });
-            if (withCache) await records.observeRecord(old);
-            const publisher = createPublisher({
-              storage,
-              identity,
-              verify: protocol.verify,
-              records,
-            });
-            const job = new publisher.PublicationJob({
-              publicKey: identity.key,
-              verify: protocol.verify,
-              io: { async call() {} },
-              sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
-            });
-            job.record = await publisher.reservePublication({
-              publicKey: identity.key,
-              infoHash: hash,
-              known: old,
-              verify: protocol.verify,
-              now: 9,
-              sign: () => reserved,
-            });
-            job.target = protocol.call({ op: 'identity', ...identity }).target;
-            let puts = 0,
-              writes = 0;
-            const put = IDBObjectStore.prototype.put;
-            if (full)
-              IDBObjectStore.prototype.put = function (...args) {
-                if (this.name === 'names' && ++writes === 2)
-                  throw new DOMException('No space', 'QuotaExceededError');
-                return put.apply(this, args);
-              };
-            globalThis.fetch = async (_, init) => {
-              if (init?.method === 'PUT') {
+
+        for (const [a, b, withCache, full] of pairs) {
+          const storage = createStorage({ name: crypto.randomUUID() }),
+            records = createRecords({ storage, identity, verify: protocol.verify });
+          if (withCache) await records.observeRecord(old);
+          const publisher = createPublisher({
+            storage,
+            identity,
+            verify: protocol.verify,
+            records,
+          });
+          const job = new publisher.PublicationJob({
+            publicKey: identity.key,
+            verify: protocol.verify,
+            io: window.testBridge(
+              (progress) => {
+                if (retryEmpty) return null;
+                progress(a);
+                return b;
+              },
+              () => {
                 puts++;
-                return Response.json({ target: job.target, acknowledged_nodes: 1 });
-              }
-              return new Response(
-                'event: record\ndata: ' +
-                  JSON.stringify(a) +
-                  '\n\nevent: done\ndata: ' +
-                  JSON.stringify({ record: b, error: null }) +
-                  '\n\n',
-                { headers: { 'Content-Type': 'text/event-stream' } },
-              );
+                return { target: job.target, acknowledged_nodes: 1 };
+              },
+            ),
+            sources: window.testSources,
+          });
+          job.record = await publisher.reservePublication({
+            publicKey: identity.key,
+            infoHash: hash,
+            known: old,
+            verify: protocol.verify,
+            now: 9,
+            sign: () => reserved,
+          });
+          job.target = protocol.call({ op: 'identity', ...identity }).target;
+          let puts = 0,
+            retryEmpty = false,
+            writes = 0;
+          const put = IDBObjectStore.prototype.put;
+          if (full)
+            IDBObjectStore.prototype.put = function (...args) {
+              if (this.name === 'names' && ++writes === 2)
+                throw new DOMException('No space', 'QuotaExceededError');
+              return put.apply(this, args);
             };
-            try {
-              const status = await job.announce();
-              results.push([status.error?.code, puts]);
-              if (full) {
-                // Both branches must survive a failed write. A subsequent
-                // empty GET cannot settle the dispute at the reserved sequence.
-                IDBObjectStore.prototype.put = put;
-                const request = globalThis.fetch;
-                globalThis.fetch = async (url, options) =>
-                  options?.method === 'PUT'
-                    ? request(url, options)
-                    : new Response(null, { status: 404 });
-                const retry = await job.announce();
-                results.push([retry.error?.code, puts]);
-              }
-            } finally {
+          try {
+            const status = await job.announce();
+            results.push([status.error?.code, puts]);
+            if (full) {
+              // Both branches must survive a failed write. A subsequent
+              // empty lookup cannot settle the dispute at the reserved sequence.
               IDBObjectStore.prototype.put = put;
-              await job.stop();
+              retryEmpty = true;
+              const retry = await job.announce();
+              results.push([retry.error?.code, puts]);
             }
+          } finally {
+            IDBObjectStore.prototype.put = put;
+            await job.stop();
           }
-        } finally {
-          globalThis.fetch = original;
         }
+
         return results;
       },
       {
@@ -1484,7 +1454,7 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
         { identity, hash, a, b, c },
       );
     const announce = (
-      response: number | ReturnType<typeof signedRecord> | 'interrupted',
+      response: null | ReturnType<typeof signedRecord> | 'interrupted' | 'conflict' | 'unavailable',
       reconcile = true,
       current = a,
       full = false,
@@ -1495,37 +1465,35 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
           const job = new publisher.PublicationJob({
             publicKey: identity.key,
             verify: protocol.verify,
-            io: { async call() {} },
-            sources: { gateways: [location.origin], trackers: ['ws://127.0.0.1'] },
+            io: window.testBridge(
+              (progress) => {
+                if (response === 'conflict')
+                  throw Object.assign(Error('Conflict'), { code: 'BRIDGE_CONFLICT' });
+                if (response === 'interrupted') progress(a);
+                if (response === 'interrupted' || response === 'unavailable')
+                  throw Object.assign(Error('Unavailable'), { code: 'PUBLICATION_UNAVAILABLE' });
+                return response;
+              },
+              () => {
+                puts++;
+                return { target: job.target, acknowledged_nodes: 1 };
+              },
+            ),
+            sources: window.testSources,
           });
           job.record = a;
           job.target = protocol.call({ op: 'identity', ...identity }).target;
-          const original = globalThis.fetch,
-            put = IDBObjectStore.prototype.put;
+          const put = IDBObjectStore.prototype.put;
           if (full)
             IDBObjectStore.prototype.put = function (...args) {
               if (this.name === 'names') throw new DOMException('No space', 'QuotaExceededError');
               return put.apply(this, args);
             };
           let puts = 0;
-          globalThis.fetch = async (_, init) => {
-            if (init?.method !== 'PUT') {
-              if (response === 'interrupted')
-                return new Response('event: record\ndata: ' + JSON.stringify(a) + '\n\n', {
-                  headers: { 'Content-Type': 'text/event-stream' },
-                });
-              return typeof response === 'number'
-                ? new Response(null, { status: response })
-                : Response.json(response);
-            }
-            puts++;
-            return Response.json({ target: job.target, acknowledged_nodes: 1 });
-          };
           try {
             const status = await job.announce(undefined, reconcile);
             return [status.error?.code, puts, (await records.cachedRecord()).sequence];
           } finally {
-            globalThis.fetch = original;
             IDBObjectStore.prototype.put = put;
             await job.stop();
           }
@@ -1539,22 +1507,23 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
     // A cached record and an early signed frame can both be read. A
     // publisher waits for at least one completed lookup before resending.
     expect([
-      await announce(503, true, old),
+      await announce('unavailable', true, old),
       await announce('interrupted', true, old),
-      await announce(404, true, old),
+      await announce(null, true, old),
     ]).toEqual([
       ['PUBLICATION_UNAVAILABLE', 0, old.sequence],
       ['PUBLICATION_UNAVAILABLE', 0, old.sequence],
       [undefined, 1, old.sequence],
     ]);
     expect(await announce(higher, true, old, true)).toEqual(['STORAGE_FULL', 0, old.sequence]);
-    expect(await announce(404, false, old, true)).toEqual(['STORAGE_FULL', 0, old.sequence]);
+    expect(await announce(null, false, old, true)).toEqual(['STORAGE_FULL', 0, old.sequence]);
     // Space comes back before the next retry. A missing record on the
-    // gateway does not undo the authenticated observation.
-    expect(await announce(404, true, old)).toEqual(['PUBLICATION_CONFLICT', 0, higher.sequence]);
+    // bridge does not undo the authenticated observation.
+    expect(await announce(null, true, old)).toEqual(['PUBLICATION_CONFLICT', 0, higher.sequence]);
+    // An invalid terminal reply cannot authorize a new PUT.
     expect(await announce({ ...unsupported, signature: '00'.repeat(64) }, true, higher)).toEqual([
-      undefined,
-      1,
+      'INVALID_PUBLICATION',
+      0,
       higher.sequence,
     ]);
     // A valid mutable value need not be a usable torrent pointer.
@@ -1563,21 +1532,25 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
       0,
       higher.sequence,
     ]);
-    expect(await announce(404, true, higher)).toEqual(['PUBLICATION_CONFLICT', 0, higher.sequence]);
-    expect(await announce(404, false, higher)).toEqual([
+    expect(await announce(null, true, higher)).toEqual([
+      'PUBLICATION_CONFLICT',
+      0,
+      higher.sequence,
+    ]);
+    expect(await announce(null, false, higher)).toEqual([
       'PUBLICATION_CONFLICT',
       0,
       higher.sequence,
     ]);
     await observe(a);
-    // A gateway report interrupts publishing without invalidating the cached signature.
-    expect(await announce(409)).toEqual(['GATEWAY_CONFLICT', 0, a.sequence]);
+    // A bridge report interrupts publishing without invalidating the cached signature.
+    expect(await announce('conflict')).toEqual(['BRIDGE_CONFLICT', 0, a.sequence]);
     const reserved = await Promise.all([reserve(page), reserve(other)]);
     expect(reserved.sort()).toEqual([b.sequence, c.sequence]);
     // The later signatures have no ACK. A reader still sees A, but the
     // publisher in the first tab must not send A, even without reconciliation.
     for (const reconcile of [true, false])
-      expect(await announce(404, reconcile)).toEqual(['PUBLICATION_CONFLICT', 0, a.sequence]);
+      expect(await announce(null, reconcile)).toEqual(['PUBLICATION_CONFLICT', 0, a.sequence]);
     // A signed, unsupported value between the last readable edition and
     // the newer reservation must not prevent a clean retry of that reservation.
     expect(await announce(signedRecord('', b.sequence), true, a)).toEqual([
@@ -1585,7 +1558,7 @@ test('client tabs share exact sequence reservations and durable fork evidence', 
       0,
       a.sequence,
     ]);
-    expect(await announce(404, true, c)).toEqual([undefined, 1, c.sequence]);
+    expect(await announce(null, true, c)).toEqual([undefined, 1, c.sequence]);
     await page.evaluate((c) => window.shared.records.observeRecord(c), c);
     await expect
       .poll(() =>
@@ -1666,18 +1639,20 @@ test('client retains a verified response queued when its subscriber stops', asyn
         const records = createRecords({ storage, identity, verify }),
           controller = new AbortController(),
           seen: string[] = [];
-        window.fetch = async (url: any) => Response.json(String(url).includes('/a/') ? a : b);
         const error = await records
-          .resolveRecord(
-            { gateways: [location.origin + '/a', location.origin + '/b'] },
-            {
-              signal: controller.signal,
-              onRecord: (record: any) => {
-                seen.push(record.sequence);
-                controller.abort(Error('Subscriber stopped'));
-              },
+          .resolveRecord(window.testSources, {
+            io: {
+              call: async () => [
+                { provider: 'a', record: a },
+                { provider: 'b', record: b },
+              ],
             },
-          )
+            signal: controller.signal,
+            onRecord: (record: any) => {
+              seen.push(record.sequence);
+              controller.abort(Error('Subscriber stopped'));
+            },
+          })
           .then(
             () => null,
             (e: any) => e.message,
@@ -1694,6 +1669,185 @@ test('client retains a verified response queued when its subscriber stops', asyn
       sequence: '9',
       error: 'Subscriber stopped',
     });
+  } finally {
+    await server.stop();
+  }
+});
+
+test('closing either endpoint cancels a real Worker lookup and releases the Window', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    for (const first of ['window', 'worker']) {
+      const result = await page.evaluate(
+        async ({ first, identity }) => {
+          const consumer = await window.clientHarness({
+            identity,
+            namespace: crypto.randomUUID(),
+            sources: window.testSources,
+          });
+          let seen;
+          const started = new Promise((resolve) => {
+            seen = resolve;
+          });
+          const host = consumer.host;
+          try {
+            host.execute = async (op, args, signal) => {
+              if (op !== 'dhtRead') throw Error('Unexpected ' + op);
+              seen();
+              return new Promise((_, reject) =>
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+              );
+            };
+            const lookup = consumer.call('open').then(
+              () => 'unexpected success',
+              (e) => e.code,
+            );
+            await started;
+            if (first === 'window') await Promise.all([host.close(), host.close()]);
+            else await consumer.call('close');
+            const outcome = await lookup;
+            while (!host.closed) await new Promise((r) => setTimeout(r, 5));
+            await host.close();
+            return [outcome, host.requests.size, host.sessions.size];
+          } finally {
+            await consumer.close();
+          }
+        },
+        { first, identity },
+      );
+      expect(result).toEqual(['CANCELLED', 0, 0]);
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test('protocol failure closes the Worker port while a borrowed transport survives', async ({
+  page,
+}) => {
+  const server = await clientServer();
+  try {
+    await page.route('**/client/protocol.wasm', (route) => route.fulfill({ status: 503 }));
+    await page.goto(server.url);
+    const result = await page.evaluate(async () => {
+      const { attachTransport } = await import('/client/window.js');
+      const { createClient } = await import('/client/worker.js');
+      const channel = new MessageChannel(),
+        host = attachTransport(channel.port1);
+      const worker = new Worker('/fixture/client-worker.js', { type: 'module' });
+      try {
+        const response = new Promise((yes, no) => {
+          worker.onmessage = (e) => yes(e.data.error?.code);
+          worker.onerror = (e) => no(Error(e.message));
+        });
+        worker.postMessage(
+          {
+            id: 1,
+            op: 'init',
+            args: {
+              port: channel.port2,
+              namespace: crypto.randomUUID(),
+              sources: window.testSources,
+            },
+          },
+          [channel.port2],
+        );
+        const code = await response;
+        while (!host.closed) await new Promise((r) => setTimeout(r, 5));
+        let closed = 0;
+        const borrowed = await createClient({
+          io: {
+            async call() {},
+            close() {
+              ++closed;
+            },
+          },
+          sources: window.testSources,
+        }).then(
+          () => null,
+          (e) => e.code,
+        );
+        return [code, borrowed, closed];
+      } finally {
+        worker.terminate();
+        await host.close();
+      }
+    });
+    expect(result).toEqual(['PROTOCOL_UNAVAILABLE', 'PROTOCOL_UNAVAILABLE', 0]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('Worker handovers retire old jobs only after independent verification', async ({ page }) => {
+  const server = await clientServer();
+  try {
+    await page.goto(server.url);
+    await page.evaluate(
+      async ({ identity, now }) => {
+        const owner = (window.owner = await window.clientHarness({
+          identity,
+          now,
+          namespace: crypto.randomUUID(),
+          sources: window.testSources,
+        }));
+        let latest = null,
+          disconnected = false;
+        window.puts = [];
+        owner.host.execute = async (op, args) => {
+          if (op === 'dhtRead') {
+            // The first signature is cached when the bridge drops just before replacement.
+            if (latest && !args.one && !disconnected) {
+              disconnected = true;
+              throw Object.assign(Error('No DHT bridge available'), { transient: true });
+            }
+            if (args.one && !args.exclude.includes('writer'))
+              throw Error('Writer was eligible to verify itself');
+            return [{ provider: 'reader', record: latest }];
+          }
+          if (op === 'dhtWriters') return ['writer'];
+          if (op === 'dhtPut') {
+            window.puts.push(args.record.sequence);
+            if (window.puts.length === 2) throw Error('Lost acknowledgement');
+            latest = args.record;
+            return { target: args.target, acknowledged_nodes: 1 };
+          }
+          if (!['create', 'seed', 'close'].includes(op)) throw Error('Unexpected ' + op);
+        };
+      },
+      { identity, now },
+    );
+    try {
+      let previous;
+      for (let i = 0; i < 3; i++) {
+        const bytes = [i + 1, 2, 3],
+          hash = await page.evaluate((bytes) => window.owner.call('prepare', { bytes }), bytes);
+        const job = await page.evaluate((args) => window.owner.call('publish', args), {
+          bytes,
+          previous,
+          record: signedRecord(hash, now + i),
+        });
+        previous = job.id;
+        if (i === 1) {
+          expect(job.status).toMatchObject({ state: 'unconfirmed', acknowledged: false });
+          expect(await page.evaluate(() => window.owner.call('jobCount'))).toBe(2);
+          expect(
+            await page.evaluate((id) => window.owner.call('announce', { id }), job.id),
+          ).toMatchObject({ verified: true });
+        } else expect(job.status).toMatchObject({ verified: true });
+        expect(await page.evaluate(() => window.owner.call('jobCount'))).toBe(1);
+      }
+      expect(await page.evaluate(() => window.puts)).toEqual(
+        [now, now + 1, now + 1, now + 2].map(String),
+      );
+      await page.evaluate((id) => window.owner.call('closeJob', { id }), previous);
+      expect(await page.evaluate(() => window.owner.call('jobCount'))).toBe(0);
+    } finally {
+      await page.evaluate(() => window.owner.close());
+    }
   } finally {
     await server.stop();
   }

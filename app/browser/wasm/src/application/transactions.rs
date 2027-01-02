@@ -566,22 +566,24 @@ fn source_origin(v: &Value) -> Result<Option<SourceOrigin>> {
     Ok(Some(origin))
 }
 
+// getrandom 0.4 uses the v03 custom backend ABI, including for ZIP writers.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    #[link(wasm_import_module = "host")]
+    extern "C" {
+        fn random(ptr: *mut u8, len: usize);
+    }
+    // The worker fills the entire buffer with crypto.getRandomValues or throws.
+    unsafe { random(dest, len) };
+    Ok(())
+}
+
 fn entropy() -> Result<zeroize::Zeroizing<[u8; 64]>> {
     let mut bytes = zeroize::Zeroizing::new([0u8; 64]);
-    #[cfg(target_arch = "wasm32")]
-    {
-        #[link(wasm_import_module = "host")]
-        extern "C" {
-            fn random(ptr: *mut u8, len: usize);
-        }
-        unsafe {
-            random(bytes.as_mut_ptr(), bytes.len());
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        getrandom::fill(&mut bytes[..])
-            .map_err(|_| anyhow!("Cannot obtain application entropy"))?;
-    }
+    getrandom::fill(&mut bytes[..]).map_err(|_| anyhow!("Cannot obtain application entropy"))?;
     Ok(bytes)
 }

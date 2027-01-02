@@ -194,34 +194,15 @@ try {
     pass(
       'raw hashes, Base32 duplicates, canonical persistence, two CWDs and relative CLI/settings',
     );
-    const legacy = join(root, 'legacy'),
-      legacyEnv = { ...process.env, HOME: portableHome };
-    await mkdir(join(legacy, 'state'), { recursive: true });
-    const original = {
-      version: 1,
-      settings: {
-        download_dir: join(portableHome, 'Downloads/FeedTorrent'),
-        peer_port: 0,
-      },
-      records: [],
-    };
-    await writeFile(join(legacy, 'state/transfers.json'), JSON.stringify(original));
-    app = await startApp(legacy, [], { cwd: a, defaultDownloads: true, env: legacyEnv });
-    assert.equal((await app.api()).settings.download_dir, join(legacy, 'torrents'));
-    assert.equal((await readJson(join(legacy, 'state/transfers.json'))).version, 5);
-    await app.stop();
-    app = undefined;
     const custom = join(root, 'absolute-custom'),
-      customProfile = join(root, 'legacy-custom');
-    await mkdir(custom);
-    await mkdir(join(customProfile, 'state'), { recursive: true });
-    original.settings.download_dir = custom;
-    await writeFile(join(customProfile, 'state/transfers.json'), JSON.stringify(original));
-    app = await startApp(customProfile, [], { cwd: b, defaultDownloads: true, env: legacyEnv });
+      customProfile = join(root, 'custom-profile');
+    app = await startApp(customProfile, ['--download-dir', custom], { cwd: a });
+    await app.stop();
+    app = await startApp(customProfile, [], { cwd: b, defaultDownloads: true });
     assert.equal((await app.api()).settings.download_dir, custom);
     await app.stop();
     app = undefined;
-    pass('one-time v1 migration and preservation of absolute custom folders');
+    pass('absolute custom folders survive changes of working directory');
     const sandbox = join(root, 'clean');
     await mkdir(sandbox);
     await cp(join(repo, '.gitignore'), join(sandbox, '.gitignore'));

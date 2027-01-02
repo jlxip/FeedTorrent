@@ -50,6 +50,9 @@ self.onmessage = async ({ data: { id, op, args } }) => {
         value = { id: key, status: job.status() };
         break;
       }
+      case 'jobCount':
+        value = client.jobs.size;
+        break;
       case 'status':
         value = jobs.get(args.id).status();
         break;

@@ -5,8 +5,8 @@ function(feedtorrent_webtorrent_admission)
   set(header "${CMAKE_CURRENT_SOURCE_DIR}/include/libtorrent/aux_/websocket_tracker_connection.hpp")
   file(SHA256 "${original}" source_sha)
   file(SHA256 "${header}" header_sha)
-  if(NOT source_sha STREQUAL "e80b8650e75179c47f5998594d5924a23d0137552d918fcf23abf63f4693ebcb" OR
-     NOT header_sha STREQUAL "65f9bea040f625f01b8b51452e17248efe6889f5aaf89e8383030efd56a0195f")
+  if(NOT source_sha STREQUAL "726e437eb12244f2d778f043b4af9780d5139f6c9fe3a1a4f76eacac21cc507a" OR
+     NOT header_sha STREQUAL "6f2a30af09e6490468f38f2c61b43b21ee58c3d7d1f94856da18e64110bc25c8")
     message(FATAL_ERROR "Review FeedTorrent WebRTC admission sources before upgrading libtorrent")
   endif()
   get_target_property(sources torrent-rasterbar SOURCES)

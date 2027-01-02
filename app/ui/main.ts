@@ -667,11 +667,11 @@ function render() {
     b.disabled = !connected || !state?.ready;
   $('#status').textContent = connected
     ? `${transfers.filter((t) => t.active).length} active`
-    : capabilities()?.gateway_client
+    : capabilities()?.browser
       ? 'Browser storage unavailable'
       : 'Server disconnected';
   $('#network').textContent = state
-    ? capabilities()?.gateway_client
+    ? capabilities()?.browser
       ? 'WebRTC'
       : `DHT · ${state.dht_nodes} nodes · Port ${state.listen_port || '…'}`
     : 'Connecting…';

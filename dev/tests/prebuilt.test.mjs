@@ -27,8 +27,15 @@ const expected = {
     'protocol.wasm': '3',
     'webtorrent.js': '4',
     'index.d.ts': '5',
+    'dht-control.torrent': '6',
+    'dht-transport.js': '7',
   },
-  web: { 'index.html': '1', 'browser/entry.js': '2', 'browser/feedtorrent.wasm': '3' },
+  web: {
+    'index.html': '1',
+    'browser/entry.js': '2',
+    'browser/feedtorrent.wasm': '3',
+    'browser/dht-control.torrent': '6',
+  },
 };
 test('prebuilt consumers accept only the exact executable, source and complete Web distribution', () => {
   assert(verifyPrebuilt(structuredClone(expected), expected));
@@ -36,6 +43,7 @@ test('prebuilt consumers accept only the exact executable, source and complete W
     const bad = structuredClone(expected);
     delete bad.client[file];
     assert.throws(() => verifyPrebuilt(bad, expected));
+    assert.throws(() => verifyPrebuilt(bad, bad), /Incomplete prebuilt client/);
   }
   for (const name of [
     'commit',
@@ -56,6 +64,13 @@ test('prebuilt consumers accept only the exact executable, source and complete W
     change(other.web);
     assert.throws(() => verifyPrebuilt(other, expected));
   }
+});
+test('the client and browser must ship identical DHT control metainfo', () => {
+  const other = structuredClone(expected);
+  other.web['browser/dht-control.torrent'] = 'another swarm';
+  assert.throws(() => verifyPrebuilt(other, other), /DHT control/);
+  delete other.web['browser/dht-control.torrent'];
+  assert.throws(() => verifyPrebuilt(other, other), /DHT control/);
 });
 test('Web manifests include nested files and detect bytes, missing files, additions and symlinks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'feedtorrent-prebuilt-'));

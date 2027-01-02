@@ -6,14 +6,14 @@ import { registerHooks } from 'node:module';
 // code. The bridge codec fixture only carries the byte fields to onMessage.
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === './webtorrent.js' && context.parentURL.endsWith('/app/browser/dht-bridge.js'))
+    if (specifier === './webtorrent.js' && context.parentURL.endsWith('/lib/client/dht-bridge.js'))
       return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (url.endsWith('/app/browser/dht-discovery.js'))
+    if (url.endsWith('/lib/client/dht-discovery.js'))
       return { format: 'module', shortCircuit: true, source: 'export class DhtDiscovery {}' };
-    if (url.endsWith('/app/browser/webtorrent.js'))
+    if (url.endsWith('/lib/client/webtorrent.js'))
       return {
         format: 'module',
         shortCircuit: true,
@@ -25,10 +25,10 @@ const hooks = registerHooks({
     return next(url, context);
   },
 });
-let Network, publicRecord, readGatewayJSON, attachDhtBridge, MAX_PROVISIONAL_RECORDS;
+let Network, publicRecord, attachDhtBridge, MAX_PROVISIONAL_RECORDS;
 try {
-  ({ Network, publicRecord, readGatewayJSON } = await import('../../app/browser/network.js'));
-  ({ attachDhtBridge, MAX_PROVISIONAL_RECORDS } = await import('../../app/browser/dht-bridge.js'));
+  ({ Network, publicRecord } = await import('../../app/browser/network.js'));
+  ({ attachDhtBridge, MAX_PROVISIONAL_RECORDS } = await import('../../lib/client/dht-bridge.js'));
 } finally {
   hooks.deregister();
 }
@@ -40,75 +40,7 @@ const wireRecord = (sequence = '1') => ({
   sequence,
   value: '03',
 });
-function chunks(parts, headers) {
-  let pulls = 0,
-    canceled = false;
-  const response = new Response(
-    new ReadableStream(
-      {
-        pull(controller) {
-          const part = parts[pulls++];
-          if (part === undefined) controller.close();
-          else controller.enqueue(typeof part === 'string' ? encoder.encode(part) : part);
-        },
-        cancel() {
-          canceled = true;
-        },
-      },
-      { highWaterMark: 0 },
-    ),
-    { headers },
-  );
-  return { response, pulls: () => pulls, canceled: () => canceled };
-}
-
-test('gateway JSON counts streamed bytes and handles UTF-8 across chunks', async () => {
-  const bytes = encoder.encode('{"a":"é"}');
-  const fixture = chunks([bytes.slice(0, 7), bytes.slice(7, 8), bytes.slice(8)]);
-  assert.deepEqual(await readGatewayJSON(fixture.response, undefined, bytes.length), { a: 'é' });
-  assert.equal(fixture.response.body.locked, false);
-});
-
-test('gateway JSON cancels at a small byte budget with absent or inaccurate length', async () => {
-  for (const headers of [undefined, { 'Content-Length': '1' }]) {
-    const fixture = chunks(['{"a":', '123}', ' '], headers);
-    await assert.rejects(readGatewayJSON(fixture.response, undefined, 8), /exceeds limit/);
-    assert.equal(fixture.canceled(), true);
-    assert.equal(fixture.pulls(), 2);
-    assert.equal(fixture.response.body.locked, false);
-  }
-  const declared = chunks(['{}'], { 'Content-Length': '9' });
-  await assert.rejects(readGatewayJSON(declared.response, undefined, 8), /exceeds limit/);
-  assert.equal(declared.pulls(), 0);
-  assert.equal(declared.canceled(), true);
-});
-
-test('gateway JSON cancellation releases a pending reader', async () => {
-  const controller = new AbortController();
-  const started = Promise.withResolvers();
-  let canceled = false;
-  const response = new Response(
-    new ReadableStream(
-      {
-        pull() {
-          started.resolve();
-        },
-        cancel() {
-          canceled = true;
-        },
-      },
-      { highWaterMark: 0 },
-    ),
-  );
-  const reading = readGatewayJSON(response, controller.signal, 8);
-  await started.promise;
-  controller.abort(Error('Read canceled'));
-  await assert.rejects(reading, /Read canceled/);
-  assert.equal(canceled, true);
-  assert.equal(response.body.locked, false);
-});
-
-test('gateway records validate byte fields and sequence before conversion', () => {
+test('signed records validate byte fields and sequence before conversion', () => {
   const maximum = {
     ...wireRecord('9223372036854775807'),
     salt: 'ff'.repeat(64),
@@ -131,21 +63,6 @@ test('gateway records validate byte fields and sequence before conversion', () =
   ])
     assert.throws(() => publicRecord({ ...wireRecord(), ...change }), /Invalid/);
   for (const value of [null, [], 'record']) assert.throws(() => publicRecord(value), /Invalid/);
-});
-
-test('HTTP request errors release controllers and a subsequent response succeeds', async (context) => {
-  const replies = [chunks(['{']).response, chunks([JSON.stringify(wireRecord())]).response];
-  context.mock.method(globalThis, 'fetch', async (_url, init) => {
-    assert.equal(init.credentials, 'omit');
-    assert.equal(init.referrerPolicy, 'no-referrer');
-    return replies.shift();
-  });
-  const network = new Network({}, () => ({}));
-  await assert.rejects(network.request('https://fixture.invalid'), /JSON/);
-  assert.equal(network.controllers.size, 0);
-  const reply = await network.request('https://fixture.invalid');
-  assert.equal(publicRecord(reply.body).sequence, '1');
-  assert.equal(network.controllers.size, 0);
 });
 
 function bridgeFixture() {
@@ -248,22 +165,26 @@ test('network cancellation skips queued observations but retains in-flight autho
       return verified.promise;
     },
   };
-  const network = new Network(storage, () => ({ browser_dht_mode: 'manual' }));
-  network.httpProviders = () => [
-    {
-      id: 'fixture',
-      read(_identity, { onRecord }) {
-        receive = onRecord;
-        onRecord(publicRecord(wireRecord()));
-        return terminal.promise;
+  const network = new Network(storage, () => ({}));
+  network.discovery = {
+    use: (_signal, work) => work(),
+    wait: async () => [
+      {
+        id: 'fixture',
+        read(_identity, { onRecord }) {
+          receive = onRecord;
+          onRecord(publicRecord(wireRecord()));
+          return terminal.promise;
+        },
       },
-    },
-  ];
+    ],
+  };
   const observed = [];
   const lookup = network.lookup(
     { key: '01'.repeat(32), salt: '', publication: true },
     controller.signal,
     {
+      one: true,
       onRecord: (record) => observed.push(record.sequence),
     },
   );
@@ -276,38 +197,4 @@ test('network cancellation skips queued observations but retains in-flight autho
   await assert.rejects(lookup, (error) => error.external?.sequence === '1');
   assert.equal(checks, 1);
   assert.deepEqual(observed, ['1']);
-});
-
-test('HTTP error bodies are canceled while absence and conflict retain their meaning', async (context) => {
-  const network = new Network({}, () => ({ browser_gateways: ['https://fixture.invalid'] }));
-  const identity = { key: new Uint8Array(32).fill(1), salt: new Uint8Array() };
-  for (const status of [404, 409, 400, 503]) {
-    let canceled = 0;
-    context.mock.method(
-      globalThis,
-      'fetch',
-      async () =>
-        new Response(
-          new ReadableStream(
-            {
-              cancel() {
-                canceled++;
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-          { status },
-        ),
-    );
-    const provider = network.httpProviders({ publishing: true })[0];
-    if (status === 404) assert.equal(await provider.read(identity, {}), null);
-    else
-      await assert.rejects(provider.read(identity, {}), (error) =>
-        status === 409
-          ? error.conflict === true
-          : error.message === 'DHT gateway returned ' + status,
-      );
-    assert.equal(canceled, 1);
-    assert.equal(network.controllers.size, 0);
-  }
 });

@@ -11,11 +11,12 @@ PACKAGES={
  'icu4c-78.3v0.tgz':'576e4e482c603a82056f06335c2f23b2c48816dffd55b2b004a74489b3630e67',
  'openssl-3.5.10v0.tgz':'fa9a137f17f931a8c9cef575aec0ce4ebd9eaa8123e96ccea3b9af47239bf650',
  'boost-1.91.0p1v0.tgz':'b4c1bec827ff42b7b65913eae2b953493cb9924983f2e577706337b7a997da24',
- 'brotli-1.2.0.tgz':'7b58f9aafe244fa921d86c18408e5458abd0d47e0b0bd9edb41a22e4ffe72fbb',
+ 'brotli-1.2.1.tgz':'772b8c777ea62bb9dd227ef2dd6e0b6385eb14d63eabeaf0f06abae246d2d39f',
  'nghttp2-1.70.0.tgz':'0c4ea7b5100472943a541de0e8d37964d11ef5f9dd136ec68a60a38cea19f987',
  'nghttp3-1.18.0.tgz':'bb5149f4c1559d3e3d6dfdcee5739171c7b27fde0a156d13324de93c7b93e002',
- 'node-24.21.0v0.tgz':'74126bb294a3225337adec282ee358d77fee26e8496a2ea37a68a12dee30de74'}
-PIN='6da363d2994f17c0b3c0450d124cf73a31a73847'
+ 'node-24.24.0v0.tgz':'219af8e1448fda41f2f571b0c512c98b2aebe79bc835261ed0c6a6427467e2ff'}
+PIN='87b77c039e98200e0e7625ddc5bdc55b44c7f2c1'
+PREVIOUS_PIN='6da363d2994f17c0b3c0450d124cf73a31a73847'
 BACKEND=Path('lib/backends/libtorrent')
 VENDOR=BACKEND/'vendor/libtorrent'
 PREVIOUS_VENDOR=VENDOR.relative_to('lib')
@@ -27,7 +28,7 @@ def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def output(args,**kw):return subprocess.check_output(args,text=True,**kw).strip()
 def write(p,value):p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(value,indent=2)+'\n')
 def package_base(name):
- channel='packages-stable' if name=='openssl-3.5.10v0.tgz' else 'packages'
+ channel='packages-stable' if name.startswith(('openssl-','brotli-','node-')) else 'packages'
  return 'https://cdn.openbsd.org/pub/OpenBSD/8.0/'+channel+'/amd64/'
 def package_filter(member,destination):
  path=PurePosixPath(member.name)
@@ -63,19 +64,30 @@ def prepare(root):
  if not (root/'local').exists():(root/'local').symlink_to(prefix,target_is_directory=True)
  env=environment(root)
  write(root/'environment.json',{'platform':platform.platform(),'packages':PACKAGES,'rustc':output(['rustc','--version']),'cxx':output(['c++','--version']),'node':output([str(prefix/'bin/node'),'--version'],env=env),'python':sys.version})
- workspace=root/'workspace';vendor=source_path(workspace,VENDOR);vendor.parent.mkdir(parents=True,exist_ok=True)
+ prepare_vendor(root/'workspace')
+def prepare_vendor(workspace):
+ vendor=source_path(workspace,VENDOR);vendor.parent.mkdir(parents=True,exist_ok=True)
  previous=source_path(workspace,PREVIOUS_VENDOR)
  if not vendor.exists() and (previous/'.git').is_dir():
-  if output(['git','-C',str(previous),'rev-parse','HEAD'])!=PIN:raise RuntimeError('Unexpected cached libtorrent revision')
+  if output(['git','-C',str(previous),'rev-parse','HEAD']) not in (PIN,PREVIOUS_PIN):raise RuntimeError('Unexpected cached libtorrent revision')
   subprocess.run(['git','-C',str(previous),'diff','--exit-code','HEAD'],check=True)
   previous.rename(vendor)
+ git=['git','-C',str(vendor)]
+ current=None
  if not (vendor/'.git').exists():
   subprocess.run(['git','clone','--no-checkout','--depth','1','https://github.com/arvidn/libtorrent.git',str(vendor)],check=True)
-  subprocess.run(['git','-C',str(vendor),'fetch','--depth','1','origin',PIN],check=True)
-  subprocess.run(['git','-C',str(vendor),'checkout','--detach',PIN],check=True)
- subprocess.run(['git','-C',str(vendor),'submodule','update','--init','--depth','1','deps/try_signal'],check=True)
- if output(['git','-C',str(vendor),'rev-parse','HEAD'])!=PIN:raise RuntimeError('Unexpected libtorrent revision')
- subprocess.run(['git','-C',str(vendor),'diff','--exit-code','HEAD'],check=True)
+ else:
+  current=output(git+['rev-parse','HEAD'])
+  if current not in (PIN,PREVIOUS_PIN):raise RuntimeError('Unexpected libtorrent revision')
+  if current==PREVIOUS_PIN and output(git+['status','--porcelain','--ignore-submodules=none']):raise RuntimeError('Modified cached libtorrent checkout')
+ if current!=PIN:
+  subprocess.run(git+['fetch','--depth','1','--no-recurse-submodules','origin',PIN],check=True)
+  subprocess.run(git+['checkout','--detach',PIN],check=True)
+  # Update only previously initialized dependencies. Native builds initialize the rest.
+  if current==PREVIOUS_PIN:subprocess.run(git+['submodule','update','--recursive','--depth','1'],check=True)
+ if output(git+['rev-parse','HEAD'])!=PIN:raise RuntimeError('Unexpected libtorrent revision')
+ subprocess.run(git+['submodule','update','--init','--depth','1','deps/try_signal'],check=True)
+ subprocess.run(git+['diff','--exit-code','HEAD'],check=True)
 def environment(root):
  env=os.environ.copy();env.update(PATH=str(root/'prefix/bin')+':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',LD_LIBRARY_PATH=str(root/'prefix/lib')+':'+str(root/'prefix/lib/eopenssl35')+':/usr/local/lib:/usr/local/lib/eopenssl35',NODE_ICU_DATA=str(root/'prefix/share/icu/78.3'),OPENSSL_ROOT_DIR=str(root/'prefix'),BOOST_ROOT=str(root/'prefix'),NODE_PREFIX=str(root/'prefix'),NATIVE_JOBS='2',CARGO_BUILD_JOBS='2');return env
 def source_path(workspace,name):

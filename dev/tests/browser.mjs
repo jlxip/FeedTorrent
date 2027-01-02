@@ -13,7 +13,7 @@ import bencode from 'bencode';
 import { firefoxOptions } from './firefox.mjs';
 import { startApp, complete, stopAll } from './helpers.mjs';
 import { signaling } from './webtorrent-fixture.mjs';
-import { storageWorkerURL } from './browser-site.mjs';
+import { storageWorkerURL, testAsset } from './browser-site.mjs';
 const root = resolve('dist/browser'),
   run = await mkdtemp(resolve('.runtime/browser-527-'));
 const records = new Map(),
@@ -36,78 +36,6 @@ const server = createServer(async (req, res) => {
       res.end();
       return;
     }
-    if (url.pathname.startsWith('/dht/mutable/')) {
-      const key = url.pathname.split('/').at(-1),
-        salt = url.searchParams.get('salt') || '',
-        id = key + '/' + salt;
-      if (req.method === 'GET') {
-        const value = records.get(id);
-        res.writeHead(value ? 200 : 404, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify(
-            value
-              ? { ...value, ...(corruptGet ? { signature: '00'.repeat(64) } : {}) }
-              : { error: 'not found' },
-          ),
-        );
-        if (injectAfterGet?.id === id) {
-          records.set(id, injectAfterGet.record);
-          injectAfterGet = null;
-        }
-        return;
-      }
-      const body = [];
-      for await (const chunk of req) body.push(chunk);
-      const value = JSON.parse(Buffer.concat(body));
-      assert.deepEqual(Object.keys(value).sort(), ['sequence', 'signature', 'value']);
-      const pub = Buffer.from(key, 'hex'),
-        saltBytes = Buffer.from(salt, 'hex'),
-        bytes = Buffer.concat([
-          ...(saltBytes.length ? [Buffer.from('4:salt' + saltBytes.length + ':'), saltBytes] : []),
-          Buffer.from('3:seqi' + value.sequence + 'e1:v'),
-          Buffer.from(value.value, 'hex'),
-        ]);
-      assert(
-        verify(
-          null,
-          bytes,
-          createPublicKey({
-            key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pub]),
-            format: 'der',
-            type: 'spki',
-          }),
-          Buffer.from(value.signature, 'hex'),
-        ),
-        'invalid signed publication',
-      );
-      puts.push({ key, salt, ...value });
-      if (failPut) {
-        res.writeHead(504, { 'Content-Type': 'application/json' });
-        res.end('{"error":"test outage"}');
-        return;
-      }
-      const current = records.get(id);
-      if (
-        current &&
-        (BigInt(current.sequence) > BigInt(value.sequence) ||
-          (current.sequence === value.sequence && current.signature !== value.signature))
-      ) {
-        res.writeHead(409);
-        res.end('{}');
-        return;
-      }
-      records.set(id, { key, salt, ...value });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          target: badAck
-            ? '00'.repeat(20)
-            : createHash('sha1').update(pub).update(saltBytes).digest('hex'),
-          acknowledged_nodes: 1,
-        }),
-      );
-      return;
-    }
     if (url.pathname === '/peer') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<!doctype html><title>Independent peer fixture</title>');
@@ -122,7 +50,7 @@ const server = createServer(async (req, res) => {
       res.end();
       return;
     }
-    const bytes = await readFile(path);
+    const bytes = await testAsset(path);
     res.writeHead(200, {
       'Content-Type':
         {
@@ -276,7 +204,63 @@ async function until(fn, predicate, label, timeout = 45000) {
   }
   throw Error(label + ' timed out: ' + JSON.stringify(value));
 }
+const interceptions = new WeakMap();
+async function exchange(context, request) {
+  const { id: provider, op, key, salt, ...value } = request;
+  const id = key + '/' + salt;
+  const intercepted = await interceptions.get(context)?.(request);
+  if (intercepted !== undefined) return intercepted;
+  if (op === 'read') {
+    const found = records.get(id);
+    if (injectAfterGet?.id === id) {
+      records.set(id, injectAfterGet.record);
+      injectAfterGet = null;
+    }
+    return found ? { ...found, ...(corruptGet ? { signature: '00'.repeat(64) } : {}) } : null;
+  }
+  assert.equal(op, 'put');
+  assert.equal(provider, 'writer');
+  assert.deepEqual(Object.keys(value).sort(), ['sequence', 'signature', 'value']);
+  const pub = Buffer.from(key, 'hex'),
+    saltBytes = Buffer.from(salt, 'hex'),
+    bytes = Buffer.concat([
+      ...(saltBytes.length ? [Buffer.from('4:salt' + saltBytes.length + ':'), saltBytes] : []),
+      Buffer.from('3:seqi' + value.sequence + 'e1:v'),
+      Buffer.from(value.value, 'hex'),
+    ]);
+  assert(
+    verify(
+      null,
+      bytes,
+      createPublicKey({
+        key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pub]),
+        format: 'der',
+        type: 'spki',
+      }),
+      Buffer.from(value.signature, 'hex'),
+    ),
+    'invalid signed publication',
+  );
+  puts.push({ key, salt, ...value });
+
+  if (failPut) return { error: 'test outage' };
+  const current = records.get(id);
+  if (
+    current &&
+    (BigInt(current.sequence) > BigInt(value.sequence) ||
+      (current.sequence === value.sequence && current.signature !== value.signature))
+  )
+    return { error: 'DHT conflict', conflict: true };
+  records.set(id, { key, salt, ...value });
+  return {
+    target: badAck
+      ? '00'.repeat(20)
+      : createHash('sha1').update(pub).update(saltBytes).digest('hex'),
+    acknowledged_nodes: 1,
+  };
+}
 async function open(context) {
+  await context.exposeFunction('bridgeExchange', (request) => exchange(context, request));
   const page = await context.newPage();
   await page.addInitScript(() => {
     // Test transport helper keeps byte-oriented fixtures while exercising semantic AppServices.
@@ -373,8 +357,6 @@ async function configure(page, trackers = [signal]) {
     type: 'configure',
     settings: {
       ...s.settings,
-      browser_dht_mode: 'manual',
-      browser_gateways: [base],
       webtorrent_trackers: trackers,
       webtorrent_stun_server: stunServer,
     },
@@ -476,8 +458,6 @@ async function resetDuringDownload(browser, name) {
             type: 'configure',
             settings: {
               ...state.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: [base],
               webtorrent_trackers: [signal],
               webtorrent_stun_server: stun,
             },
@@ -535,7 +515,7 @@ async function migration(browser, name) {
   let page;
   try {
     const old = fixture.state;
-    old.settings.browser_gateways = [base];
+    old.settings.browser_gateways = ['https://obsolete.invalid'];
     old.settings.webtorrent_trackers = [signal];
     old.settings.webtorrent_stun_server = '';
     old.storage_namespace = crypto.randomUUID().replaceAll('-', '');
@@ -740,9 +720,6 @@ try {
         await page.locator('#own-import-password').evaluate((node) => node.required),
         true,
       );
-      await page.locator('#browser-dht-mode').selectOption('manual');
-      assert.equal(await page.locator('#browser-gateways').isVisible(), true);
-      await page.locator('#browser-gateways').fill(base);
       await page.locator('#webtorrent-trackers').fill(signal);
       await page.locator('#webtorrent-stun-server').fill(stunServer);
       await page.locator('#settings-dialog [data-close]').click();
@@ -1189,29 +1166,15 @@ try {
             puts.map((p) => JSON.stringify([p.key, p.salt, p.sequence, p.signature, p.value])),
           ),
           recoveryRelays = [];
-        c.on('request', (request) => {
-          const url = new URL(request.url());
-          if (request.method() === 'PUT' && url.pathname.startsWith('/dht/mutable/')) {
-            const body = request.postDataJSON();
-            recoveryRelays.push(
-              JSON.stringify([
-                url.pathname.split('/').at(-1),
-                url.searchParams.get('salt') || '',
-                body.sequence,
-                body.signature,
-                body.value,
-              ]),
-            );
-          }
-        });
         const restore = (bytes, password) => restoreTo(other, bytes, password);
         await assert.rejects(restore(pack, 'wrong'), /password|damaged/);
         assert.equal((await snapshot(other)).publishing.has_key, false);
         let releaseLookup;
         const lookupGate = new Promise((resolve) => (releaseLookup = resolve));
-        await c.route('**/dht/mutable/**', async (route) => {
+        interceptions.set(c, async ({ op, key, salt, sequence, signature, value }) => {
+          if (op === 'put')
+            recoveryRelays.push(JSON.stringify([key, salt, sequence, signature, value]));
           await lookupGate;
-          await route.continue().catch(() => {});
         });
         await restore(pack, password);
         assert.equal((await snapshot(other)).publishing.public_key, before.publishing.public_key);
@@ -1243,7 +1206,7 @@ try {
         );
         assert((await snapshot(other)).publishing.posts[0].restoration);
         releaseLookup();
-        await c.unroute('**/dht/mutable/**');
+        interceptions.delete(c);
         const recovered = await until(
           () => snapshot(other),
           (v) =>
@@ -1766,10 +1729,7 @@ try {
                 try {
                   await storage.call({ op: 'init' });
                   const uri = new URL(post.magnet);
-                  return await new Network(storage, () => ({
-                    browser_dht_mode: 'manual',
-                    browser_gateways: [base],
-                  })).lookup({
+                  return await new Network(storage, () => ({})).lookup({
                     key: uri.searchParams.get('xs').slice(9),
                     salt: uri.searchParams.get('s') || '',
                     magnet: post.magnet,
@@ -1797,10 +1757,7 @@ try {
                   const storage = new Storage();
                   try {
                     await storage.call({ op: 'init' });
-                    return await new Network(storage, () => ({
-                      browser_dht_mode: 'manual',
-                      browser_gateways: [base],
-                    })).put(record, magnet);
+                    return await new Network(storage, () => ({})).put(record, magnet);
                   } finally {
                     await storage.close();
                   }
@@ -1983,7 +1940,7 @@ try {
           await peer.close();
           console.log(
             name,
-            'conflicts, gateway validation, corrupt backup, references and partial recovery PASS',
+            'conflicts, bridge validation, corrupt backup, references and partial recovery PASS',
           );
         }
         const pinOwner = await call(page, 'publishing', {
@@ -2074,20 +2031,14 @@ try {
           heldBody,
           release;
         const held = new Promise((resolve) => (release = resolve)),
-          handler = async (route) => {
-            const target = new URL(route.request().url());
-            if (
-              route.request().method() === 'PUT' &&
-              target.pathname === '/dht/mutable/' + flightKey &&
-              (target.searchParams.get('salt') || '') === flightSalt &&
-              hold
-            ) {
-              heldBody = route.request().postDataJSON();
+          handler = async ({ op, key, salt, ...record }) => {
+            if (op === 'put' && key === flightKey && salt === flightSalt && hold) {
+              heldBody = record;
               await held;
-              await route.abort().catch(() => {});
-            } else await route.continue();
+              return { error: 'Interrupted' };
+            }
           };
-        await page.route('**/dht/mutable/**', handler);
+        interceptions.set(a, handler);
         await call(page, 'publishing', {
           action: 'publish',
           id: flight.id,
@@ -2110,7 +2061,7 @@ try {
         hold = false;
         await page.reload();
         release();
-        await page.unroute('**/dht/mutable/**', handler);
+        interceptions.delete(a);
         await until(
           () => page.evaluate(() => !!window.feedtorrentServices),
           Boolean,
@@ -2204,7 +2155,7 @@ try {
         false,
       );
       assert.equal(
-        requests.some((p) => p.startsWith('/api/')),
+        requests.some((p) => p.startsWith('/api/') || p.startsWith('/dht/')),
         false,
         'browser operations must not reach an administrative HTTP API',
       );
@@ -2226,7 +2177,7 @@ try {
       console.log(name, 'PASS');
     } catch (error) {
       await writeFile(
-        join(run, name + '-gateway-failure.json'),
+        join(run, name + '-bridge-failure.json'),
         JSON.stringify({ puts, records: [...records], signalTrace, stunRequests }, null, 2),
       );
       if (native)

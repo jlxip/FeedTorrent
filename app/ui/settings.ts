@@ -14,7 +14,7 @@ interface SettingsHost {
 }
 
 interface Submission {
-  reason: 'edit' | 'retryGateway' | 'reviewMove';
+  reason: 'edit' | 'reviewMove';
   version: number;
   form: Settings;
   imageVersion: number;
@@ -39,18 +39,10 @@ function confirmedForm(saved: Settings, attempted: Settings, current: Settings):
       if (same(latest[key], sent[key])) next[key] = sent[key];
     return next;
   }
-  const { dht_gateway: gateway, ...fields } = saved;
-  const { dht_gateway: submitted, ...edits } = attempted;
-  return {
-    ...confirm(fields, edits, current),
-    dht_gateway: confirm(gateway, submitted, current.dht_gateway),
-  };
+  return confirm(saved, attempted, current);
 }
 function settingsChanges(current: Settings, saved: Settings, form: Settings, conditional: boolean) {
   // Each save only owns fields edited here. Other tabs can change the rest while this dialog is open.
-  const { dht_gateway: gateway, ...fields } = current;
-  const { dht_gateway: savedGateway, ...savedFields } = saved;
-  const { dht_gateway: formGateway, ...formFields } = form;
   let changed = false;
   function apply<T extends object>(latest: T, before: T, edited: T) {
     const next = { ...latest },
@@ -63,13 +55,8 @@ function settingsChanges(current: Settings, saved: Settings, form: Settings, con
     }
     return { next, expected };
   }
-  const main = apply(fields, savedFields, formFields);
-  const server = apply(gateway, savedGateway, formGateway);
-  return {
-    changed,
-    settings: { ...main.next, dht_gateway: server.next },
-    expected: conditional ? { ...main.expected, dht_gateway: server.expected } : undefined,
-  };
+  const { next, expected } = apply(current, saved, form);
+  return { changed, settings: next, expected: conditional ? expected : undefined };
 }
 
 function validTracker(value: string, local: boolean) {
@@ -113,33 +100,6 @@ function validStun(stun: string) {
     return false;
   }
 }
-function validListen(listen: string) {
-  // URL checks IP syntax; the backend also validates the exact SocketAddr.
-
-  try {
-    const u = new URL('http://' + listen),
-      m = listen.match(/:(\d+)$/);
-    const host = u.hostname;
-    const ip =
-      host.startsWith('[') ||
-      (/^\d+\.\d+\.\d+\.\d+$/.test(host) && host === listen.slice(0, listen.lastIndexOf(':')));
-    return (
-      ip &&
-      !!m &&
-      Number(m[1]) > 0 &&
-      Number(m[1]) <= 65535 &&
-      u.pathname === '/' &&
-      !u.search &&
-      !u.hash &&
-      !u.username &&
-      !u.password &&
-      !/\s/.test(listen)
-    );
-  } catch {
-    return false;
-  }
-}
-
 function settingsStatus(value: string) {
   $('#settings-save-status').textContent = value;
   $('#settings-save-status').hidden = !value;
@@ -160,7 +120,7 @@ function readForm(): Settings | null {
   ];
   const stun = stunField.value.trim();
 
-  const local = !!capabilities()?.gateway_client;
+  const local = !!capabilities()?.browser;
   const trackersValid =
     trackers.length <= 32 && trackers.every((value) => validTracker(value, local));
   const stunValid = validStun(stun);
@@ -183,36 +143,11 @@ function readForm(): Settings | null {
       : 'Enter a listening port between 0 and 65535.';
     return null;
   }
-  const gatewayListen = $<HTMLInputElement>('#dht-gateway-listen');
-  const listen = gatewayListen.value.trim();
-
-  const gatewayValid = validListen(listen);
-  gatewayListen.setAttribute('aria-invalid', String(!gatewayValid));
-  $('#dht-gateway-listen-error').textContent = gatewayValid
-    ? ''
-    : 'Enter an IP address and port between 1 and 65535.';
-  if (!gatewayValid) return null;
   const bridgeMode = $<HTMLSelectElement>('#dht-bridge').value;
   return {
-    ...(capabilities()?.gateway_server &&
-    (bridgeMode === 'read_only' || bridgeMode === 'read_write')
+    ...(capabilities()?.dht_bridge && (bridgeMode === 'read_only' || bridgeMode === 'read_write')
       ? { dht_bridge: bridgeMode }
       : {}),
-    ...(capabilities()?.gateway_client
-      ? {
-          browser_dht_mode:
-            $<HTMLSelectElement>('#browser-dht-mode').value === 'manual' ? 'manual' : 'automatic',
-          browser_gateways: $<HTMLTextAreaElement>('#browser-gateways')
-            .value.split(/\r?\n/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        }
-      : {}),
-    dht_gateway: {
-      enabled: $<HTMLInputElement>('#dht-gateway-enabled').checked,
-      listen,
-      allow_publish: $<HTMLInputElement>('#dht-gateway-publish').checked,
-    },
     download_dir: folder.value,
     peer_port: Number(port.value),
     seed_by_default: $<HTMLInputElement>('#seed-by-default').checked,
@@ -253,7 +188,7 @@ export function initSettings({
     return value.settings;
   }
   function changesFor(form: Settings) {
-    return settingsChanges(latest(), savedForm, form, !!capabilities()?.gateway_server);
+    return settingsChanges(latest(), savedForm, form, !!capabilities()?.dht_bridge);
   }
   function reviewedMove(form: Settings) {
     const edit = changesFor(form);
@@ -298,9 +233,6 @@ export function initSettings({
     }
     // A previous review may have replaced this path while the save was waiting.
     if (form.download_dir !== folder.value) form.download_dir = savedForm.download_dir;
-    // Only manual mode edits the list. Keep the last accepted gateways,
-    // including a save queued by blur just before switching to automatic.
-    if (form.browser_dht_mode === 'automatic') form.browser_gateways = savedForm.browser_gateways;
     const { settings, expected, changed } = changesFor(form);
     if (rejected) {
       if (version === settingsEditVersion) $('#settings-error').textContent = rejected.message;
@@ -327,7 +259,7 @@ export function initSettings({
           return false;
         }
         folder.value = form.download_dir = latest().download_dir;
-      } else if (reason === 'retryGateway' || changed) {
+      } else if (changed) {
         try {
           await command({ type: 'configure', settings, expected });
         } catch (error) {
@@ -368,12 +300,6 @@ export function initSettings({
   function render(state: Snapshot | null, connected: boolean) {
     storageUI.render(state, connected);
 
-    const gateway = state?.dht_gateway;
-    $('#dht-gateway-status').textContent =
-      gateway?.error || (gateway?.running ? `Listening on ${gateway.listen}` : 'Off');
-    $('#dht-gateway-status').classList.toggle('transfer-error', !!gateway?.error);
-    $('#dht-gateway-retry').hidden = !gateway?.error;
-    $<HTMLButtonElement>('#dht-gateway-retry').disabled = !connected;
     if (dialog.open && imageSettingsVersion === savedImageSettingsVersion)
       automaticImages.checked = !!accepted()?.automatic;
   }
@@ -390,26 +316,12 @@ export function initSettings({
     const version = settingsEditVersion;
     if ((await saveSettings()) && version === settingsEditVersion) dialog.close();
   }
-  $('#dht-gateway-retry').onclick = () => {
-    void saveSettings('retryGateway');
-  };
-  function renderDhtMode() {
-    $('#browser-gateway-field').hidden =
-      !capabilities()?.gateway_client ||
-      $<HTMLSelectElement>('#browser-dht-mode').value !== 'manual';
-  }
-  $<HTMLSelectElement>('#browser-dht-mode').addEventListener('change', renderDhtMode);
   $('#settings-open').onclick = () => {
     const view = accepted();
     if (!view) return;
     savedForm = view.settings;
     unconfirmed = undefined;
     rejected = null;
-    $<HTMLTextAreaElement>('#browser-gateways').value = (savedForm.browser_gateways || []).join(
-      '\n',
-    );
-    $<HTMLSelectElement>('#browser-dht-mode').value = savedForm.browser_dht_mode ?? 'automatic';
-    renderDhtMode();
     void services()
       .storage()
       .then((info) => {
@@ -419,11 +331,6 @@ export function initSettings({
       });
     savedImageSettingsVersion = imageSettingsVersion;
     $<HTMLSelectElement>('#dht-bridge').value = savedForm.dht_bridge ?? 'disabled';
-    const gateway = savedForm.dht_gateway || { enabled: false, listen: '127.0.0.1:8793' };
-    $<HTMLInputElement>('#dht-gateway-enabled').checked = gateway.enabled;
-    $<HTMLInputElement>('#dht-gateway-publish').checked = !!gateway.allow_publish;
-    $<HTMLInputElement>('#dht-gateway-listen').value = gateway.listen;
-    $('#dht-gateway-listen-error').textContent = '';
     folder.value = savedForm.download_dir;
     $<HTMLInputElement>('#peer-port').value = String(savedForm.peer_port);
     $<HTMLInputElement>('#seed-by-default').checked = savedForm.seed_by_default;
@@ -446,15 +353,8 @@ export function initSettings({
       if (rejected) {
         // Only another edit of the rejected field can overwrite its newer value.
         const { field, current } = rejected;
-        const control = field === 'dht_gateway' ? 'dht-gateway-listen' : field.replaceAll('_', '-');
-        if (input.id === control) {
-          savedForm =
-            field === 'dht_gateway'
-              ? {
-                  ...savedForm,
-                  dht_gateway: { ...savedForm.dht_gateway, listen: current.dht_gateway.listen },
-                }
-              : { ...savedForm, [field]: current[field] };
+        if (input.id === field.replaceAll('_', '-')) {
+          savedForm = { ...savedForm, [field]: current[field] };
           rejected = null;
         }
       }

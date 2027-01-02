@@ -26,7 +26,17 @@ try {
   const native = execFileSync('cargo', ['run', '--offline', '--quiet'], options).trim();
   execFileSync(
     'cargo',
-    ['build', '--locked', '--offline', '--release', '--lib', '--target', 'wasm32-unknown-unknown'],
+    [
+      'build',
+      '--locked',
+      '--offline',
+      '--release',
+      '--lib',
+      '--target',
+      'wasm32-unknown-unknown',
+      '--config',
+      join(repo, 'app/browser/wasm/host.toml'),
+    ],
     { ...options, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let entropy = 0;

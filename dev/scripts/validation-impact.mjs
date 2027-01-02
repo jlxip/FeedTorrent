@@ -13,6 +13,23 @@ export const validationTooling = new Set([
   'dev/tests/pre-commit.test.mjs',
 ]);
 
+// Playwright test-list entries without the project prefix. Keep every configured
+// browser for each operation and fail collection when a title goes stale.
+export const commitUI = new Set([
+  'first-run.spec.ts › native first entry opens once; explicit routes and deletion persist',
+  'library.spec.ts › Library replaces Transfers, preserves legacy history and opens manual magnets from New posts',
+  'post-reading.spec.ts › native temporary reader verifies the catalog, opens pages, keeps manual downloads and reuses the catalog on Follow',
+  'reader-touch.spec.ts › reader info, nested pages and file actions work with touch',
+  'browser-authorization.spec.ts › Web Open, pending approval, Download once and Follow reuse verified metadata',
+  'native.spec.ts › native torrent, exact files, reverse seeding, reload and multi-tab control',
+  'webtorrent.spec.ts › native-generated published catalog downloads by magnet over WebRTC',
+  'native.spec.ts › Settings autosave, invalid edits, ordered writes, retry and close',
+  'creation.spec.ts › direct keyless editor, retained mode fields, native picker, durable imports and conventional torrent',
+  'publishing.spec.ts › own publishing editor, durable drafts, safe Markdown, keys and 320px',
+  'publication-live.spec.ts › real Publish acceptance opens the same page and confirmed DHT publication updates both tabs',
+  'keys.spec.ts › Manage keys exports both ZIP archives and imports the encrypted identity with its password',
+]);
+
 const domains = [
   {
     paths:
@@ -72,7 +89,6 @@ export function impact(paths, { all = false, dirtySubmodules = false, nativeCata
     } else if (/^app\/ui\/(?:[^/]+\.(?:ts|css|html|js)|vendor\/[^/]+\.(?:css|js))$/.test(path)) {
       add('check-web', 'build', 'browser', 'test-build');
       uiAll = true;
-      if (path === 'app/ui/index.html') native.add('dht-gateway');
       if (path === 'app/ui/post-version.ts') native.add('posts');
     } else {
       const domain = domains.find((entry) => entry.paths.test(path));

@@ -407,19 +407,26 @@ impl LibtorrentBackend {
     /// Like poll_dht, retaining verified evidence on failed mutable reads.
     /// Successful reads carry their value in the event.
     pub fn poll_dht_with_observations(&mut self) -> Vec<DhtCompletion> {
-        self.poll_bridge();
-        self.dht.take_events()
+        self.poll_dht_with_publications().0
+    }
+
+    /// Return confirmed bridge writes with this batch. Standalone DHT clients
+    /// that do not track subscriptions need not maintain a notification queue.
+    pub fn poll_dht_with_publications(&mut self) -> (Vec<DhtCompletion>, Vec<MutableRecord>) {
+        let published = self.poll_bridge();
+        (self.dht.take_events(), published)
     }
 
     /// Service the bridge between actor ticks. Other consumers retain all
     /// their queued completions until the next regular poll_dht.
-    pub fn poll_bridge(&mut self) {
+    pub fn poll_bridge(&mut self) -> Vec<MutableRecord> {
+        let mut published = Vec::new();
         self.start_bridge_operations();
         self.pump_dht();
         let mut events = std::mem::take(&mut self.dht.events);
         events.retain(|reply| {
             let event = &reply.event;
-            let handled = self.finish_bridge_operation(event.id, &event.result);
+            let handled = self.finish_bridge_operation(event.id, &event.result, &mut published);
             if handled {
                 self.dht.bridge_delivered(event.id.0);
             }
@@ -427,6 +434,7 @@ impl LibtorrentBackend {
         });
         self.observe_bridge_reads();
         self.dht.events = events;
+        published
     }
 }
 

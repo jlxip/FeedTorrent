@@ -253,25 +253,8 @@ try {
 
   const profile = join('profiles', 'one');
   const dir = join(cwd, profile);
-  const old = join(dir, 'downloads');
-  const path = join(old, local.id);
-  const legacy = {
-    version: 4,
-    settings: {
-      download_dir: 'user/downloads',
-      peer_port: 0,
-      webtorrent_trackers: [],
-      webtorrent_stun_server: '',
-    },
-    records: [{ id: local.id, path, magnet: false, active: false, seed: true }],
-  };
-  await mkdir(path, { recursive: true });
-  await writeFile(join(path, local.name), local.bytes);
-  await writeFile(join(old, local.id + '.source'), local.data);
-  await writeFile(join(dir, 'transfers.json'), JSON.stringify(legacy));
   const port = createServer();
   await new Promise((ok, fail) => port.once('error', fail).listen(0, '127.0.0.1', ok));
-  const previous = join(dir, 'previous');
   try {
     await assert.rejects(async () => {
       other = await launch(copy, [
@@ -285,26 +268,14 @@ try {
     await new Promise((done) => port.close(done));
   }
   assert.equal((await json(join(dir, 'format.json'))).version, 1);
-  assert.deepEqual(await json(join(previous, 'transfers.json')), legacy);
-  await checkPrivateFile(join(previous, 'transfers.json'));
-  assert((await stat(join(previous, 'movements.json'))).size > 0);
-  const saved = await snapshot(previous);
-  await missing(path);
   app = await launch(copy, ['--data-dir', profile]);
-  assert.equal((await app.api()).transfers.length, 1);
-  const migrated = await transfer(local.id, 'Paused');
-  same(migrated.save_path, join(cwd, 'profiles', 'torrents', local.id));
-  assert.deepEqual(await readFile(join(migrated.save_path, local.name)), local.bytes);
-  assert.deepEqual(await snapshot(previous), saved);
+  same((await json(join(dir, 'transfers.json'))).layout.current, join(cwd, 'profiles', 'torrents'));
   await app.stop();
-  console.log(
-    'PASS port failure after migration, previous generation and single transfer on restart',
-  );
+  console.log('PASS startup recovers after port failure');
   app = await launch(copy, ['--data-dir', profile, '--download-dir', 'explicit']);
   const registry = await json(join(dir, 'transfers.json'));
   same(registry.layout.current, join(cwd, 'explicit'));
   await app.stop();
-  assert.deepEqual(await snapshot(previous), saved);
   const marker = join(dir, 'format.json');
   await writeFile(marker, JSON.stringify({ version: 998 }));
   const before = await snapshot(dir);
@@ -312,7 +283,7 @@ try {
     other = await launch(copy, ['--data-dir', profile]);
   }, /Unsupported storage format 998/);
   assert.deepEqual(await snapshot(dir), before);
-  console.log('PASS CLI overrides, migration, previous generation and future format guard');
+  console.log('PASS CLI overrides and future format guard');
 } finally {
   await cleanup(root, app, other);
 }

@@ -1,5 +1,5 @@
 import WebTorrent from './webtorrent.js';
-import { webTorrentOptions } from './webtorrent-options.js';
+import { webTorrentOptions } from '../../lib/client/webtorrent-options.js';
 export class SourcePreviews {
   constructor(storage, settings, reading) {
     this.reading = reading;

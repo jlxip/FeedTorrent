@@ -3,9 +3,9 @@ import { test, expect, webkit, type Browser, type BrowserContext } from '@playwr
 import { browserSite, storageWorkerURL } from './browser-site.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ServerResponse } from 'node:http';
 import { identity, signedRecord } from './client-fixture.mjs';
-import { checkSignature } from './dht-gateway-fixture.mjs';
+import { checkSignature } from './dht-fixture.mjs';
 import { png } from './image-fixtures.mjs';
 import { createHash } from 'node:crypto';
 import bencode from 'bencode';
@@ -13,17 +13,15 @@ const hash = '42'.repeat(20),
   pointer = signedRecord(hash, 1);
 async function fixture(browser: Browser) {
   let currentPointer = pointer;
+  let exchange = (request: any): any =>
+    request.op === 'read' && request.key === identity.key ? currentPointer : null;
   const { base, root, localOnly, close } = await browserSite({
-    respond(path: string, res: ServerResponse, req: IncomingMessage) {
+    mockBridges: true,
+    respond(path: string, res: ServerResponse) {
       if (path === '/empty') {
         res.setHeader('Content-Type', 'text/html');
         res.end('<!doctype html><title>Authorization fixture</title>');
         return;
-      }
-      if (path.startsWith('/dht/')) {
-        const known = path.endsWith(identity.key) && req.method === 'GET';
-        res.writeHead(known ? 200 : 404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(known ? currentPointer : {}));
       }
     },
   });
@@ -34,11 +32,15 @@ async function fixture(browser: Browser) {
         ? await persistentContext('webkit', join(root, 'profile'), { headless: true })
         : await browser.newContext();
     await localOnly(context);
+    await context.exposeFunction('bridgeExchange', (request) => exchange(request));
     const page = context.pages()[0] ?? (await context.newPage());
     return {
       base,
       context,
       page,
+      bridge(callback: (request: any) => any) {
+        exchange = callback;
+      },
       setPointer(value: any) {
         currentPointer = value;
       },
@@ -174,35 +176,36 @@ test('Web checks the root identity before reusing a downloaded child catalog', a
   }
 });
 
-test('Web automatic DHT can be saved after rejecting a manual gateway', async ({ browser }) => {
+test('Web profiles ignore obsolete access settings and never expose a native bridge', async ({
+  browser,
+}) => {
   const f = await fixture(browser);
   try {
-    const { page, base } = f,
-      dialog = page.locator('#settings-dialog'),
-      mode = page.locator('#browser-dht-mode'),
-      field = page.locator('#browser-gateways');
-    const settings = () =>
-      page.evaluate(
-        async () =>
-          (await (window as any).feedtorrentServices.execute({ kind: 'snapshot' })).settings,
-      );
-    await page.goto(base);
-    await expect(page.locator('#open-button')).toBeEnabled();
-    await page.locator('#settings-open').click();
-    await mode.selectOption('manual');
-    await field.fill(base);
-    await field.blur();
-    await expect.poll(async () => (await settings()).browser_gateways).toEqual([base]);
-    await field.fill('invalid');
-    await field.blur();
-    await expect(page.locator('#settings-error')).toContainText('Use HTTPS DHT gateway URLs');
-    await mode.selectOption('automatic');
-    await expect(field).toBeHidden();
-    await page.keyboard.press('Escape');
-    await expect(dialog).toBeHidden();
-    await expect
-      .poll(settings)
-      .toMatchObject({ browser_dht_mode: 'automatic', browser_gateways: [base] });
+    await f.page.goto(f.base);
+    await expect(f.page.locator('#open-button')).toBeEnabled();
+    const settings = await f.page.evaluate(async () => {
+      const api = (window as any).feedtorrentServices;
+      const prev = (await api.execute({ kind: 'snapshot' })).settings;
+      await api.execute({
+        kind: 'command',
+        command: {
+          type: 'configure',
+          settings: {
+            ...prev,
+            browser_dht_mode: 'manual',
+            browser_gateways: ['https://obsolete.invalid'],
+            dht_gateway: { enabled: true, allow_publish: true },
+          },
+        },
+      });
+      return (await api.execute({ kind: 'snapshot' })).settings;
+    });
+    expect(settings).not.toHaveProperty('browser_gateways');
+    expect(settings).not.toHaveProperty('browser_dht_mode');
+    expect(settings).not.toHaveProperty('dht_gateway');
+    await f.page.locator('#settings-open').click();
+    await expect(f.page.locator('#dht-bridge')).toBeHidden();
+    await expect(f.page.locator('#browser-gateways,#browser-dht-mode')).toHaveCount(0);
   } finally {
     await f.close();
   }
@@ -760,7 +763,7 @@ test('Web keeps temporary child approvals separate for each file of a catalog', 
     await f.close();
   }
 });
-test('Web publication stops on a gateway conflict until the next lookup', async ({ browser }) => {
+test('Web publication stops on a bridge conflict until the next lookup', async ({ browser }) => {
   const f = await fixture(browser);
   try {
     await f.page.goto(f.base + '/empty');
@@ -772,7 +775,6 @@ test('Web publication stops on a gateway conflict until the next lookup', async 
       const record = publicRecord(known);
       const magnet = 'magnet:?xs=urn:btpk:' + known.key + '&s=' + known.salt;
       const { id } = await app.storage.wasm({ op: 'identity', key: known.key, salt: known.salt });
-      network.settings = () => ({ browser_dht_mode: 'manual', browser_gateways: ['/a', '/b'] });
       // A standalone network record has no author catalogs in this fixture.
       verification.checkSend = async () => ({ catalogs: [], legacy_replay: false });
       const results = [];
@@ -780,13 +782,21 @@ test('Web publication stops on a gateway conflict until the next lookup', async 
         for (const conflict of ['GET', 'PUT', 'unavailable']) {
           delete verification.entries()[id];
           const sent: string[] = [];
-          network.request = async (url: string, init: RequestInit) => {
-            const first = url.startsWith('/a/');
-            if (init.method !== 'PUT') return { status: first && conflict === 'GET' ? 409 : 404 };
-            sent.push(first ? 'a' : 'b');
-            if (first) return { status: conflict === 'PUT' ? 409 : 503 };
-            return { ok: true, body: { target: id, acknowledged_nodes: 1 } };
-          };
+          network.discovery.peers = () =>
+            ['a', 'b'].map((idPeer) => ({
+              id: idPeer,
+              read: async () => {
+                if (idPeer === 'a' && conflict === 'GET')
+                  throw Object.assign(Error('Conflict'), { conflict: true });
+                return null;
+              },
+              put: async () => {
+                sent.push(idPeer);
+                if (idPeer === 'a')
+                  throw Object.assign(Error('Rejected'), { conflict: conflict === 'PUT' });
+                return { target: id, acknowledged_nodes: 1 };
+              },
+            }));
           try {
             const latest = await verification.freshLookup(id, record, magnet);
             await verification.publish(id, record, magnet, '1', latest);
@@ -810,7 +820,7 @@ test('Web publication stops on a gateway conflict until the next lookup', async 
   }
 });
 
-test('Web retains signed renewal observations across gateway conflicts and interrupted reads', async ({
+test('Web retains signed renewal observations across bridge conflicts and interrupted reads', async ({
   browser,
 }) => {
   const f = await fixture(browser);
@@ -827,7 +837,6 @@ test('Web retains signed renewal observations across gateway conflicts and inter
         following.perform = async (action: any) => {
           actions.push(action);
         };
-        network.settings = () => ({ browser_dht_mode: 'manual', browser_gateways: ['/a', '/b'] });
         const result = [];
         try {
           for (const { prior, update, fork, scenario } of cases) {
@@ -837,22 +846,23 @@ test('Web retains signed renewal observations across gateway conflicts and inter
               record: scenario === 'reader fork' ? undefined : publicRecord(prior),
               config: { name: 'Reader', mode: 'current_catalog', automatic_limit: 1 },
             });
-            network.request = async (url: string) =>
-              url.startsWith(scenario === 'conflict first' ? '/a/' : '/b/')
-                ? { status: 409 }
-                : { ok: true, body: update };
-            if (scenario.startsWith('higher')) {
-              network.request = async (url: string) => ({
-                ok: true,
-                body: url.startsWith('/a/') === (scenario === 'higher A') ? update : fork,
-              });
-            }
+            network.discovery.peers = () =>
+              ['a', 'b'].map((id) => ({
+                id,
+                read: async () => {
+                  if (scenario.startsWith('higher'))
+                    return publicRecord((id === 'a') === (scenario === 'higher A') ? update : fork);
+                  if ((id === 'a') === (scenario === 'conflict first'))
+                    throw Object.assign(Error('Conflict'), { conflict: true });
+                  return publicRecord(update);
+                },
+              }));
             if (
               scenario === 'interrupted' ||
               scenario === 'reader fork' ||
               scenario === 'superseded fork'
             ) {
-              network.httpProviders = () => [
+              network.discovery.peers = () => [
                 {
                   id: 'bridge',
                   async read(_key: any, { onRecord }: any) {
@@ -920,7 +930,7 @@ test('Web retains signed renewal observations across gateway conflicts and inter
 });
 
 for (const source of [
-  'http',
+  'two providers',
   'reversed',
   'bridge',
   'superseded',
@@ -967,17 +977,13 @@ for (const source of [
             const perform = following.perform.bind(following);
             following.perform = async (action: any) => actions.push(action);
             app.verification.tick = () => {};
-            network.settings = () => ({
-              browser_dht_mode: 'manual',
-              browser_gateways: ['/a', '/b'],
-            });
             const provider = (id: string, v: any) => ({
               id,
               async read() {
                 return v;
               },
             });
-            network.httpProviders = () => [provider('empty', null)];
+            network.discovery.peers = () => [provider('empty', null)];
             network.put = async (_r: any, _m: any, options: any) => {
               await options.beforeSend?.('empty');
               return { target: id, acknowledged_nodes: 1 };
@@ -1000,7 +1006,7 @@ for (const source of [
             let disputedObservations = 0;
             if (source === 'separate') {
               if (!get) throw Error('Missing initial lookup');
-              network.httpProviders = () => [provider('first', left)];
+              network.discovery.peers = () => [provider('first', left)];
               actions.length = 0;
               await perform(get);
               await app.reconcile();
@@ -1015,7 +1021,7 @@ for (const source of [
                 return call(request);
               };
             }
-            network.httpProviders = () =>
+            network.discovery.peers = () =>
               source === 'bridge' || source === 'superseded'
                 ? [
                     {
@@ -1137,16 +1143,14 @@ test('Web checks a followed record for conflict and rechecks its subscription be
         following.perform = async (action: any) => {
           work.push(action);
         };
-        const primary = location.origin,
-          secondary = 'http://127.0.0.1:38791';
-        const configure = (gateways: string[]) =>
+        const primary = 'wss://first.invalid',
+          secondary = 'wss://second.invalid';
+        const configure = (trackers: string[]) =>
           app.command({
             type: 'configure',
             settings: {
               ...app.domain.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: gateways,
-              webtorrent_trackers: [],
+              webtorrent_trackers: trackers,
               webtorrent_stun_server: '',
             },
           });
@@ -1167,37 +1171,47 @@ test('Web checks a followed record for conflict and rechecks its subscription be
             await app.command({ type: 'delete_post', post_kind: 'followed', id, revision });
           };
           const sends: string[] = [];
-          network.request = async (url: string, init: RequestInit) => {
-            const index = url.startsWith(primary + '/') ? 0 : 1;
-            if (init.method !== 'PUT') {
-              if (scenario === 'removed before GET') {
-                sends.push('unexpected GET');
-                return { status: 404 };
-              }
-              if (scenario === 'reset') {
-                if (index) network.reset();
-                return { status: index ? 503 : 409 };
-              }
-              if (scenario === 'offline') throw Error('Temporary lookup failure');
-              if (scenario === 'missing') return { status: 404 };
-              if (!index && scenario === 'GET conflict') return { status: 409 };
-              if (index && scenario === 'conflict') return { ok: true, body: fork };
-              if (index && scenario === 'newer') return { ok: true, body: newer };
-              if (index && scenario === 'unsupported') return { ok: true, body: unsupported };
-              if (index && scenario === 'invalid signature')
-                return { ok: true, body: { ...unsupported, sequence: '10' } };
-              return { ok: true, body: known };
-            }
-            sends.push(index + ':' + JSON.parse(String(init.body)).sequence);
-            if (scenario === 'oversized acknowledgement')
-              return { ok: true, body: { target: id, acknowledged_nodes: 0x100000001 } };
-            if (!index && scenario === 'PUT conflict') return { status: 409 };
-            if (!index && (scenario === 'fallback' || scenario === 'remove before fallback')) {
-              if (scenario === 'remove before fallback') await remove();
-              return { status: 503 };
-            }
-            return { ok: true, body: { target: id, acknowledged_nodes: 1 } };
+          const conflict = () => {
+            throw Object.assign(Error('Conflict'), { conflict: true });
           };
+          network.discovery.peers = () =>
+            app.domain.settings.webtorrent_trackers.map((peer: string) => {
+              const index = peer.startsWith(primary) ? 0 : 1;
+              return {
+                id: peer,
+                async read() {
+                  if (scenario === 'removed before GET') sends.push('unexpected GET');
+                  if (scenario === 'reset') {
+                    if (index) network.reset();
+                    else conflict();
+                    throw Error('Network changed');
+                  }
+                  if (scenario === 'offline') throw Error('Temporary lookup failure');
+                  if (scenario === 'missing') return null;
+                  if (!index && scenario === 'GET conflict') conflict();
+                  if (index && scenario === 'conflict') return publicRecord(fork);
+                  if (index && scenario === 'newer') return publicRecord(newer);
+                  if (index && scenario === 'unsupported') return publicRecord(unsupported);
+                  if (index && scenario === 'invalid signature')
+                    return publicRecord({ ...unsupported, sequence: '10' });
+                  return publicRecord(known);
+                },
+                async put(record: any) {
+                  sends.push(index + ':' + record.sequence);
+                  if (scenario === 'oversized acknowledgement')
+                    return { target: id, acknowledged_nodes: 0x100000001 };
+                  if (!index && scenario === 'PUT conflict') conflict();
+                  if (
+                    !index &&
+                    (scenario === 'fallback' || scenario === 'remove before fallback')
+                  ) {
+                    if (scenario === 'remove before fallback') await remove();
+                    throw Error('Unavailable');
+                  }
+                  return { target: id, acknowledged_nodes: 1 };
+                },
+              };
+            });
           const lookup = work.find((a) => a.post === id && a.renewal);
           if (!lookup) throw Error('Expected renewal lookup');
           if (scenario === 'removed before GET') {
@@ -1220,7 +1234,7 @@ test('Web checks a followed record for conflict and rechecks its subscription be
               send = network.put;
             let pending: Promise<void> | undefined;
             network.put = async (_record: unknown, _magnet: string, options: any) => {
-              await options.beforeSend?.('gateway');
+              await options.beforeSend?.('bridge');
               sends.push('unexpected PUT');
               return { target: id, acknowledged_nodes: 1 };
             };
@@ -1356,8 +1370,6 @@ test('Web Open, pending approval, Download once and Follow reuse verified metada
             type: 'configure',
             settings: {
               ...app.domain.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: [base],
               webtorrent_trackers: [],
               webtorrent_stun_server: '',
             },
@@ -1667,7 +1679,7 @@ test('Web automatic updates waiting after reload leave slots for ready catalogs'
   }
 });
 
-test('Web recovery keeps the backup available on gateway reports but forwards signed updates', async ({
+test('Web recovery keeps the backup available on bridge reports but forwards signed updates', async ({
   browser,
 }) => {
   const f = await fixture(browser);
@@ -1677,9 +1689,9 @@ test('Web recovery keeps the backup available on gateway reports but forwards si
       async ({ unsupported, other, lower, otherLower }) => {
         const { BrowserApp } = await import('./browser/runtime.js' as string);
         const app = await new BrowserApp().start({ deferBackground: true });
+        const { publicRecord } = await import('./browser/network.js' as string);
         const { network, restorations } = app;
         const magnet = 'magnet:?xs=urn:btpk:' + unsupported.key + '&s=' + unsupported.salt;
-        network.settings = () => ({ browser_dht_mode: 'manual', browser_gateways: ['/a', '/b'] });
         const actions: (string | null)[] = [];
         app.verification.observeFork = async (id: string, pair: any[]) => {
           if (
@@ -1698,11 +1710,17 @@ test('Web recovery keeps the backup available on gateway reports but forwards si
           actions.push(record?.sequence ?? null);
         try {
           for (const second of [null, unsupported, other]) {
-            network.request = async (url: string) => {
-              if (url.startsWith('/a/'))
-                return second === other ? { ok: true, body: unsupported } : { status: 409 };
-              return second ? { ok: true, body: second } : { status: 404 };
-            };
+            network.discovery.peers = () =>
+              ['a', 'b'].map((id) => ({
+                id,
+                async read() {
+                  if (id === 'a') {
+                    if (second === other) return publicRecord(unsupported);
+                    throw Object.assign(Error('Conflict'), { conflict: true });
+                  }
+                  return second ? publicRecord(second) : null;
+                },
+              }));
             try {
               await restorations.begin({ id: 'restoring', magnet });
             } catch (error: any) {
@@ -1710,7 +1728,6 @@ test('Web recovery keeps the backup available on gateway reports but forwards si
               actions.push('conflict');
             }
           }
-          const { publicRecord } = await import('./browser/network.js' as string);
           // A bridge can disconnect after a signed frame. An empty reply
           // from a second provider must not erase the observation.
           for (const [frame, empty] of [
@@ -1718,7 +1735,7 @@ test('Web recovery keeps the backup available on gateway reports but forwards si
             [unsupported, true],
             [{ ...other, signature: '00'.repeat(64) }, false],
           ] as const) {
-            network.httpProviders = () => [
+            network.discovery.peers = () => [
               {
                 id: 'bridge',
                 async read(_: unknown, { onRecord }: any) {
@@ -1732,7 +1749,7 @@ test('Web recovery keeps the backup available on gateway reports but forwards si
           }
           // A higher signed value may have no usable catalog. Both
           // halves of a lower fork still matter to a pending download.
-          network.httpProviders = () => [
+          network.discovery.peers = () => [
             {
               id: 'bridge',
               async read(_: unknown, { onRecord }: any) {
@@ -3569,9 +3586,7 @@ test('Web approval commits and selects once, deletion never checks the discarded
   }
 });
 
-test('Web Settings saves an edited value once and ignores omitted empty gateways', async ({
-  browser,
-}) => {
+test('Web Settings saves an edited value once', async ({ browser }) => {
   const f = await fixture(browser);
   try {
     const { page, base } = f;
@@ -4045,8 +4060,6 @@ test('Web signed post waits for metadata without requesting approval, including 
             type: 'configure',
             settings: {
               ...s.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: [base],
               webtorrent_trackers: [base.replace('http:', 'ws:') + '/unavailable'],
               webtorrent_stun_server: '',
             },
@@ -5104,8 +5117,6 @@ test('Web invalid post metadata reports Error without releasing its payload', as
             type: 'configure',
             settings: {
               ...app.domain.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: [base],
               webtorrent_trackers: [],
               webtorrent_stun_server: '',
             },
@@ -6424,8 +6435,6 @@ async function openPublisher(f: Awaited<ReturnType<typeof fixture>>, password: s
     type: 'configure',
     settings: {
       ...snapshot.settings,
-      browser_dht_mode: 'manual',
-      browser_gateways: [f.base],
       webtorrent_trackers: [],
     },
   });
@@ -6571,7 +6580,7 @@ test('Web sends a newly signed post without saving the same publication twice', 
         app.network.lookup = async () => null;
         app.network.put = async () => {
           puts++;
-          return { acknowledged_nodes: 1, trustedByConfiguration: true };
+          return { acknowledged_nodes: 1 };
         };
         try {
           await app.publishing({ action: 'publish', id, revision, password });
@@ -6590,7 +6599,7 @@ test('Web sends a newly signed post without saving the same publication twice', 
   }
 });
 
-test('Web cancels a held gateway lookup and lets the same post publish again', async ({
+test('Web cancels a held bridge lookup and lets the same post publish again', async ({
   browser,
 }) => {
   const f = await fixture(browser);
@@ -6606,14 +6615,17 @@ test('Web cancels a held gateway lookup and lets the same post publish again', a
     const start = async () =>
       publish({ action: 'publish', id, password, revision: (await post()).revision });
     let reads = 0;
-    await f.page.route('**/dht/mutable/**', async (route) => {
-      if (route.request().method() === 'PUT')
-        await route.fulfill({ json: { target: id, acknowledged_nodes: 1 } });
-      else if (++reads > 1) await route.fulfill({ status: 404, body: 'Missing' });
-      // Leave the first lookup unanswered. Only cancellation can release that publication.
+    let accepted;
+    f.bridge(({ op, id: peer, ...record }) => {
+      if (op === 'put') {
+        accepted = record;
+        return { target: id, acknowledged_nodes: 1 };
+      }
+      if (++reads === 1) return new Promise(() => {});
+      return accepted ?? null;
     });
     await start();
-    await expect.poll(() => reads).toBe(1);
+    await expect.poll(() => reads).toBe(2);
     await publish({ action: 'cancel_publication', id, operation: (await post()).operation });
     expect((await post()).state).toBe('Canceled');
     await start();
@@ -6835,7 +6847,7 @@ test('Web retains a first profile conflict across a restart after a failed resul
       next.network.lookup = async () => null;
       next.network.put = async () => {
         puts++;
-        return { acknowledged_nodes: 1, trustedByConfiguration: true };
+        return { acknowledged_nodes: 1 };
       };
       await next.pumpPublications();
       await Promise.all([...next.jobs.values()].map((job: any) => job.promise));
@@ -6906,7 +6918,7 @@ async function publishFirstEdition(
       if (verify) app.verification.tick = () => {};
       app.network.put = async (_record: unknown, _magnet: string, options: any) => {
         if (verify) await options.beforeSend('first');
-        return { acknowledged_nodes: 1, trustedByConfiguration: !verify };
+        return { acknowledged_nodes: 1 };
       };
       await app.publishing({ action: 'publish', id, revision, password });
     },
@@ -6995,8 +7007,7 @@ for (const stage of [
                 return receipt;
               },
             });
-          app.network.manual = () => true;
-          app.network.httpProviders = () => providers;
+          app.network.discovery.peers = () => providers;
           const pump = app.pumpPublications.bind(app);
           const pending: Promise<void>[] = [];
           app.pumpPublications = () => {
@@ -7117,7 +7128,6 @@ test('Web verification only confirms a lost receipt from a completed matching lo
         sending: { record, magnet, writers: ['first', 'second'], sentAt: Date.now() - 60000 },
       };
       app.network.lookup = Object.getPrototypeOf(app.network).lookup;
-      app.network.manual = () => true;
       app.verification.requiresVerification = () => true;
       let puts = 0;
       app.network.put = async () => {
@@ -7125,7 +7135,7 @@ test('Web verification only confirms a lost receipt from a completed matching lo
         throw Error('Unexpected PUT');
       };
       const attempt = async (complete: boolean) => {
-        app.network.httpProviders = () => [
+        app.network.discovery.peers = () => [
           {
             id: 'first',
             async read(_: unknown, { onRecord }: any) {
@@ -7295,8 +7305,7 @@ for (const step of ['lookup', 'admission', 'retry'] as const) {
             if (!query) throw Error('Missing local renewal');
             let checked = false,
               sent = 0;
-            network.manual = () => true;
-            network.httpProviders = () => [
+            network.discovery.peers = () => [
               {
                 id: 'one',
                 async read() {
@@ -7356,7 +7365,7 @@ for (const step of ['lookup', 'admission', 'retry'] as const) {
               app.currentRenewal = async (a: any) => {
                 // Let the author's verified reply overtake the Worker's answer.
                 const current = await check(a);
-                network.httpProviders = () => [
+                network.discovery.peers = () => [
                   {
                     id: 'other',
                     async read() {
@@ -7551,8 +7560,7 @@ for (const source of [
             } else if (source === 'bridge') {
               // One source reports no result. The other drops after a signed frame.
               app.network.lookup = Object.getPrototypeOf(app.network).lookup;
-              app.network.manual = () => true;
-              app.network.httpProviders = () => [
+              app.network.discovery.peers = () => [
                 {
                   id: 'bridge',
                   async read(_: unknown, { onRecord }: any) {
@@ -7567,9 +7575,8 @@ for (const source of [
               // is still pending when the next publication takes over.
               const arrived = Promise.withResolvers<void>();
               let reading = false;
-              app.network.manual = () => true;
               app.network.lookup = Object.getPrototypeOf(app.network).lookup;
-              app.network.httpProviders = () => [
+              app.network.discovery.peers = () => [
                 {
                   id: 'reader',
                   async read(_: unknown, { signal, onRecord }: any) {
@@ -7733,37 +7740,42 @@ test('Web retains the observed revision and its acknowledgement across a restart
   await checkObservedRevision(browser, 'ack', true);
 });
 
-test('Web checks the new gateway before sending a signature prepared on another network', async ({
+test('Web checks the new bridge before sending a signature prepared on another network', async ({
   browser,
 }) => {
   const f = await fixture(browser);
-  const password = 'Changing gateway';
+  const password = 'Changing bridge';
   try {
     const first = await prepareFirstEdition(f, password, true);
     const result = await f.page.evaluate(
       async ({ id, revision, password }) => {
         const app = (window as any).testApp;
-        const a = location.origin,
-          b = 'http://127.0.0.1:38791';
-        const configure = (gateway: string) =>
+        const a = 'wss://first.invalid',
+          b = 'wss://second.invalid';
+        const configure = (tracker: string) =>
           app.command({
             type: 'configure',
-            settings: {
-              ...app.domain.settings,
-              browser_dht_mode: 'manual',
-              browser_gateways: [gateway],
-            },
+            settings: { ...app.domain.settings, webtorrent_trackers: [tracker] },
           });
         await configure(a);
         const requests: string[] = [];
         const wasm = app.storage.wasm.bind(app.storage);
         let change = false;
-        app.network.request = async (url: string, init: RequestInit) => {
-          const put = init.method === 'PUT';
-          requests.push((url.startsWith(a + '/') ? 'a' : 'b') + (put ? ' PUT' : ' GET'));
-          return put
-            ? { ok: true, status: 200, body: { target: id, acknowledged_nodes: 1 } }
-            : { status: 404 };
+        app.network.discovery.peers = () => {
+          const peer = app.domain.settings.webtorrent_trackers[0].startsWith(a) ? 'a' : 'b';
+          return [
+            {
+              id: peer,
+              async read() {
+                requests.push(peer + ' GET');
+                return null;
+              },
+              async put() {
+                requests.push(peer + ' PUT');
+                return { target: id, acknowledged_nodes: 1 };
+              },
+            },
+          ];
         };
         app.storage.wasm = async (q: any) => {
           const answer = await wasm(q);
@@ -7873,8 +7885,7 @@ for (const step of [
           const closed = new Promise<void>((resolve) => (closing = resolve));
           if (step === 'pending source') {
             delete app.network.lookup;
-            app.network.manual = () => true;
-            app.network.httpProviders = () => [
+            app.network.discovery.peers = () => [
               { id: 'complete', read: async () => newer },
               {
                 id: 'pending',
@@ -7906,7 +7917,7 @@ for (const step of [
           app.network.put = async () => {
             if (step !== 'late receipt') throw Error('Unexpected publication');
             closing(app.close());
-            return { acknowledged_nodes: 1, trustedByConfiguration: true };
+            return { acknowledged_nodes: 1 };
           };
           await app.publishing({ action: 'publish', id, revision: saved.revision, password });
           await closed;
@@ -7918,7 +7929,7 @@ for (const step of [
             reopened.network.lookup = async () => null;
             reopened.network.put = async (record: any) => {
               sent.push(record.sequence);
-              return { acknowledged_nodes: 1, trustedByConfiguration: true };
+              return { acknowledged_nodes: 1 };
             };
             await reopened.pumpPublications();
             await Promise.all([...reopened.jobs.values()].map((job: any) => job.promise));
@@ -8043,7 +8054,7 @@ async function checkObservedRevision(
           scenario !== 'ack' && ++reads === (scenario === 'late' ? 3 : 2) ? newer : null;
         app.network.put = async () => {
           app.observation.puts++;
-          if (scenario === 'ack') return { acknowledged_nodes: 1, trustedByConfiguration: true };
+          if (scenario === 'ack') return { acknowledged_nodes: 1 };
           throw Error('Unexpected publication');
         };
         await app.publishing({ action: 'publish', id, revision: saved.revision, password });
@@ -8075,9 +8086,13 @@ async function checkObservedRevision(
     if (scenario === 'ack') {
       expect(observation.puts).toBe(1);
       expect(current.published_sequence).toBe('1');
-      expect(await f.page.evaluate(() => (window as any).testApp.data.publication_checks)).toEqual(
-        {},
+      const checks = await f.page.evaluate(() =>
+        Object.values((window as any).testApp.data.publication_checks),
       );
+      expect(checks).toHaveLength(1);
+      expect(checks[0].current.acceptedAt).toBeGreaterThan(0);
+      expect(String(checks[0].current.record.sequence)).toBe('1');
+      expect(checks[0].current.verified).toBeFalsy();
       return;
     }
     expect(observation.puts).toBe(0);
@@ -8136,36 +8151,28 @@ test('Web My profile publishes without a salt and recovers the signed pointer af
     let outage = true,
       pointer: any = null,
       puts = 0;
-    await f.page.route(
-      (url) => url.pathname === '/dht/mutable/' + key,
-      async (route: any) => {
-        expect(new URL(route.request().url()).searchParams.get('salt')).toBe('');
-        if (route.request().method() === 'PUT') {
-          const record = route.request().postDataJSON();
-          const bytes = Buffer.from(
-            bencode.encode({
-              seq: Number(record.sequence),
-              v: bencode.decode(Buffer.from(record.value, 'hex')),
-            }),
-          ).subarray(1, -1);
-          expect(
-            checkSignature(Buffer.from(record.signature, 'hex'), bytes, Buffer.from(key, 'hex')),
-          ).toBe(true);
-          puts++;
-          pointer = { key, salt: '', ...record };
-          await route.fulfill({ json: { target: id, acknowledged_nodes: 1 } });
-        } else if (outage) {
-          await route.fulfill({ status: 503, body: 'Unavailable' });
-        } else if (pointer) {
-          await route.fulfill({ json: pointer });
-        } else {
-          await route.fulfill({ status: 404, body: 'Missing' });
-        }
-      },
-    );
+    f.bridge(({ op, id: peer, ...record }) => {
+      expect(record.key).toBe(key);
+      expect(record.salt).toBe('');
+      if (op === 'put') {
+        const bytes = Buffer.from(
+          bencode.encode({
+            seq: Number(record.sequence),
+            v: bencode.decode(Buffer.from(record.value, 'hex')),
+          }),
+        ).subarray(1, -1);
+        expect(
+          checkSignature(Buffer.from(record.signature, 'hex'), bytes, Buffer.from(key, 'hex')),
+        ).toBe(true);
+        puts++;
+        pointer = record;
+        return { target: id, acknowledged_nodes: 1 };
+      }
+      return outage ? { error: 'Bridge unavailable' } : pointer;
+    });
     const control = f.page.getByRole('button', { name: 'My profile', exact: true });
     await control.click();
-    await expect(f.page.locator('#my-profile-error')).toContainText('503');
+    await expect(f.page.locator('#my-profile-error')).toContainText('Bridge unavailable');
     await expect(f.page.locator('#my-profile-create')).toBeHidden();
     outage = false;
     await f.page.locator('#my-profile-retry').click();
@@ -8220,8 +8227,6 @@ test('Web syncs a verified catalog after a busy tick without waiting for the nex
           type: 'configure',
           settings: {
             ...app.domain.settings,
-            browser_dht_mode: 'manual',
-            browser_gateways: [base],
             webtorrent_trackers: [],
             webtorrent_stun_server: '',
           },
@@ -9097,7 +9102,7 @@ for (const published of [false, true])
           const start = async () => {
             const app = await new BrowserApp().start({ deferBackground: true });
             app.network.lookup = async () => null;
-            app.network.put = async () => ({ acknowledged_nodes: 1, trustedByConfiguration: true });
+            app.network.put = async () => ({ acknowledged_nodes: 1 });
             return app;
           };
           let app = await start();
@@ -9529,7 +9534,7 @@ for (const step of ['close', 'network', 'replaced'] as const) {
           const sent: string[] = [];
           app.network.put = async (r: any) => {
             sent.push(r.sequence);
-            return { acknowledged_nodes: 1, trustedByConfiguration: true };
+            return { acknowledged_nodes: 1 };
           };
           if (step === 'replaced') {
             const { draft, revision } = await app.publishing({ action: 'get_post', id });
@@ -9621,12 +9626,11 @@ for (const step of ['close', 'network'] as const) {
               earlier = await sign('2', '86'.repeat(20));
             let closing: Promise<void> | undefined,
               hit = false;
-            app.network.manual = () => true;
-            app.network.httpProviders = () => [{ id: 'alternate', read: async () => newer }];
+            app.network.discovery.peers = () => [{ id: 'alternate', read: async () => newer }];
             const sent: string[] = [];
             app.network.put = async (r: any) => {
               sent.push(r.sequence);
-              return { acknowledged_nodes: 1, trustedByConfiguration: true };
+              return { acknowledged_nodes: 1 };
             };
             if (step === 'replaced') {
               const { draft, revision } = await app.publishing({ action: 'get_post', id });
@@ -9717,12 +9721,11 @@ for (const step of ['close', 'network'] as const) {
             earlier = await sign('2', '86'.repeat(20));
           let closing: Promise<void> | undefined,
             hit = false;
-          app.network.manual = () => true;
-          app.network.httpProviders = () => [{ id: 'alternate', read: async () => newer }];
+          app.network.discovery.peers = () => [{ id: 'alternate', read: async () => newer }];
           const sent: string[] = [];
           app.network.put = async (r: any) => {
             sent.push(r.sequence);
-            return { acknowledged_nodes: 1, trustedByConfiguration: true };
+            return { acknowledged_nodes: 1 };
           };
           const actions: any[] = [];
           const perform = app.following.perform.bind(app.following);

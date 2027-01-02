@@ -1,9 +1,21 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, copyFile, writeFile, readFile, realpath, rm } from 'node:fs/promises';
+import {
+  mkdtemp,
+  mkdir,
+  copyFile,
+  writeFile,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+
+const libtorrent = '87b77c039e98200e0e7625ddc5bdc55b44c7f2c1';
+const gitFixture = `#!/bin/sh\nif [ "$3" = rev-parse ]; then echo ${libtorrent}; fi\n`;
 
 async function fixture(run) {
   const root = await mkdtemp(join(tmpdir(), 'feedtorrent-test-deps-'));
@@ -69,11 +81,7 @@ test('a restored native stamp cannot mask a relocated CMake source', async () =>
     await writeFile(cache, 'CMAKE_HOME_DIRECTORY:INTERNAL=/other/checkout\n');
     await writeFile(stale, 'old');
     await writeFile(ready, 'old');
-    await writeFile(
-      join(root, 'bin/git'),
-      '#!/bin/sh\nif [ "$3" = rev-parse ]; then echo 6da363d2994f17c0b3c0450d124cf73a31a73847; fi\n',
-      { mode: 0o755 },
-    );
+    await writeFile(join(root, 'bin/git'), gitFixture, { mode: 0o755 });
     await writeFile(
       join(root, 'bin/cmake'),
       `#!/bin/sh
@@ -109,8 +117,15 @@ esac
     await assert.rejects(readFile(stale), { code: 'ENOENT' });
     const rebuilt = run('--ensure', '0');
     assert.equal(rebuilt.status, 0, rebuilt.stderr);
-    assert.equal(await readFile(ready, 'utf8'), '');
+    assert.equal(await readFile(ready, 'utf8'), libtorrent + '\n');
     assert.equal(run('--ensure', '1').status, 0);
+    // Same checkout and TLS prefix, but an SDK built from an earlier pin.
+    await writeFile(stale, 'old');
+    await writeFile(ready, 'previous revision\n');
+    const upgraded = run('--ensure', '0');
+    assert.equal(upgraded.status, 0, upgraded.stderr);
+    await assert.rejects(readFile(stale), { code: 'ENOENT' });
+    assert.equal(await readFile(ready, 'utf8'), libtorrent + '\n');
   });
 });
 for (const host of ['Linux', 'Darwin', 'OpenBSD', 'MINGW64_NT']) {
@@ -144,11 +159,7 @@ for (const host of ['Linux', 'Darwin', 'OpenBSD', 'MINGW64_NT']) {
       });
       await writeFile(join(root, 'bin/cc'), '#!/bin/sh\ncat >/dev/null\n', { mode: 0o755 });
       await writeFile(join(root, 'bin/brew'), '#!/bin/sh\nexit 77\n', { mode: 0o755 });
-      await writeFile(
-        join(root, 'bin/git'),
-        '#!/bin/sh\nif [ "$3" = rev-parse ]; then echo 6da363d2994f17c0b3c0450d124cf73a31a73847; fi\n',
-        { mode: 0o755 },
-      );
+      await writeFile(join(root, 'bin/git'), gitFixture, { mode: 0o755 });
       const log = join(root, 'cmake.jsonl');
       await writeFile(
         join(root, 'bin/cmake'),
@@ -167,8 +178,10 @@ if (args[0] === '-S') {
 `,
         { mode: 0o755 },
       );
-      const run = (prefix) =>
-        spawnSync('sh', ['dev/scripts/native-deps.sh', '--ensure'], {
+      const alias = join(root, 'checkout alias');
+      if (host === 'Darwin') await symlink(root, alias, 'dir');
+      const run = (prefix, cwd = root) =>
+        spawnSync('sh', ['-c', 'cd "$1" && sh dev/scripts/native-deps.sh --ensure', 'sh', cwd], {
           cwd: root,
           env: {
             ...process.env,
@@ -195,7 +208,7 @@ if (args[0] === '-S') {
             .at(-3)
             .includes(`-DOPENSSL_CRYPTO_LIBRARY=${prefix}/${lib}/libcrypto.${extension}`),
         );
-        const reused = run(prefix);
+        const reused = run(prefix, host === 'Darwin' ? alias : root);
         assert.equal(reused.status, 0, reused.stderr);
         assert.equal((await calls()).length, invocations.length);
       }
@@ -207,7 +220,7 @@ if (args[0] === '-S') {
     });
   });
 }
-test('OpenBSD validation selects the verified OpenSSL maintenance package from stable', () => {
+test('OpenBSD validation selects verified OpenSSL, Brotli and Node packages from stable', () => {
   const result = spawnSync(
     'python3',
     [
@@ -220,13 +233,18 @@ print(json.dumps({name:[digest,m['package_base'](name)] for name,digest in m['PA
   );
   assert.equal(result.status, 0, result.stderr);
   const packages = JSON.parse(result.stdout);
-  assert.deepEqual(packages['openssl-3.5.10v0.tgz'], [
-    'fa9a137f17f931a8c9cef575aec0ce4ebd9eaa8123e96ccea3b9af47239bf650',
-    'https://cdn.openbsd.org/pub/OpenBSD/8.0/packages-stable/amd64/',
-  ]);
-  assert(!Object.hasOwn(packages, 'openssl-3.5.9v0.tgz'));
+  const stable = {
+    'openssl-3.5.10v0.tgz': 'fa9a137f17f931a8c9cef575aec0ce4ebd9eaa8123e96ccea3b9af47239bf650',
+    'brotli-1.2.1.tgz': '772b8c777ea62bb9dd227ef2dd6e0b6385eb14d63eabeaf0f06abae246d2d39f',
+    'node-24.24.0v0.tgz': '219af8e1448fda41f2f571b0c512c98b2aebe79bc835261ed0c6a6427467e2ff',
+  };
+  for (const [name, digest] of Object.entries(stable))
+    assert.deepEqual(packages[name], [
+      digest,
+      'https://cdn.openbsd.org/pub/OpenBSD/8.0/packages-stable/amd64/',
+    ]);
   for (const [name, [, base]] of Object.entries(packages))
-    if (!name.startsWith('openssl-'))
+    if (!Object.hasOwn(stable, name))
       assert.equal(base, 'https://cdn.openbsd.org/pub/OpenBSD/8.0/packages/amd64/');
 });
 test('a transient prebuild timeout recovers without repeating successful preparation', async () => {

@@ -3,15 +3,18 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 vendor=lib/backends/libtorrent/vendor/libtorrent
 case "$(uname -s)" in
+  # The macOS shell's builtin pwd -P can keep the caller's casing, unlike CMake.
+  Darwin) root=$(CDPATH= cd -- "$root" && /bin/pwd -P); windows=0 ;;
   MINGW*|MSYS*) root=$(cygpath -am "$root"); windows=1 ;;
   *) windows=0 ;;
 esac
 source="$root/$vendor"
+revision=87b77c039e98200e0e7625ddc5bdc55b44c7f2c1
 build="$root/.tools/libtorrent-build"
 ready="$root/.tools/native/.ready"
 case "${1:-}" in ''|--verify-source|--ensure) ;; *) echo 'Unexpected native-deps argument' >&2; exit 1;; esac
 if [ ! -e "$source/.git" ]; then git -C "$root" submodule update --init "$vendor"; fi
-test "$(git -C "$source" rev-parse HEAD)" = 6da363d2994f17c0b3c0450d124cf73a31a73847 || { echo 'Unexpected libtorrent revision' >&2; exit 1; }
+test "$(git -C "$source" rev-parse HEAD)" = "$revision" || { echo 'Unexpected libtorrent revision' >&2; exit 1; }
 git -C "$source" diff --exit-code HEAD
 if [ ! -e "$source/deps/try_signal/.git" ]; then git -C "$source" submodule update --init deps/try_signal; fi
 rtc="$source/deps/libdatachannel"
@@ -67,7 +70,8 @@ if [ -f "$build/CMakeCache.txt" ]; then
       if [ "$cached" != "$value" ]; then tls_matches=0; fi
     done
   fi
-  if [ "$tls_matches" = 0 ] || ! grep -Fqx "CMAKE_HOME_DIRECTORY:INTERNAL=$source" "$build/CMakeCache.txt"; then
+  if [ "$tls_matches" = 0 ] || ! grep -Fqx "CMAKE_HOME_DIRECTORY:INTERNAL=$source" "$build/CMakeCache.txt" ||
+     { [ -f "$ready" ] && ! grep -Fqx "$revision" "$ready"; }; then
     rm -rf "$build"
   elif [ "${1:-}" = --ensure ] && [ -f "$ready" ]; then
     exit 0
@@ -118,4 +122,4 @@ set -- "$@" "-DCMAKE_PROJECT_libtorrent_INCLUDE=$root/dev/cmake/native.cmake"
 "$@"
 cmake --build "$build" -j "$jobs"
 cmake --install "$build"
-touch "$ready"
+printf '%s\n' "$revision" > "$ready"

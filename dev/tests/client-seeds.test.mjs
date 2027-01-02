@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import bencode from 'bencode';
-import { WindowTorrentPort } from '../../lib/client/port.js';
+import { TorrentPort, WindowTorrentPort } from '../../lib/client/port.js';
 import { metadataInfoHash } from '../../lib/client/protocol.js';
 const metadata = (name) =>
   new Uint8Array(
@@ -324,3 +324,45 @@ test('a retained payload reports seeding failure to its new catalog owner', asyn
   assert.deepEqual(messages.at(-1), { type: 'progress', session: 'publication:2', value });
   await host.close();
 });
+
+for (const first of ['window', 'worker']) {
+  test(
+    'closing the ' + first + ' settles requests and only closes its session once',
+    { timeout: 3000 },
+    async () => {
+      const channel = new MessageChannel(),
+        worker = new TorrentPort(channel.port1);
+      let stopped = 0;
+      const opening = Promise.withResolvers(),
+        pending = Promise.withResolvers();
+      const host = new WindowTorrentPort(channel.port2, () => ({
+        open() {
+          opening.resolve();
+          return pending.promise;
+        },
+        close() {
+          stopped++;
+          pending.resolve();
+        },
+      }));
+      const args = { session: 'torrent:1' };
+      try {
+        await worker.call('create', args);
+        const stalled = assert.rejects(worker.call('open', args), { code: 'CANCELLED' });
+        await opening.promise;
+        if (first === 'window') await Promise.all([host.close(), host.close()]);
+        else worker.close();
+        await stalled;
+        while (!host.closed) await new Promise((r) => setImmediate(r));
+        await host.close();
+        assert.equal(stopped, 1);
+        assert.equal(worker.pending.size, 0);
+        assert.equal(host.requests.size, 0);
+        await assert.rejects(worker.call('open', args), { code: 'TRANSPORT_ERROR' });
+      } finally {
+        worker.close();
+        await host.close();
+      }
+    },
+  );
+}

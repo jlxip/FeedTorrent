@@ -137,10 +137,6 @@ export class PublicationVerification {
     return this.app.data.publication_checks;
   }
 
-  requiresVerification() {
-    return !this.app.network.manual() || this.app.domain.settings.browser_gateways?.length !== 1;
-  }
-
   interrupt(id) {
     const previous = this.running.get(id);
     previous?.abort(Error('Publication changed'));
@@ -306,7 +302,7 @@ export class PublicationVerification {
     const sending = previous ?? { record, magnet, writers: [] };
     entry.sending = sending;
 
-    if (previous?.writers.length && !previous.acceptedAt && this.requiresVerification()) {
+    if (previous?.writers.length && !previous.acceptedAt) {
       // Both PUTs may have reached Mainline even if neither reply arrived.
       // The final preflight already made a new, signature-checked lookup.
       const writers = new Set(sending.writers);
@@ -341,24 +337,21 @@ export class PublicationVerification {
     }
 
     if (recoveryError) throw recoveryError;
-    const { acknowledged_nodes, trustedByConfiguration } = await this.put(
-      id,
-      sending,
-      magnet,
-      operation,
-      { signal, prefer: new Set(sending.writers) },
-    );
+    const { acknowledged_nodes } = await this.put(id, sending, magnet, operation, {
+      signal,
+      prefer: new Set(sending.writers),
+    });
     // Only a matching lookup can supply an independent observation.
-    return { acknowledged_nodes, trustedByConfiguration, sending };
+    return { acknowledged_nodes, sending };
   }
 
   // The completion write failed. Keep the public evidence with the existing
   // verification checkpoint so a later successful save also covers a restart.
   remember(id, operation, { receipt, external, error, transient }) {
     if (receipt) {
-      const { sending, acknowledged_nodes, observed, trustedByConfiguration } = receipt;
+      const { sending, acknowledged_nodes, observed } = receipt;
       if (this.entries()[id]?.sending !== sending) return;
-      sending.receipt = { operation, acknowledged_nodes, observed, trustedByConfiguration };
+      sending.receipt = { operation, acknowledged_nodes, observed };
     } else if (external || (error && !transient)) {
       rememberFailure((this.entries()[id] ??= {}), { operation, error, transient, external });
     } else return;
@@ -440,7 +433,7 @@ export class PublicationVerification {
     const sending = receipt.sending;
     if (!entry || entry.sending !== sending) return;
     // The receipt owns only the two delivery fields. A reader can add
-    // independent evidence even after a trusted receipt removed the entry.
+    // independent evidence while the receipt is being saved.
     const previous = structuredClone({ sending, current: entry.current });
     const rollback = () => {
       const restored = (this.entries()[id] ??= {});
@@ -451,11 +444,6 @@ export class PublicationVerification {
     };
     delete entry.sending;
     delete sending.receipt;
-    if (receipt.trustedByConfiguration) {
-      delete entry.current;
-      if (!entry.fork && !entry.failure) delete this.entries()[id];
-      return rollback;
-    }
     // Older receipts used true for both kinds of conflict. A fresh
     // acceptance may restart verification, but it is not an independent read.
     if (sending.conflict && sending.conflictSource !== 'signed') {

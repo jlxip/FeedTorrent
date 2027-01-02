@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-const METAINFO: &[u8] = include_bytes!("../../../../app/browser/dht-control.torrent");
+const METAINFO: &[u8] = include_bytes!("../../../client/dht-control.torrent");
 const MAX_PENDING: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -37,6 +37,7 @@ impl Bridge {
 
 struct BridgeOperation {
     token: u64,
+    publication: Option<MutableRecord>,
     observed: Option<MutableRecord>,
 }
 
@@ -105,7 +106,8 @@ impl LibtorrentBackend {
             .operations
             .iter()
             .filter_map(|(&id, operation)| {
-                (!self.session.bridge_pending(operation.token)).then_some(id)
+                (operation.publication.is_none() && !self.session.bridge_pending(operation.token))
+                    .then_some(id)
             })
             .collect();
         for id in cancelled {
@@ -119,6 +121,10 @@ impl LibtorrentBackend {
             } else if request.publish && !allow_publish {
                 "forbidden"
             } else if let Some(request) = parse_operation(request) {
+                let publication = match &request {
+                    DhtRequest::PutMutable(record) => Some(record.clone()),
+                    _ => None,
+                };
                 match self.start_dht(request, DhtOptions { timeout: TIMEOUT }) {
                     Ok(id) => {
                         self.bridge.in_flight.insert(id.0);
@@ -126,6 +132,7 @@ impl LibtorrentBackend {
                             id.0,
                             BridgeOperation {
                                 token,
+                                publication,
                                 observed: None,
                             },
                         );
@@ -145,8 +152,12 @@ impl LibtorrentBackend {
         &mut self,
         id: DhtRequestId,
         result: &std::result::Result<DhtOutcome, DhtError>,
+        published: &mut Vec<MutableRecord>,
     ) -> bool {
-        let Some(BridgeOperation { token, .. }) = self.bridge.operations.remove(&id.0) else {
+        let Some(BridgeOperation {
+            token, publication, ..
+        }) = self.bridge.operations.remove(&id.0)
+        else {
             return false;
         };
         match result {
@@ -157,7 +168,12 @@ impl LibtorrentBackend {
             Ok(DhtOutcome::Stored {
                 target,
                 acknowledged_nodes,
-            }) => self.bridge_response(token, "stored", None, Some((target, *acknowledged_nodes))),
+            }) => {
+                if let Some(record) = publication {
+                    published.push(record);
+                }
+                self.bridge_response(token, "stored", None, Some((target, *acknowledged_nodes)))
+            }
             Err(DhtError::Conflict) => self.bridge_response(token, "conflict", None, None),
             Err(DhtError::Timeout) => self.bridge_response(token, "timeout", None, None),
             _ => self.bridge_response(token, "error", None, None),
@@ -221,6 +237,7 @@ mod tests {
                 id,
                 BridgeOperation {
                     token: id,
+                    publication: None,
                     observed: None,
                 },
             );

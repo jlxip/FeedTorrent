@@ -108,7 +108,7 @@ async function fixture({ nested = true, depth, filename } = {}) {
     metadata = [];
   let beforeRead = async () => {};
   const client = await createClient({
-    sources: { gateways: [], trackers: [] },
+    sources: { trackers: [] },
     protocol: { verify: () => true },
     io: {
       async call(op, args, current) {

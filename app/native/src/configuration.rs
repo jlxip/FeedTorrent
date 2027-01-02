@@ -13,7 +13,6 @@ impl std::fmt::Display for Conflict {
             "download_dir" => "The download folder",
             "peer_port" => "The listening port",
             "dht_bridge" => "The DHT bridge",
-            "dht_gateway" => "The gateway address",
             "webtorrent_trackers" => "The tracker list",
             "webtorrent_stun_server" => "The STUN server",
             _ => "Settings",
@@ -107,25 +106,6 @@ pub(super) fn merge(
             before.dht_bridge,
             &mut after.dht_bridge,
             "dht_bridge",
-        )?;
-        let gateway = &current.dht_gateway;
-        edit(
-            &gateway.enabled,
-            before.dht_gateway.enabled,
-            &mut after.dht_gateway.enabled,
-            "dht_gateway",
-        )?;
-        edit(
-            &gateway.listen,
-            before.dht_gateway.listen,
-            &mut after.dht_gateway.listen,
-            "dht_gateway",
-        )?;
-        edit(
-            &gateway.allow_publish,
-            before.dht_gateway.allow_publish,
-            &mut after.dht_gateway.allow_publish,
-            "dht_gateway",
         )
     };
     apply().map_err(|field| Conflict {
@@ -168,20 +148,17 @@ mod tests {
         let mut original = default_store().settings;
         original.dht_bridge = DhtBridge::ReadOnly;
         let mut current = original.clone();
-        current.dht_gateway.enabled = true;
         current.peer_port = 42;
         current.download_dir = "elsewhere".into();
         current.webtorrent_trackers.clear();
         let mut form = original.clone();
         form.peer_port = 42;
         form.dht_bridge = DhtBridge::Disabled;
-        form.dht_gateway.allow_publish = true;
         form.webtorrent_stun_server.clear();
         form.seed_by_default = false;
 
         let merged = merge(&current, original, form, false).unwrap();
         current.dht_bridge = DhtBridge::Disabled;
-        current.dht_gateway.allow_publish = true;
         current.webtorrent_stun_server.clear();
         current.seed_by_default = false;
         assert_eq!(json!(merged), json!(current));
@@ -192,11 +169,11 @@ mod tests {
         let original = default_store().settings;
         let mut current = original.clone();
         current.download_dir = "elsewhere".into();
-        current.dht_gateway.listen = "127.0.0.1:8800".into();
+        current.dht_bridge = DhtBridge::ReadOnly;
         let mut form = original.clone();
         form.seed_by_default = false;
-        form.dht_gateway.listen = "127.0.0.1:8801".into();
-        for (reviewing, field) in [(true, "download_dir"), (false, "dht_gateway")] {
+        form.dht_bridge = DhtBridge::ReadWrite;
+        for (reviewing, field) in [(true, "download_dir"), (false, "dht_bridge")] {
             let conflict = merge(&current, original.clone(), form.clone(), reviewing)
                 .unwrap_err()
                 .downcast::<Conflict>()
@@ -220,7 +197,7 @@ mod tests {
         );
 
         let mut form = before.clone();
-        form.browser_gateways = vec!["https://gateway.test".into()];
+        form.webtorrent_trackers = vec!["https://tracker.test".into()];
         let mut merged = merge(&before, before.clone(), form, false).unwrap();
         assert!(webtorrent::validate(&mut merged).is_err());
     }

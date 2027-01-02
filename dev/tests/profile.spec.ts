@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { cleanup, dhtNetwork, startApp, temporary, wait } from './helpers.mjs';
-import { checkSignature } from './dht-gateway-fixture.mjs';
+import { checkSignature } from './dht-fixture.mjs';
 import { keysWithoutPosts } from './ownership-fixture.mjs';
 
 test('native profile under a fixed key supports publication, recovery and local deletion', async ({

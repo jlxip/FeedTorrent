@@ -112,7 +112,7 @@ export class Restorations {
       // A disconnect cannot undo a verified update. With no observation
       // the backup remains usable unless the lookup found a fork.
       record = error.external ?? null;
-      if (error.conflict && !record) throw error;
+      if (error.fork && !record) throw error;
     }
     if (record && !observed)
       await app.verification.preserve(job.id, null, { external: record, transient: true });

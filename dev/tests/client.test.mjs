@@ -276,7 +276,7 @@ test('independent range handles preserve cancellation, exact bounds and other re
   };
   const client = await createClient({
     io,
-    sources: { gateways: [], trackers: [] },
+    sources: { trackers: [] },
     protocol: {
       verify: verifier,
       call() {
@@ -455,7 +455,7 @@ test('catalog child checksums use authenticated item descriptors and preserve ne
     };
   const client = await createClient({
     io,
-    sources: { gateways: [], trackers: [] },
+    sources: { trackers: [] },
     protocol: {
       verify: verifier,
       call() {
@@ -526,7 +526,7 @@ test('concurrent catalog readers share metadata, cancel independently and charge
   };
   const client = await createClient({
     io,
-    sources: { gateways: [], trackers: [] },
+    sources: { trackers: [] },
     protocol: { verify: verifier },
   });
   try {
@@ -594,7 +594,7 @@ test('the last canceled catalog reader stops transport and an immediate retry st
   };
   const client = await createClient({
     io,
-    sources: { gateways: [], trackers: [] },
+    sources: { trackers: [] },
     protocol: { verify: verifier },
   });
   try {
@@ -692,7 +692,7 @@ test('large catalog metainfo is fetched through bounded exact range calls', asyn
     };
   const client = await createClient({
       io,
-      sources: { gateways: [], trackers: [] },
+      sources: { trackers: [] },
       protocol: {
         verify: verifier,
         call() {
@@ -723,7 +723,7 @@ test('reading publication status from its observer does not send another notific
   const updates = [];
   const job = new PublicationJob({
     publicKey: key,
-    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    sources: { trackers: ['ws://127.0.0.1'] },
     io: { async call() {} },
     onStatus(status) {
       updates.push(status);
@@ -764,7 +764,7 @@ test('stopping during a lookup prevents a late signing request', async () => {
   });
   const job = new PublicationJob({
     publicKey: key,
-    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
+    sources: { trackers: ['ws://127.0.0.1'] },
     io: {
       async call(name) {
         calls.push(name);
@@ -808,25 +808,37 @@ function emptyPublicationStorage() {
   };
 }
 
-test('a PUT conflict takes precedence over an unreadable response body', async (t) => {
+function writer(put) {
+  return {
+    async call(op, args) {
+      if (op === 'dhtWriters') return ['a', 'b'];
+      if (op === 'dhtPut') return put(args.provider);
+    },
+  };
+}
+
+test('a bridge conflict prevents fallback and requires a fresh lookup', async () => {
   const target = 'ab'.repeat(20);
   let conflict = true;
   const events = [];
-  t.mock.method(globalThis, 'fetch', async (url) => {
-    events.push(new URL(url).pathname.split('/')[1]);
+  const io = writer((provider) => {
+    events.push(provider);
     if (conflict) {
       conflict = false;
-      return new Response(Uint8Array.of(255), { status: 409 });
+      throw Object.assign(Error('conflict'), { conflict: true });
     }
-    return Response.json({ target, acknowledged_nodes: 1 });
+    return { target, acknowledged_nodes: 1 };
   });
   const { PublicationJob } = createPublisher({
     storage: emptyPublicationStorage(),
     identity: { key, salt: '' },
     records: {
-      boundedBytes: (r) => r.arrayBuffer(),
       async observeRecord() {},
-      async resolveRecord() {
+      async resolveRecord(_, options) {
+        if (options.confirm) {
+          assert.deepEqual(options.exclude, ['a']);
+          return options.confirm;
+        }
         events.push('lookup');
         return null;
       },
@@ -835,17 +847,16 @@ test('a PUT conflict takes precedence over an unreadable response body', async (
   const job = new PublicationJob({
     publicKey: key,
     sources: {
-      gateways: ['http://127.0.0.1/a', 'http://127.0.0.1/b'],
       trackers: ['ws://127.0.0.1'],
     },
-    io: { async call() {} },
+    io,
   });
   job.target = target;
   job.record = record('7');
   try {
     const blocked = await job.announce();
     assert.deepEqual(events, ['lookup', 'a']);
-    assert.equal(blocked.error.code, 'PUBLICATION_CONFLICT');
+    assert.equal(blocked.error.code, 'BRIDGE_CONFLICT');
     assert.equal((await job.announce()).state, 'seeding');
     assert.deepEqual(events, ['lookup', 'a', 'lookup', 'a']);
   } finally {
@@ -855,9 +866,9 @@ test('a PUT conflict takes precedence over an unreadable response body', async (
 test('stopping a publication is final even when storage completes late', async (t) => {
   const target = 'ab'.repeat(20);
   let sent = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
+  const io = writer(async () => {
     sent++;
-    return Response.json({ target, acknowledged_nodes: 1 });
+    return { target, acknowledged_nodes: 1 };
   });
   for (const mode of ['success', 'failure', 'stop from observer']) {
     const seen = Promise.withResolvers(),
@@ -866,7 +877,6 @@ test('stopping a publication is final even when storage completes late', async (
       storage: emptyPublicationStorage(),
       identity: { key, salt: '' },
       records: {
-        boundedBytes: (response) => response.arrayBuffer(),
         async observeRecord() {
           seen.resolve();
           await release.promise;
@@ -877,8 +887,8 @@ test('stopping a publication is final even when storage completes late', async (
     const updates = [];
     const job = new PublicationJob({
       publicKey: key,
-      sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
-      io: { async call() {} },
+      sources: { trackers: ['ws://127.0.0.1'] },
+      io,
       onStatus({ state }) {
         updates.push(state);
         if (mode === 'stop from observer' && state === 'announcing') void job.stop();
@@ -907,24 +917,24 @@ test('a status observer joins an announcement in progress instead of starting an
     storage: emptyPublicationStorage(),
     identity: { key, salt: '' },
     records: {
-      boundedBytes: (r) => r.arrayBuffer(),
       async observeRecord() {},
-      async resolveRecord() {
+      async resolveRecord(_, options) {
+        if (options.confirm) return options.confirm;
         reads++;
         await gate.promise;
         return null;
       },
     },
   });
-  t.mock.method(globalThis, 'fetch', async () => {
+  const io = writer(async () => {
     puts++;
-    return Response.json({ target, acknowledged_nodes: 1 });
+    return { target, acknowledged_nodes: 1 };
   });
   let reenter = true;
   const job = new PublicationJob({
     publicKey: key,
-    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
-    io: { async call() {} },
+    sources: { trackers: ['ws://127.0.0.1'] },
+    io,
     onStatus({ state }) {
       if (state === 'announcing' && reenter) {
         reenter = false;
@@ -951,16 +961,16 @@ test('a confirmed publication retries its local record write without another PUT
   const target = 'ab'.repeat(20);
   let puts = 0,
     writes = 0;
-  t.mock.method(globalThis, 'fetch', async () => {
+  const io = writer(async () => {
     puts++;
-    return Response.json({ target, acknowledged_nodes: 1 });
+    return { target, acknowledged_nodes: 1 };
   });
   const { PublicationJob } = createPublisher({
     storage: emptyPublicationStorage(),
     identity: { key, salt: '' },
     records: {
-      boundedBytes: (r) => r.arrayBuffer(),
-      async resolveRecord() {
+      async resolveRecord(_, options) {
+        if (options.confirm) return options.confirm;
         return null;
       },
       async observeRecord() {
@@ -970,8 +980,8 @@ test('a confirmed publication retries its local record write without another PUT
   });
   const job = new PublicationJob({
     publicKey: key,
-    sources: { gateways: ['http://127.0.0.1'], trackers: ['ws://127.0.0.1'] },
-    io: { async call() {} },
+    sources: { trackers: ['ws://127.0.0.1'] },
+    io,
   });
   job.target = target;
   job.record = record('7');
@@ -988,3 +998,192 @@ test('a confirmed publication retries its local record write without another PUT
     await job.stop();
   }
 });
+
+test('a busy verifier retries the acknowledged version automatically without another PUT', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100 });
+  const target = 'ab'.repeat(20);
+  let puts = 0,
+    checks = 0,
+    writes = 0;
+  const { PublicationJob } = createPublisher({
+    identity: { key, salt: '' },
+    storage: emptyPublicationStorage(),
+    records: {
+      async observeRecord() {
+        writes++;
+      },
+      async resolveRecord(_, options) {
+        assert.deepEqual(options.exclude, ['a']);
+        assert.equal(options.confirm.sequence, '7');
+        if (++checks === 1)
+          throw Object.assign(Error('DHT bridge busy'), { code: 'PUBLICATION_UNAVAILABLE' });
+        return options.confirm;
+      },
+    },
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { trackers: ['ws://127.0.0.1'] },
+    io: writer(() => {
+      puts++;
+      return { target, acknowledged_nodes: 1 };
+    }),
+  });
+  job.record = record('7');
+  job.target = target;
+  try {
+    const pending = await job.announce(undefined, false);
+    assert.equal(pending.state, 'unconfirmed');
+    assert(pending.acknowledged && !pending.verified);
+    t.mock.timers.tick(14999);
+    assert.equal(checks, 1);
+    t.mock.timers.tick(1);
+    await job.flight;
+    assert.equal(job.current().state, 'seeding');
+    assert(job.current().verified);
+    assert.deepEqual({ checks, puts, writes }, { checks: 2, puts: 1, writes: 1 });
+  } finally {
+    await job.stop();
+  }
+});
+
+test('an uncertain PUT rotates to another writer while verification excludes both', async () => {
+  const events = [],
+    target = 'ab'.repeat(20);
+  const { PublicationJob } = createPublisher({
+    identity: { key, salt: '' },
+    storage: emptyPublicationStorage(),
+    records: {
+      async observeRecord() {},
+      async resolveRecord(_, options) {
+        if (!options.confirm) return null;
+        events.push(options.exclude);
+        return options.confirm;
+      },
+    },
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { trackers: ['ws://127.0.0.1'] },
+    io: writer((provider) => {
+      events.push(provider);
+      if (provider === 'a') throw Error('Disconnected after sending');
+      return { acknowledged_nodes: 1, target };
+    }),
+  });
+  job.record = record('7');
+  job.target = target;
+  try {
+    assert.equal((await job.announce()).acknowledged, false);
+    const result = await job.announce();
+    assert.equal(result.verified, true);
+    assert.deepEqual(events, ['a', 'b', ['a', 'b']]);
+  } finally {
+    await job.stop();
+  }
+});
+
+test('overlapping handovers preserve retry deadlines and do not restart a conflict', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100 });
+  const { PublicationJob } = createPublisher({
+    identity: { key, salt: '' },
+    storage: emptyPublicationStorage(),
+  });
+  const job = new PublicationJob({
+    publicKey: key,
+    sources: { trackers: ['ws://127.0.0.1'] },
+    io: writer(),
+  });
+  let attempts = 0;
+  job.announce = async () => {
+    attempts++;
+  };
+  try {
+    await job.suspend();
+    job.resume();
+    t.mock.timers.tick(20 * 60_000);
+    assert.equal(attempts, 0);
+    job.schedule(15000);
+    t.mock.timers.tick(5000);
+    await job.suspend();
+    await job.suspend();
+    job.resume();
+    t.mock.timers.tick(9000);
+    assert.equal(attempts, 0);
+    job.resume();
+    t.mock.timers.tick(999);
+    assert.equal(attempts, 0);
+    t.mock.timers.tick(1);
+    assert.equal(attempts, 1);
+  } finally {
+    await job.stop();
+  }
+});
+
+test(
+  'closing the Window cancels a held protocol load and any live owned client',
+  { timeout: 3000 },
+  async (t) => {
+    const started = Promise.withResolvers();
+    t.mock.method(globalThis, 'fetch', async (_url, { signal } = {}) => {
+      started.resolve();
+      return new Promise((_, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      );
+    });
+    const first = new MessageChannel(),
+      second = new MessageChannel();
+    try {
+      const opening = createClient({ port: first.port1, storage: {} });
+      await started.promise;
+      first.port2.postMessage({ type: 'closed' });
+      await assert.rejects(opening, { code: 'CANCELLED' });
+      const client = await createClient({ port: second.port1, storage: {}, protocol: {} });
+      second.port2.postMessage({ type: 'closed' });
+      await new Promise((resolve) =>
+        client.lifetime.signal.addEventListener('abort', resolve, { once: true }),
+      );
+      await client.close();
+      assert.equal(client.closed, true);
+      assert.equal(client.io.pending.size, 0);
+    } finally {
+      for (const channel of [first, second]) {
+        channel.port1.close();
+        channel.port2.close();
+      }
+    }
+  },
+);
+
+test(
+  'failed protocol startup releases an owned port and leaves borrowed transports open',
+  { timeout: 3000 },
+  async (t) => {
+    t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+    const channel = new MessageChannel(),
+      closed = Promise.withResolvers();
+    channel.port2.onmessage = ({ data }) => closed.resolve(data);
+    try {
+      await assert.rejects(createClient({ port: channel.port1, storage: {} }), {
+        code: 'PROTOCOL_UNAVAILABLE',
+      });
+      assert.deepEqual(await closed.promise, { op: 'closed' });
+      let stopped = false;
+      await assert.rejects(
+        createClient({
+          io: {
+            call() {},
+            close() {
+              stopped = true;
+            },
+          },
+          storage: {},
+        }),
+        { code: 'PROTOCOL_UNAVAILABLE' },
+      );
+      assert.equal(stopped, false);
+    } finally {
+      channel.port2.close();
+    }
+  },
+);

@@ -198,7 +198,7 @@ impl Service {
             return Ok(());
         }
         let mut references = BTreeSet::new();
-        // Pre-migration external mappings may still point at an import.
+        // External mappings and saved backups may still point at an import.
         use std::io::BufRead;
         for root in storage::locations(app.creation.directory())? {
             if !root.is_dir() {
@@ -217,8 +217,12 @@ impl Service {
                 }
             }
         }
-        if app.creation.directory().join("previous").is_dir() {
-            references.extend(crate::migration::retained_assets(app.creation.directory())?);
+        let retained = app.creation.directory().join("previous/retained.json");
+        if retained.try_exists()? {
+            let file = platform_fs::read_file(&retained)?;
+            references.extend(serde_json::from_reader::<_, BTreeSet<String>>(
+                BufReader::new(file),
+            )?);
         }
         self.collect_confirmed(&references)
     }

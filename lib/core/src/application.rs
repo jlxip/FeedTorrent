@@ -80,10 +80,9 @@ impl State {
     }
     pub fn restore(&mut self, now: u64, caps: &Capabilities) -> Result<()> {
         self.validate(caps)?;
-        if caps.gateway_client {
+        if caps.browser {
             self.settings
                 .migrate_trackers(&mut self.webtorrent_defaults_updated);
-            self.settings.migrate_browser_dht();
             // Web persists wall-clock deadlines. Reloading a freshly confirmed
             // post must not queue another PUT before its scheduled renewal.
             self.renewals.retain(|id, at| {

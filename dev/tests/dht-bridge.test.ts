@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import bencode from 'bencode';
 import { cleanup, dhtNetwork, temporary, wait } from './helpers.mjs';
-import { checkSignature } from './dht-gateway-fixture.mjs';
+import { checkSignature } from './dht-fixture.mjs';
 import { signaling } from './webtorrent-fixture.mjs';
 
 test.use({ ignoreHTTPSErrors: true });
@@ -303,17 +303,25 @@ for (const mode of ['controlled', 'mainline'] as const) {
                     await new Promise((r) => setTimeout(r, 2500));
                     const started = performance.now();
                     if (operation === 'put' || operation === 'raw') {
-                      const signed = {
+                      const decode = (input) => ({
                         key: unhex(input.key),
                         salt: unhex(input.salt),
                         sequence: input.sequence,
                         signature: unhex(input.signature),
                         value: unhex(input.value),
-                      };
+                      });
                       if (operation === 'put') {
                         if (!bridge.put) throw Error('Bridge did not advertise write permission');
-                        done(null, await bridge.put(signed));
+                        let ack;
+                        for (const value of [input].flat()) {
+                          // Respect the native limit of four requests per second.
+                          if (ack) await new Promise((resolve) => setTimeout(resolve, 260));
+                          ack = await bridge.put(decode(value));
+                          if (!ack.acknowledged_nodes) throw Error('Missing DHT acknowledgement');
+                        }
+                        done(null, ack);
                       } else {
+                        const signed = decode(input);
                         wire.on('extended', (name, payload) => {
                           if (name !== 'dht_bridge') return;
                           const response = bencode.decode(payload);
@@ -480,6 +488,25 @@ for (const mode of ['controlled', 'mainline'] as const) {
           throw error;
         })) as typeof observation & { lookupMs: number };
         expect(late).toMatchObject({ ...observation, id: '2b'.repeat(20), sequence: '8' });
+        // A standalone bridge has no follower. More than eight completed writes
+        // must not exhaust the eight slots reserved for outstanding requests.
+        const revisions = [];
+        for (let seq = 9; seq <= 17; seq++) {
+          revisions.push(
+            await reader.call('sign', {
+              seed: '17'.repeat(32),
+              sequence: String(seq),
+              salt: expected.salt,
+              value: Buffer.from(bencode.encode({ ih: Buffer.alloc(20, seq) })).toString('hex'),
+            }),
+          );
+        }
+        await exchange(true, 'put', revisions);
+        await wait(
+          async () =>
+            (await reader.lookup({ key: expected.key, salt: expected.salt }))?.sequence === '17',
+          'all sequential bridge writes reached the DHT',
+        );
       }
     } finally {
       await page.close().catch(() => {});
@@ -537,7 +564,7 @@ test('Web keeps verification pending with one bridge and completes it after redi
         return (await app.snapshot()).settings;
       });
     };
-    expect(await boot()).toMatchObject({ browser_dht_mode: 'automatic' });
+    expect(await boot()).not.toHaveProperty('browser_dht_mode');
     const id = await page.evaluate(
       async ({ signal, origin }) => {
         const app = (window as any).app;
@@ -545,7 +572,6 @@ test('Web keeps verification pending with one bridge and completes it after redi
           type: 'configure',
           settings: {
             ...app.domain.settings,
-            browser_gateways: [origin],
             webtorrent_trackers: [signal],
             webtorrent_stun_server: '',
           },
@@ -593,7 +619,7 @@ test('Web keeps verification pending with one bridge and completes it after redi
       await (window as any).app.close();
     });
     const before = tracker.announces.length;
-    expect(await boot()).toMatchObject({ browser_dht_mode: 'automatic' });
+    expect(await boot()).not.toHaveProperty('browser_dht_mode');
     expect(await post()).toMatchObject({
       verification: 'pending',
       published_sequence: first.published_sequence,

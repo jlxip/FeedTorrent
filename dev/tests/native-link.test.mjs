@@ -54,7 +54,7 @@ test(
       );
       await writeFile(
         join(lib, 'pkgconfig/libtorrent-rasterbar.pc'),
-        `prefix=${join(root, '.tools/native')}\nlibdir=${lib}\nName: libtorrent-rasterbar\nDescription: isolated static link regression\nVersion: 2.1.2\nLibs: -L${lib} -ltorrent-rasterbar -lssl -lcrypto\n`,
+        `prefix=${join(root, '.tools/native')}\nlibdir=${lib}\nName: libtorrent-rasterbar\nDescription: isolated static link regression\nVersion: 2.1.3\nLibs: -L${lib} -ltorrent-rasterbar -lssl -lcrypto\n`,
       );
       const env = {
         ...process.env,

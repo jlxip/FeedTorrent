@@ -1,4 +1,4 @@
-# libtorrent 2.1.2 declares an unused RLIMIT_AS constant in this file.
+# libtorrent 2.1.3 declares an unused RLIMIT_AS constant in this file.
 # OpenBSD has RLIMIT_DATA instead. Keep the workaround local to that source;
 # retain real resource-limit handling and leave the pinned submodule untouched.
 if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")

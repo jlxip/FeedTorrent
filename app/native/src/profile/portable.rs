@@ -5,10 +5,9 @@ pub(super) fn protect_manifests(dir: &Path) -> Result<()> {
     if author.try_exists()? {
         platform_fs::protect_file(&author)?;
     }
-    let previous = dir.join(PREVIOUS);
-    if previous.join(GENERATION).try_exists()? {
-        generation(&previous)?;
-        for name in LEGACY_FILES {
+    let previous = dir.join("previous");
+    if previous.join("generation.json").is_file() {
+        for name in ["creation.json", "publishing.json", "transfers.json", MARKER] {
             let path = previous.join(name);
             if path.try_exists()? {
                 platform_fs::protect_file(&path)?;
@@ -29,7 +28,7 @@ pub(super) fn known_location(store: &Store, path: &Path) -> Option<PathBuf> {
         .cloned()
 }
 
-pub(super) fn relocate(dir: &Path, store: &mut Store, legacy: bool) -> Result<()> {
+pub(super) fn relocate(dir: &Path, store: &mut Store) -> Result<()> {
     let layout = &mut store.layout;
     let sibling = layout.portable.clone();
     if let Some(old) = &sibling {
@@ -53,10 +52,6 @@ pub(super) fn relocate(dir: &Path, store: &mut Store, legacy: bool) -> Result<()
         }
         let path = if sibling.as_deref() == Some(root) && layout.profile != dir {
             dir.with_file_name("torrents")
-        } else if legacy && root == Path::new("user/downloads") {
-            dir.join("downloads")
-        } else if legacy && root == Path::new("user/published") {
-            dir.join("published")
         } else {
             root.to_owned()
         };

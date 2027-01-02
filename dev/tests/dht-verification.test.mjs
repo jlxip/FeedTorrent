@@ -23,8 +23,8 @@ function fixture() {
   const post = { id: postId, published_sequence: '7', active: true };
   const app = {
     data: { publication_checks: {} },
-    domain: { publishing: { posts: [post] }, settings: { browser_gateways: [] } },
-    network: { manual: () => false, signal: (signal) => signal },
+    domain: { publishing: { posts: [post] }, settings: {} },
+    network: { signal: (signal) => signal },
     following: {
       renewing: new Set(),
       async call(request) {
@@ -234,12 +234,10 @@ test('a publication acknowledgement does not count as an independent observation
   assert.equal(verification.status(post), 'pending');
 });
 
-test('a gateway conflict allows independent verification after a clean renewal', async () => {
+test('a bridge conflict allows independent verification after a clean renewal', async () => {
   const { app, post, verification } = fixture();
   const signed = record(7),
     magnet = 'post-magnet';
-  app.network.manual = () => true;
-  app.domain.settings.browser_gateways = ['writer', 'reader'];
   const signal = new AbortController().signal;
   const calls = [];
   app.network.put = async (_record, _magnet, options) => {
@@ -292,7 +290,7 @@ test('a late fallback cannot mark a renewed receipt as conflicting', async () =>
   app.network.lookup = async (_request, _signal, { only }) => {
     if (!only) throw Error('Independent provider unavailable');
     controller.abort();
-    throw Object.assign(Error('Gateway conflict'), { conflict: true });
+    throw Object.assign(Error('Bridge conflict'), { conflict: true });
   };
   await verification.verify(postId, check, controller.signal);
   assert.equal(controller.signal.aborted, true);
@@ -405,32 +403,11 @@ test('a late read of an older revision cannot confirm the current publication', 
   assert.equal(update.verified, undefined);
 });
 
-test('one manually configured gateway remains sufficient after an acknowledgement', () => {
+test('a single bridge acknowledgement still requires independent verification', () => {
   const { app, post, verification } = fixture();
-  app.domain.settings.browser_gateways = ['https://manual.test'];
-  app.network.manual = () => true;
-  const check = { record: record(7), writers: ['https://manual.test'] };
-  app.data.publication_checks[postId] = { sending: check };
-  verification.accept(postId, {
-    sending: check,
-    acknowledged_nodes: 1,
-    trustedByConfiguration: true,
-  });
-  assert.deepEqual(app.data.publication_checks, {});
-  assert.equal(verification.status(post), undefined);
-});
-
-test('switching settings after an automatic acknowledgement does not confer manual trust', () => {
-  const { app, post, verification } = fixture();
-  const check = { record: record(7), writers: ['automatic'] };
-  app.data.publication_checks[postId] = { sending: check };
-  app.domain.settings.browser_gateways = ['https://manual.test'];
-  app.network.manual = () => true;
-  verification.accept(postId, {
-    sending: check,
-    acknowledged_nodes: 1,
-    trustedByConfiguration: false,
-  });
+  const sending = { record: record(7), writers: ['writer'] };
+  app.data.publication_checks[postId] = { sending };
+  verification.accept(postId, { sending, acknowledged_nodes: 1 });
   assert.equal(verification.status(post), 'pending');
 });
 
@@ -546,20 +523,11 @@ test('a later terminal result preserves an unwritten higher observation', () => 
   assert.equal(entry.failure.transient, false);
 });
 
-test('a trusted acknowledgement leaves an independent reader conflict pending', async () => {
-  const { app, verification } = fixture();
-  const sending = { record: record(7), writers: ['manual'] };
-  const fork = [record(9), { ...record(9), value: [99] }];
-  app.data.publication_checks[postId] = { sending, fork };
-  verification.accept(postId, { sending, trustedByConfiguration: true });
-  assert.deepEqual(verification.entries()[postId], { fork });
-});
-
 test('a failed acknowledgement write restores the receipt alongside later observations', async () => {
-  for (const trustedByConfiguration of [true, false]) {
+  {
     const { app, verification } = fixture();
     const sending = { record: record(7), writers: ['one'] };
-    const receipt = { sending, acknowledged_nodes: 1, trustedByConfiguration };
+    const receipt = { sending, acknowledged_nodes: 1 };
     app.data.publication_checks[postId] = { sending };
     const rollback = verification.accept(postId, receipt);
     const fork = [record(9), { ...record(9), value: [99] }];

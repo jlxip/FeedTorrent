@@ -14,8 +14,8 @@ pub struct Capabilities {
     pub seed_setting: bool,
     pub peer_port: bool,
     pub download_directory: bool,
-    pub gateway_server: bool,
-    pub gateway_client: bool,
+    pub dht_bridge: bool,
+    pub browser: bool,
     pub application_update: bool,
 }
 impl Capabilities {
@@ -29,8 +29,8 @@ impl Capabilities {
             seed_setting: true,
             peer_port: true,
             download_directory: true,
-            gateway_server: true,
-            gateway_client: false,
+            dht_bridge: true,
+            browser: false,
             application_update: true,
         }
     }
@@ -44,8 +44,8 @@ impl Capabilities {
             seed_setting: false,
             peer_port: false,
             download_directory: false,
-            gateway_server: false,
-            gateway_client: true,
+            dht_bridge: false,
+            browser: true,
             application_update: false,
         }
     }

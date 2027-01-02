@@ -20,6 +20,8 @@ run('cargo', [
   'feedtorrent-browser',
   '--target',
   'wasm32-unknown-unknown',
+  '--config',
+  'app/browser/wasm/host.toml',
 ]);
 const out = resolve(root, 'dist/browser'),
   temp = resolve(root, '.tools/browser-build-' + process.pid);
@@ -47,13 +49,29 @@ try {
   });
   // A cached worker and its WASM must speak the same protocol as this runtime.
   const browser = resolve(temp, 'browser');
+  for (const name of [
+    'dht-bridge.js',
+    'dht-discovery.js',
+    'dht-control.torrent',
+    'dht-access.js',
+    'webtorrent-options.js',
+  ]) {
+    await cp(resolve(root, 'lib/client', name), resolve(browser, name));
+  }
+  const wasm = await readFile(resolve(browser, 'feedtorrent.wasm'));
+  for (const { module, name } of WebAssembly.Module.imports(await WebAssembly.compile(wasm))) {
+    if (module !== 'host' || !['read_source', 'stage_metainfo', 'random'].includes(name))
+      throw Error(`Unsupported WebAssembly import: ${module}.${name}`);
+  }
   const revision = createHash('sha256')
     .update(await readFile(resolve(browser, 'worker.js')))
-    .update(await readFile(resolve(browser, 'feedtorrent.wasm')))
+    .update(wasm)
     .digest('hex');
   await build({
     ...modules,
-    entryPoints: [resolve(root, 'app/browser/runtime.js'), resolve(root, 'app/browser/rpc.js')],
+    entryPoints: ['runtime', 'rpc', 'network', 'transfers', 'source-preview', 'post-read'].map(
+      (name) => resolve(root, 'app/browser', name + '.js'),
+    ),
     external: ['./webtorrent.js'],
     define: { 'import.meta.storageWorker': JSON.stringify('./worker.js?v=' + revision) },
     outdir: browser,
@@ -93,7 +111,7 @@ try {
       {
         version: await workspaceVersion(root),
         license: 'GPL-3.0-only',
-        mit: ['feedtorrent-bep', 'WebTorrent modifications'],
+        mit: ['feedtorrent-bep', 'feedtorrent-client', 'WebTorrent modifications'],
         commit,
         dirty,
         inputs,

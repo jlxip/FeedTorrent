@@ -6,7 +6,6 @@ use feedtorrent_core::{
     application::{ContextData, Effect, Request, State},
     capabilities::Capabilities,
     creation, publishing, retention,
-    settings::WebDhtMode,
 };
 use feedtorrent_posts::{hex, publishing::Draft, PostManager};
 use serde_json::{json, Value};
@@ -65,15 +64,9 @@ fn pubcmd(state: &mut State, command: Value, caps: &Capabilities, entropy: u8) -
 }
 fn restore(state: &mut State, now: u64, caps: &Capabilities) {
     state.restore(now, caps).unwrap();
-    assert_eq!(
-        state.settings.browser_dht_mode.take(),
-        caps.gateway_client.then_some(WebDhtMode::Automatic)
-    );
 }
 fn run(caps: Capabilities) -> Value {
     let mut state = State::web();
-    state.settings.browser_gateways.clear();
-    state.settings.browser_dht_mode = None;
     state.validate(&caps).unwrap();
     let mut trace = Vec::new();
     trace.push(pubcmd(
@@ -184,7 +177,7 @@ fn run(caps: Capabilities) -> Value {
     );
     trace.push(request(&mut state,json!({"kind":"event","event":{"type":"signed","id":a,"operation":operation,"record":record,"pages":{"1":{"hash":hex(&[42;20]),"fingerprint":"portable"}},"hashes":[hex(&[42;20])]}}),&caps,0));
     assert!(trace.last().unwrap().get("error").is_none());
-    trace.push(request(&mut state,json!({"kind":"event","event":{"type":"finished","id":a,"operation":operation,"error":"Gateway unavailable","transient":true}}),&caps,0));
+    trace.push(request(&mut state,json!({"kind":"event","event":{"type":"finished","id":a,"operation":operation,"error":"DHT bridge unavailable","transient":true}}),&caps,0));
     let immutable =
         serde_json::to_string(&state.library.posts[&a].pending.as_ref().unwrap().signed).unwrap();
     restore(&mut state, 1_800_000_001_000, &caps);
@@ -372,7 +365,7 @@ fn run(caps: Capabilities) -> Value {
     restore(&mut state, 1_800_000_000_000, &caps);
     assert_eq!(
         state.renewals.remove(&a),
-        caps.gateway_client.then_some(renewal)
+        caps.browser.then_some(renewal)
     );
     assert!(state.renewals.is_empty());
     assert!(state.library.posts[&c].pending.is_none());

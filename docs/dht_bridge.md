@@ -6,7 +6,7 @@ However, DHT queries are made over UDP, and since [the web version](web_version.
 `dht_bridge` is a [BEP 10-compatible](https://www.bittorrent.org/beps/bep_0010.html) WebTorrent extension that allows peers to perform mutable BEP 44 DHT operations over WebRTC.
 
 > [!IMPORTANT]
-> Please consider enabling `Offer DHT access over WebRTC` in your native FeedTorrent install to help our web friends!
+> Please consider enabling `DHT bridge` in your native FeedTorrent install to help our web friends!
 
 # Discovery
 Since WebTorrent peers will often not be compatible with `dht_bridge`, it's natural to set up a meeting point. This is `dht-control.torrent`.

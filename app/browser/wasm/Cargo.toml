@@ -18,6 +18,4 @@ sha2 = { version = "=0.11.1", default-features = false }
 anyhow = "1.0"
 bendy = "=0.6.1"
 zeroize = "=1.9.1"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-getrandom = "0.3"
+getrandom = "0.4"

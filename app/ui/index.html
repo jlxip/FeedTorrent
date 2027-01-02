@@ -867,25 +867,6 @@
           </button>
         </section>
         <form id="settings-form">
-          <div class="field" hidden>
-            <label for="browser-dht-mode" class="label">DHT access</label>
-            <select id="browser-dht-mode" class="select">
-              <option value="automatic">Automatic</option>
-              <option value="manual">Manual gateways</option>
-            </select>
-          </div>
-          <div class="field" id="browser-gateway-field" hidden>
-            <label class="label" for="browser-gateways">DHT gateways</label
-            ><textarea
-              class="textarea"
-              id="browser-gateways"
-              rows="2"
-              spellcheck="false"
-              autocomplete="off"
-              aria-describedby="browser-gateways-error"
-            ></textarea>
-            <p id="browser-gateways-error" class="transfer-error" role="alert"></p>
-          </div>
           <p id="browser-storage" class="muted" role="status" hidden></p>
           <p id="browser-limits" class="muted" hidden>
             Keep this page open to share files. Export your keys before clearing site data.
@@ -1077,73 +1058,12 @@
             <p id="webtorrent-stun-server-error" class="transfer-error" role="alert"></p>
           </div>
           <div class="field" hidden>
-            <label for="dht-bridge" class="label">Offer DHT access over WebRTC</label>
+            <label for="dht-bridge" class="label">DHT bridge</label>
             <select id="dht-bridge" class="select">
               <option value="disabled">Disabled</option>
               <option value="read_only">Read only</option>
               <option value="read_write">Read and publish</option>
             </select>
-          </div>
-          <div class="field" data-orientation="horizontal">
-            <input class="input" id="dht-gateway-publish" type="checkbox" /><label
-              for="dht-gateway-publish"
-              class="label"
-              >Allow signed DHT publications</label
-            >
-          </div>
-          <div class="field" data-orientation="horizontal">
-            <input class="input" id="dht-gateway-enabled" type="checkbox" /><label
-              for="dht-gateway-enabled"
-              class="label"
-              >DHT gateway</label
-            >
-          </div>
-          <div class="field">
-            <div class="field-label">
-              <label for="dht-gateway-listen" class="label">Listen address</label>
-              <button
-                type="button"
-                class="btn help-control"
-                data-variant="ghost"
-                data-size="icon-xs"
-                data-help="dht-gateway-listen-help"
-                aria-label="About DHT gateway"
-                aria-describedby="dht-gateway-listen-help"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M12 16v-4M12 8h.01" />
-                </svg>
-              </button>
-              <span id="dht-gateway-listen-help" class="field-tooltip" role="tooltip" hidden
-                >Public DHT reads and optional signed publication, without credentials. Enter an IP
-                address and port, such as 127.0.0.1:8793 or [::1]:8793. Use an HTTPS reverse proxy
-                for secure websites. Changes apply without restarting.</span
-              >
-            </div>
-            <input
-              class="input"
-              id="dht-gateway-listen"
-              type="text"
-              required
-              autocomplete="off"
-              spellcheck="false"
-              maxlength="64"
-              aria-describedby="dht-gateway-listen-help dht-gateway-listen-error"
-            />
-            <p id="dht-gateway-listen-error" class="transfer-error" role="alert"></p>
-            <p id="dht-gateway-status" class="muted" role="status" aria-live="polite"></p>
-            <button id="dht-gateway-retry" class="btn" data-variant="outline" type="button" hidden>
-              Retry
-            </button>
           </div>
           <div class="field" data-orientation="horizontal">
             <input class="input" id="seed-by-default" type="checkbox" checked /><label

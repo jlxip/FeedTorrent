@@ -112,7 +112,6 @@ test('known impacts are combined and unknown shared changes require full coverag
     assert(!plan.native.has('network'), path);
   }
   assert(impact(['lib/core/src/organization.rs']).native.has('organization'));
-  assert(impact(['app/ui/index.html']).native.has('dht-gateway'));
   assert(impact([], { dirtySubmodules: true }).all);
   for (const changed of [
     'lib/backends/libtorrent/src/lib.rs',

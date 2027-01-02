@@ -63,6 +63,7 @@ test('Web persistent profiles isolate OPFS at the same origin and survive reopen
 async function fixture(browserName: string) {
   const { base, root, localOnly, close } = await browserSite({
     prefix: '/sub/',
+    mockBridges: true,
     respond(path: string, res: ServerResponse) {
       if (path === '/sub/empty') {
         res.setHeader('Content-Type', 'text/html');
@@ -71,22 +72,23 @@ async function fixture(browserName: string) {
         );
         return;
       }
-      if (path === '/pending-json') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.write('{');
-        return;
-      }
-      if (path.startsWith('/dht/')) {
-        res.writeHead(404);
-        res.end('{}');
-      }
     },
   });
   let context: any;
   try {
     context = await persistentContext(browserName, join(root, 'profile'));
     await localOnly(context);
-    return { base, context, page: context.pages()[0], close: () => close(context) };
+    let handle = (request: any): any => null;
+    await context.exposeFunction('bridgeExchange', (request: any) => handle(request));
+    return {
+      base,
+      context,
+      page: context.pages()[0],
+      bridge: (callback: (request: any) => any) => {
+        handle = callback;
+      },
+      close: () => close(context),
+    };
   } catch (error) {
     await close(context);
     throw error;
@@ -376,8 +378,6 @@ test('Web reset removes owned data, preserves neighbors, rejects another owner a
           type: 'configure',
           settings: {
             ...state.settings,
-            browser_dht_mode: 'manual',
-            browser_gateways: [base],
             webtorrent_trackers: [],
             webtorrent_stun_server: '',
           },
@@ -701,8 +701,6 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
           type: 'configure',
           settings: {
             ...app.domain.settings,
-            browser_dht_mode: 'manual',
-            browser_gateways: [base],
             webtorrent_trackers: [],
             webtorrent_stun_server: '',
           },
@@ -775,12 +773,10 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
     await expect.poll(() => page.evaluate(() => (window as any).importWaiting)).toBe(true);
     let putWaiting = false;
     const putGate = new Promise<void>((r) => (releasePut = r));
-    await context.route('**/dht/mutable/**', async (route: any) => {
-      if (route.request().method() === 'PUT') {
-        putWaiting = true;
-        await putGate;
-        await route.abort().catch(() => {});
-      } else await route.fulfill({ status: 404, body: '{}' });
+    f.bridge(async ({ op }) => {
+      if (op === 'put') putWaiting = true;
+      if (putWaiting) await putGate;
+      return null;
     });
     await page.evaluate(() => {
       const app = (window as any).testApp;
@@ -812,17 +808,16 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
     await expect
       .poll(() => page.evaluate(() => (window as any).testApp.previews.active.size))
       .toBe(1);
-    await page.evaluate((base) => {
-      (window as any).pendingBody = (window as any).testApp.network
-        .request(base + '/pending-json')
-        .then(
-          () => false,
-          () => true,
-        );
-    }, base);
+    await page.evaluate(() => {
+      const app = (window as any).testApp;
+      (window as any).pendingLookup = app.network.lookup({ key: 'cc'.repeat(32), salt: '' }).then(
+        () => false,
+        () => true,
+      );
+    });
     await expect
-      .poll(() => page.evaluate(() => (window as any).testApp.network.controllers.size))
-      .toBe(2);
+      .poll(() => page.evaluate(() => (window as any).testApp.network.discovery.active))
+      .toBeGreaterThanOrEqual(2);
     expect(await page.evaluate(() => (window as any).testApp.transfers.live.size)).toBeGreaterThan(
       0,
     );
@@ -852,18 +847,18 @@ test('Web reset fences active import, transfer, preview and publication I/O befo
         (window as any).releaseImport();
         return {
           uploadRejected: await (window as any).upload,
-          bodyRejected: await (window as any).pendingBody,
+          lookupRejected: await (window as any).pendingLookup,
           closed: app.storage.closed,
           pending: app.storage.pending.size,
           transfers: app.transfers.live.size,
-          network: app.network.controllers.size,
+          network: app.network.discovery.active,
           previews: app.previews.active.size,
           same: app.close() === app.close(),
         };
       }),
     ).toEqual({
       uploadRejected: true,
-      bodyRejected: true,
+      lookupRejected: true,
       closed: true,
       pending: 0,
       transfers: 0,

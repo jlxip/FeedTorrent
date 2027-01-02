@@ -609,10 +609,7 @@ test('autosave status cannot move Settings controls between pointerdown and poin
   }
 });
 
-test('a late Settings request preserves other fields, including those in the same gateway', async ({
-  page,
-  context,
-}) => {
+test('a late Settings request preserves other fields', async ({ page, context }) => {
   const root = await temporary(),
     other = await context.newPage();
   const held = Promise.withResolvers<void>();
@@ -643,21 +640,21 @@ test('a late Settings request preserves other fields, including those in the sam
     });
     expect(missed).toBe(2);
     const address = '127.0.0.1:49174';
-    await page.locator('#dht-gateway-listen').fill(address);
+    await page.locator('#webtorrent-stun-server').fill(address);
     await page.locator('#settings-title').click();
     await expect.poll(() => writes).toBe(1);
 
     await other.locator('#seed-by-default').uncheck();
     await expect(other.locator('#settings-save-status')).toHaveText('Saved');
-    await other.locator('#dht-gateway-publish').check();
+    await other.getByLabel('DHT bridge', { exact: true }).selectOption('read_only');
     await expect(other.locator('#settings-save-status')).toHaveText('Saved');
     const saved = (await app.api()).settings;
-    expect(saved).toMatchObject({ seed_by_default: false, dht_gateway: { allow_publish: true } });
+    expect(saved).toMatchObject({ seed_by_default: false, dht_bridge: 'read_only' });
     held.resolve();
     await expect(page.locator('#settings-save-status')).toHaveText('Saved');
     expect((await app.api()).settings).toEqual({
       ...saved,
-      dht_gateway: { ...saved.dht_gateway, listen: address },
+      webtorrent_stun_server: address,
     });
     expect(writes).toBe(1);
   } finally {
@@ -719,7 +716,7 @@ test('a competing port edit is rejected until the user edits it again', async ({
   }
 });
 
-for (const field of ['bridge', 'publish'])
+for (const field of ['read_only', 'read_write'])
   test('Settings can revoke ' + field + ' after losing the activation reply', async ({ page }) => {
     const root = await temporary();
     let app;
@@ -728,12 +725,10 @@ for (const field of ['bridge', 'publish'])
       const notify = await controlNotifications(page);
       await page.goto(app.url + '/#/library');
       await page.locator('#settings-open').click();
-      const bridge = field === 'bridge';
-      const control = page.locator(bridge ? '#dht-bridge' : '#dht-gateway-publish');
-      const set = (on: boolean) =>
-        bridge ? control.selectOption(on ? 'read_write' : 'disabled') : control.setChecked(on);
-      const enabled = (s: { dht_bridge?: string; dht_gateway: { allow_publish: boolean } }) =>
-        bridge ? s.dht_bridge === 'read_write' : s.dht_gateway.allow_publish;
+      const control = page.locator('#dht-bridge');
+      const set = (on: boolean) => control.selectOption(on ? field : 'disabled');
+      const enabled = (s: { dht_bridge?: string }) => s.dht_bridge === field;
+      const retry = field === 'read_write';
       const writes: boolean[] = [];
       const error = page.locator('#settings-error');
       await page.route('**/api/commands', async (route) => {
@@ -748,18 +743,18 @@ for (const field of ['bridge', 'publish'])
           await notify(current);
           return route.fulfill({ status: 503, json: { error: 'Activation reply lost' } });
         }
-        if (writes.length === 2 && !bridge)
+        if (writes.length === 2 && retry)
           return route.fulfill({ status: 503, json: { error: 'Revocation refused' } });
         return route.continue();
       });
       await set(true);
       await expect(error).toContainText('Activation reply lost');
       await set(false);
-      if (!bridge) await expect(error).toContainText('Revocation refused');
+      if (retry) await expect(error).toContainText('Revocation refused');
       await page.locator('#settings-dialog [data-close]').click();
       await expect(page.locator('#settings-dialog')).toBeHidden();
       expect(enabled((await app.api()).settings)).toBe(false);
-      expect(writes).toEqual(bridge ? [true, false] : [true, false, false]);
+      expect(writes).toEqual(retry ? [true, false, false] : [true, false]);
     } finally {
       await cleanup(root, app);
     }

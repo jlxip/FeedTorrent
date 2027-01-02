@@ -1,5 +1,5 @@
 import WebTorrent, { Buffer } from './webtorrent.js';
-import { webTorrentOptions } from './webtorrent-options.js';
+import { webTorrentOptions } from '../../lib/client/webtorrent-options.js';
 
 const cacheBytes = 64 * 1024 * 1024;
 const maxSources = 4;

@@ -1,0 +1,3 @@
+# The worker instantiates WASM directly and provides Web Crypto through host.random.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="custom"']

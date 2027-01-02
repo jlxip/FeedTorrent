@@ -8,7 +8,6 @@ import bencode from 'bencode';
 import { cleanup, complete, dhtNetwork, hash, startApp, temporary, wait } from './helpers.mjs';
 import { encryptVault, publicKey } from './key-vault-fixture.mjs';
 import { target } from '../fixtures/bep50-node.mjs';
-import { checkPrivateFile } from './private-file.mjs';
 
 const password = 'isolated catalog fixture password';
 const desktop = { title: 'Ubuntu Desktop', count: 213, bytes: 27587213 };
@@ -34,39 +33,21 @@ function item({ title, bytes, count }, index) {
   return { name: info.name + '.torrent', data, id: sha1(bencode.encode(info)).toString('hex') };
 }
 
-// Emit the two legacy manifests one entry at a time, keeping the JS heap bounded.
-async function legacy(path, edition, wrap) {
-  const draft = { root: 1, pages: [{ id: 1, title: edition.title, body: '', entries: 'INLINE' }] };
-  const [before, after] = JSON.stringify(wrap(draft)).split('"INLINE"');
-  function* chunks() {
-    yield before + '[';
-    for (let i = 0; i < edition.count; i++) {
-      const { name, data } = item(edition, i);
-      if (i) yield ',';
-      yield (
-        '{"kind":"torrent","name":' + JSON.stringify(name) + ',"data":[' + data.join(',') + ']}'
-      );
-    }
-    yield ']' + after;
+async function writeDraft(folder, edition, view = {}) {
+  await mkdir(join(folder, 'files'), { recursive: true });
+  const entries = [];
+  for (let i = 0; i < edition.count; i++) {
+    const { name, data, id } = item(edition, i);
+    const digest = hash(data);
+    await writeFile(join(folder, 'files', digest), data);
+    entries.push({
+      kind: 'stored_torrent',
+      name,
+      data: { source: 'sources/' + digest, length: data.length, infohash: id, sha256: digest },
+    });
   }
-  const digest = createHash('sha256');
-  function* measured() {
-    for (const chunk of chunks()) {
-      digest.update(chunk);
-      yield chunk;
-    }
-  }
-  await pipeline(measured(), createWriteStream(path, { mode: 0o600, flags: 'wx' }));
-  return { size: (await stat(path)).size, digest: digest.digest('hex') };
-}
-
-async function checkPrevious(path, expected) {
-  const info = await stat(path);
-  assert.equal(info.size, expected.size);
-  await checkPrivateFile(path);
-  const digest = createHash('sha256');
-  for await (const chunk of createReadStream(path)) digest.update(chunk);
-  assert.equal(digest.digest('hex'), expected.digest);
+  const draft = { root: 1, pages: [{ id: 1, title: edition.title, body: '', entries }] };
+  await writeFile(join(folder, 'draft.json'), JSON.stringify({ version: 1, ...view, draft }));
 }
 
 async function checkDraft(folder, draft, edition, count = edition.count) {
@@ -125,46 +106,43 @@ export async function storageCatalogs() {
   let network, app, restored;
   try {
     await mkdir(state, { recursive: true });
-    const owned = await legacy(join(state, 'publishing.json'), desktop, (draft) => ({
-      version: 2,
-      vault,
-      next_operation: 7,
-      posts: {
-        [first]: {
-          id: first,
-          magnet,
-          title: desktop.title,
-          draft,
-          revision: 6,
-          published_revision: 0,
-          pages: {},
-          record: null,
-          history: [],
-          active: true,
-          state: 'Draft',
-          error: '',
-        },
-      },
-    }));
-    const unbound = await legacy(join(state, 'creation.json'), server, (draft) => ({
-      drafts: {
-        [token]: {
-          id: token,
-          revision: 2,
-          post: true,
-          copy_files: true,
-          draft,
-          phase: 'Draft',
-          error: '',
-          done: 0,
-          total: 0,
-          operation: 0,
-          result: null,
-        },
-      },
-    }));
-    const estimatedLegacyBytes = owned.size + 2 * unbound.size;
-    assert(estimatedLegacyBytes > 256 * 1024 * 1024);
+    await writeFile(join(state, 'format.json'), JSON.stringify({ version: 1 }));
+    await writeFile(
+      join(state, 'author.json'),
+      JSON.stringify({ version: 1, vault, next_operation: 7, posts: [first], local_records: {} }),
+    );
+    await writeDraft(join(posts, first, 'draft'), desktop);
+    await writeFile(
+      join(posts, first, 'post.json'),
+      JSON.stringify({
+        version: 1,
+        id: first,
+        magnet,
+        title: desktop.title,
+        revision: 6,
+        published_revision: 0,
+        changed_at_us: 0,
+        signed_revision: 0,
+        pages: {},
+        history: [],
+        active: true,
+        state: 'Draft',
+        error: '',
+        synchronization: {},
+      }),
+    );
+    await writeDraft(join(posts, 'drafts', token), server, {
+      id: token,
+      revision: 2,
+      post: true,
+      copy_files: true,
+      phase: 'Draft',
+      error: '',
+      done: 0,
+      total: 0,
+      operation: 0,
+      result: null,
+    });
     const publicKeyObject = createPublicKey({
       key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key]),
       format: 'der',
@@ -183,8 +161,7 @@ export async function storageCatalogs() {
       n._onput = (q, p) => (hold ? n._rpc.error(p, q, [203, 'test write unavailable']) : put(q, p));
       n.on('put', (id) => announcements.add(Buffer.from(id).toString('hex')));
     }
-    // Migrating ~215 MB of legacy JSON and 650 entries happens before HTTP starts.
-    app = await startApp(origin, args, { cwd: origin, startupTimeout: 90000 });
+    app = await startApp(origin, args, { cwd: origin });
     const pub = (body) => app.api('/api/publishing', body);
     const status = async (id) => {
       const p = (await app.api()).publishing.posts.find((p) => p.id === id);
@@ -201,10 +178,6 @@ export async function storageCatalogs() {
         90000,
       );
 
-    const previous = join(state, 'previous/creation.json');
-    await checkPrevious(previous, unbound);
-    await checkPrevious(join(state, 'previous/publishing.json'), owned);
-    const previousTime = await modified(previous);
     assert.equal((await json(join(state, 'format.json'))).version, 1);
     assert.equal((await app.api()).publishing.public_key, vault.public_key);
     const desktopDraft = await pub({ action: 'get_post', id: first });
@@ -266,7 +239,6 @@ export async function storageCatalogs() {
     ).reduce((a, b) => a + b, 0);
     assert(queuedBytes < 2 * 1024 * 1024);
     console.log('CATALOG BYTES', {
-      estimatedLegacyBytes,
       queuedBytes,
       binary: desktop.bytes + server.bytes,
     });
@@ -278,9 +250,7 @@ export async function storageCatalogs() {
     assert.equal(acknowledged.published_revision, revision);
     assert.equal(acknowledged.revision, edit.revision);
     assert(acknowledged.synchronization.baseline);
-    console.log(
-      'PASS 213 + 437 exact torrent files, old manifests migrated, queued revision isolated from later edits',
-    );
+    console.log('PASS 213 + 437 exact torrent files, queued revision isolated from later edits');
 
     await app.stop();
     app = undefined;
@@ -341,13 +311,10 @@ export async function storageCatalogs() {
     const rewritten = renewed.filter((time, i) => timestamps[i] !== time).length;
     console.log('RENEWAL', { checkedDraftFiles: untouched.length, rewritten });
     assert.equal(rewritten, 0);
-    assert.equal(await modified(previous), previousTime);
     const reopened = await pub({ action: 'get_post', id });
     assert.deepEqual(reopened.draft, draft);
     assert.equal(reopened.draft_differs, true);
-    console.log(
-      'PASS signed renewal preserves previous generation, sync baseline and draft files without rewriting',
-    );
+    console.log('PASS signed renewal preserves sync baseline and draft files without rewriting');
 
     const iso = item(desktop, 0);
     const inspect = { action: 'inspect_entry', id: first, page: 1, infohash: iso.id };
@@ -442,7 +409,6 @@ export async function storageCatalogs() {
     }, /version|format|newer/i);
     assert.equal(await readFile(format, 'utf8'), future);
     assert.deepEqual(await readFile(author), saved);
-    assert.equal(await modified(previous), previousTime);
     console.log('PASS unknown storage format is refused without replacing metadata');
   } finally {
     await cleanup(root, network, app, restored);

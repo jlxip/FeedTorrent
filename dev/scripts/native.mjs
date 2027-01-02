@@ -26,9 +26,6 @@ const isolated = new Set([
   'first-run',
   'replica-identity',
   'source-preview',
-  'dht-gateway',
-  'dht-gateway-write',
-  'dht-gateway-notify',
   'program-version',
   'application-updates',
 ]);

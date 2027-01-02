@@ -1,5 +1,5 @@
 import WebTorrent, { Buffer, parseTorrent } from './webtorrent.js';
-import { rtcConfig, webTorrentOptions } from './webtorrent-options.js';
+import { rtcConfig, webTorrentOptions } from '../../lib/client/webtorrent-options.js';
 import { transferRecord } from './storage-state.js';
 import { waitFor } from './wait.js';
 const once = (target, event, signal) =>

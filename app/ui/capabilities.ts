@@ -10,13 +10,7 @@ export function renderCapabilities(caps: Capabilities | undefined | null) {
   document.getElementById('storage-settings')!.hidden = !caps.download_directory;
   field('peer-port', caps.peer_port);
   field('seed-by-default', caps.seed_setting);
-  for (const id of [
-    'dht-bridge',
-    'dht-gateway-enabled',
-    'dht-gateway-listen',
-    'dht-gateway-publish',
-  ])
-    field(id, caps.gateway_server);
+  field('dht-bridge', caps.dht_bridge);
   for (const id of ['post-mode', 'reader-post-mode']) {
     field(id, caps.mirror);
     if (!caps.mirror) (document.getElementById(id) as HTMLSelectElement).value = 'current_catalog';
@@ -32,11 +26,6 @@ export function renderCapabilities(caps: Capabilities | undefined | null) {
   for (const id of ['own-export-full', 'own-author-help', 'own-import-hint'])
     document.getElementById(id)!.hidden = !caps.full_backup;
   (document.getElementById('own-import-password') as HTMLInputElement).required = !caps.full_backup;
-  field('browser-dht-mode', caps.gateway_client);
   for (const id of ['browser-storage', 'browser-limits'])
-    document.getElementById(id)!.hidden = !caps.gateway_client;
-  document
-    .getElementById('dht-gateway-status')!
-    .closest<HTMLElement>('.field')
-    ?.toggleAttribute('hidden', !caps.gateway_server);
+    document.getElementById(id)!.hidden = !caps.browser;
 }

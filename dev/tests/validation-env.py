@@ -117,6 +117,18 @@ class EnvironmentTests(unittest.TestCase):
    self.assertEqual((self.workspace/'lib/backends/libtorrent/vendor/libtorrent/keep').read_text(),'clean checkout')
    self.assertFalse((self.workspace/module.PREVIOUS_VENDOR).exists())
    self.assertFalse(any('clone' in call.args[0] for call in module.subprocess.run.call_args_list))
+ def test_previous_vendor_upgrades_only_a_clean_known_checkout(self):
+  vendor=self.workspace/module.VENDOR;(vendor/'.git').mkdir(parents=True)
+  git=['git','-C',str(vendor)]
+  for replies,reason in [(['unknown'],'Unexpected libtorrent revision'),([module.PREVIOUS_PIN,' M deps/libdatachannel'],'Modified cached libtorrent checkout')]:
+   with self.subTest(reason=reason),patch.object(module,'output',side_effect=replies),patch.object(module.subprocess,'run') as run:
+    with self.assertRaisesRegex(RuntimeError,reason):module.prepare_vendor(self.workspace)
+    run.assert_not_called()
+  with patch.object(module,'output',side_effect=[module.PREVIOUS_PIN,'',module.PIN]),patch.object(module.subprocess,'run') as run:
+   module.prepare_vendor(self.workspace)
+   run.assert_any_call(git+['checkout','--detach',module.PIN],check=True)
+   run.assert_any_call(git+['submodule','update','--recursive','--depth','1'],check=True)
+   run.assert_called_with(git+['diff','--exit-code','HEAD'],check=True)
  def test_optimized_prepare_rejects_mismatched_download(self):
   archive=self.archive({'bin/private-fixture':'harmless package'})
   code=r"""import base64,hashlib,importlib.util,io,sys

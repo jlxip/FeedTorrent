@@ -1,37 +1,6 @@
 use anyhow::{bail, Context, Result};
 use http::Uri;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Gateway {
-    pub enabled: bool,
-    pub allow_publish: bool,
-    pub listen: String,
-}
-impl Default for Gateway {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            allow_publish: false,
-            listen: "127.0.0.1:8793".into(),
-        }
-    }
-}
-impl Gateway {
-    pub fn address(&self) -> anyhow::Result<SocketAddr> {
-        let address: SocketAddr = self.listen.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Enter an IP address and port, for example 127.0.0.1:8793 or [::1]:8793"
-            )
-        })?;
-        anyhow::ensure!(
-            address.port() != 0,
-            "DHT gateway port must be between 1 and 65535"
-        );
-        Ok(address)
-    }
-}
 const LEGACY_TRACKERS: [&str; 3] = [
     "wss://tracker.btorrent.xyz",
     "wss://tracker.openwebtorrent.com",
@@ -126,17 +95,8 @@ impl DhtBridge {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WebDhtMode {
-    Automatic,
-    Manual,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default)]
-    pub dht_gateway: Gateway,
     #[serde(default, skip_serializing_if = "DhtBridge::is_disabled")]
     pub dht_bridge: DhtBridge,
     pub download_dir: String,
@@ -147,10 +107,6 @@ pub struct Settings {
     pub webtorrent_trackers: Vec<String>,
     #[serde(default = "default_stun")]
     pub webtorrent_stun_server: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub browser_gateways: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_dht_mode: Option<WebDhtMode>,
 }
 fn default_seed() -> bool {
     true
@@ -158,22 +114,19 @@ fn default_seed() -> bool {
 impl Settings {
     pub fn web() -> Self {
         Self {
-            dht_gateway: Gateway::default(),
             dht_bridge: DhtBridge::Disabled,
             download_dir: "Browser storage".into(),
             peer_port: 0,
             seed_by_default: true,
             webtorrent_trackers: default_trackers(),
             webtorrent_stun_server: default_stun(),
-            browser_gateways: Vec::new(),
-            browser_dht_mode: Some(WebDhtMode::Automatic),
         }
     }
     pub fn validate(&mut self, caps: &crate::capabilities::Capabilities) -> Result<()> {
         validate(
             &mut self.webtorrent_trackers,
             &mut self.webtorrent_stun_server,
-            caps.gateway_client,
+            caps.browser,
         )?;
         if !caps.seed_setting && !self.seed_by_default {
             bail!("This backend automatically shares downloaded files");
@@ -181,47 +134,11 @@ impl Settings {
         if !caps.peer_port && self.peer_port != 0 {
             bail!("Peer ports are managed by the browser");
         }
-        if !caps.gateway_server && (self.dht_gateway.enabled || self.dht_gateway.allow_publish) {
-            bail!("This backend cannot run a DHT gateway server");
-        }
         if !caps.download_directory && self.download_dir != "Browser storage" {
             bail!("Files are stored in browser storage");
         }
-        if !caps.gateway_client
-            && (!self.browser_gateways.is_empty() || self.browser_dht_mode.is_some())
-        {
-            bail!("Remote DHT gateways are not used by this backend");
-        }
-        if !caps.gateway_server && !self.dht_bridge.is_disabled() {
+        if !caps.dht_bridge && !self.dht_bridge.is_disabled() {
             bail!("This backend cannot offer DHT access over WebRTC");
-        }
-        if self.browser_gateways.len() > 16 {
-            bail!("Enter up to 16 DHT gateways");
-        }
-        let mut normalized = Vec::new();
-        for value in &self.browser_gateways {
-            let uri: Uri = value.parse().context("Use HTTPS DHT gateway URLs")?;
-            if uri.host().is_none_or(str::is_empty)
-                || value.len() > 2048
-                || value.contains('#')
-                || uri.query().is_some()
-                || uri.authority().is_none_or(|a| a.as_str().contains('@'))
-                || !(uri.scheme_str() == Some("https")
-                    || uri.scheme_str() == Some("http")
-                        && uri.host().is_some_and(|h| {
-                            matches!(h, "localhost" | "127.0.0.1" | "[::1]" | "::1")
-                        }))
-            {
-                bail!("Use HTTPS DHT gateway URLs");
-            }
-            let value = value.trim_end_matches('/').to_owned();
-            if !normalized.contains(&value) {
-                normalized.push(value);
-            }
-        }
-        self.browser_gateways = normalized;
-        if caps.gateway_client {
-            self.migrate_browser_dht();
         }
         Ok(())
     }
@@ -232,28 +149,11 @@ impl Settings {
         }
         *updated = true;
     }
-
-    pub fn migrate_browser_dht(&mut self) {
-        if self.browser_dht_mode.is_some() {
-            return;
-        }
-        let inherited = self.browser_gateways.is_empty()
-            || matches!(self.browser_gateways.as_slice(), [url]
-                if url.trim_end_matches('/') == "https://piensa.jlxip.net:8445");
-        if inherited {
-            self.browser_gateways.clear();
-        }
-        self.browser_dht_mode = Some(if inherited {
-            WebDhtMode::Automatic
-        } else {
-            WebDhtMode::Manual
-        });
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, WebDhtMode};
+    use super::{DhtBridge, Settings};
     use crate::capabilities::Capabilities;
 
     #[test]
@@ -303,32 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_defaults_move_to_automatic_and_explicit_gateways_survive() {
-        let pensa = "https://piensa.jlxip.net:8445";
-        for urls in [vec![], vec![pensa.into()]] {
-            let mut settings = Settings::web();
-            settings.browser_dht_mode = None;
-            settings.browser_gateways = urls;
-            settings.validate(&Capabilities::web()).unwrap();
-            assert_eq!(settings.browser_dht_mode, Some(WebDhtMode::Automatic));
-            assert!(settings.browser_gateways.is_empty());
-        }
-
-        let mut settings = Settings::web();
-        settings.browser_dht_mode = None;
-        settings.browser_gateways = vec![pensa.into(), "https://example.test/dht".into()];
+    fn retired_settings_never_authorize_bridge_access() {
+        use serde_json::json;
+        let mut saved = json!(Settings::web());
+        saved["dht_gateway"] = json!({"enabled":true, "allow_publish":true});
+        saved["browser_gateways"] = json!(["https://retired.invalid"]);
+        saved["browser_dht_mode"] = json!("manual");
+        let mut settings: Settings = serde_json::from_value(saved.clone()).unwrap();
         settings.validate(&Capabilities::web()).unwrap();
-        assert_eq!(settings.browser_dht_mode, Some(WebDhtMode::Manual));
-        assert_eq!(
-            settings.browser_gateways,
-            [pensa, "https://example.test/dht"]
-        );
-
-        settings.browser_gateways = vec![pensa.into()];
-        let mut decoded: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        decoded.validate(&Capabilities::web()).unwrap();
-        assert_eq!(decoded.browser_dht_mode, Some(WebDhtMode::Manual));
-        assert_eq!(decoded.browser_gateways, [pensa]);
+        assert_eq!(json!(settings), json!(Settings::web()));
+        assert_eq!(settings.dht_bridge, DhtBridge::Disabled);
+        saved["dht_bridge"] = json!("read_only");
+        let mut settings: Settings = serde_json::from_value(saved).unwrap();
+        assert!(settings.validate(&Capabilities::web()).is_err());
+        settings.validate(&Capabilities::native()).unwrap();
+        assert_eq!(settings.dht_bridge, DhtBridge::ReadOnly);
     }
 }

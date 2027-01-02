@@ -304,17 +304,13 @@ impl PostHost {
         true
     }
     fn poll_dht(&mut self, e: &mut Engine, now: u64) {
-        for reply in e.native.poll_dht_with_observations() {
+        let (replies, published) = e.native.poll_dht_with_publications();
+        for record in published {
+            self.observe_followed(record, now);
+        }
+        for reply in replies {
             let event = reply.event;
             let observation = reply.observation;
-            match e.gateway.event(&event) {
-                dht_gateway::Completion::Unrelated => {}
-                dht_gateway::Completion::Handled => continue,
-                dht_gateway::Completion::Published(record) => {
-                    self.observe_followed(record, now);
-                    continue;
-                }
-            }
             let mut author = e.publication_client.as_ref();
             if let Some(pair) = reply.fork {
                 // A renewal lookup will apply its own conflict backoff below.
@@ -434,7 +430,7 @@ impl PostHost {
     }
     pub fn tick(&mut self, e: &mut Engine) {
         if !self.can_poll(&e.dir) {
-            // A disabled manager has no checkpoint to retry. The gateway and
+            // A disabled manager has no checkpoint to retry. The bridge and
             // publisher still need their replies from the shared DHT queue.
             if self.disabled {
                 self.poll_dht(e, self.now());
@@ -766,7 +762,7 @@ impl PostHost {
             }
         }
     }
-    // HTTP storage success is independent of local policy or overlay reachability.
+    // A bridge acknowledgement is independent of local policy or overlay reachability.
     // The manager checkpoints before dispatching download/relay actions as usual.
     pub(super) fn observe_followed(
         &mut self,
@@ -865,12 +861,14 @@ impl Engine {
         Ok(())
     }
     pub(super) fn bridge_tick(&mut self) {
-        if self
-            .posts
-            .as_mut()
-            .is_some_and(|host| host.can_poll(&self.dir))
-        {
-            self.native.poll_bridge();
+        let Some(host) = self.posts.as_mut() else {
+            return;
+        };
+        if host.can_poll(&self.dir) {
+            let now = host.now();
+            for record in self.native.poll_bridge() {
+                host.observe_followed(record, now);
+            }
         }
     }
     pub(super) fn post_tick(&mut self) {
@@ -1074,13 +1072,13 @@ pub(crate) use tests::{stage_catalog, with_held_catalog};
 mod tests {
     use super::*;
     #[test]
-    fn gateway_publications_follow_local_policy_and_checkpoint_before_relay() {
+    fn bridge_publications_follow_local_policy_and_checkpoint_before_relay() {
         use feedtorrent_bep::{
             bep44::Bep44Signer,
             bep46::{format_magnet, TorrentPointer},
         };
         let path = std::env::temp_dir().join(format!(
-            "feedtorrent-gateway-publication-{}",
+            "feedtorrent-bridge-publication-{}",
             std::process::id()
         ));
         fs::create_dir_all(&path).unwrap();
@@ -1197,14 +1195,11 @@ mod tests {
         let mut store = default_store();
         store.settings.peer_port = 0;
         store.settings.download_dir = dir.join("downloads").display().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
         let mut engine = Engine::new(
             &args,
             dir.clone(),
             store,
             Default::default(),
-            gateway,
             Default::default(),
         )
         .unwrap();
@@ -1987,14 +1982,11 @@ mod tests {
         let mut store = default_store();
         store.settings.peer_port = 0;
         store.settings.download_dir = dir.join("downloads").display().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
         let mut engine = Engine::new(
             &args,
             dir.clone(),
             store,
             Default::default(),
-            gateway,
             Default::default(),
         )
         .unwrap();
@@ -2076,14 +2068,11 @@ mod tests {
         let mut store = default_store();
         store.settings.peer_port = 0;
         store.settings.download_dir = path.join("downloads").display().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let gateway = dht_gateway::Gateway::new(runtime.handle().clone());
         let mut engine = Engine::new(
             &args,
             path.clone(),
             store,
             Default::default(),
-            gateway,
             Default::default(),
         )
         .unwrap();

@@ -9,10 +9,7 @@ export interface ImagePreferences {
   posts: Record<string, 'always' | 'ask'>;
 }
 export interface Settings {
-  browser_gateways?: string[];
-  browser_dht_mode?: 'automatic' | 'manual';
   dht_bridge?: 'disabled' | 'read_only' | 'read_write';
-  dht_gateway: { enabled: boolean; listen: string; allow_publish: boolean };
   download_dir: string;
   peer_port: number;
   seed_by_default: boolean;
@@ -129,8 +126,8 @@ export interface Capabilities {
   seed_setting: boolean;
   peer_port: boolean;
   download_directory: boolean;
-  gateway_server: boolean;
-  gateway_client: boolean;
+  dht_bridge: boolean;
+  browser: boolean;
   application_update: boolean;
 }
 export interface Snapshot {
@@ -141,7 +138,6 @@ export interface Snapshot {
   editable_posts?: string[];
   application_version: string;
   capabilities: Capabilities;
-  dht_gateway?: { running: boolean; listen: string; error: string };
   library_posts: LibraryPost[];
   image_preferences: ImagePreferences;
   publisher_names: Record<string, string>;

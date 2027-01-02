@@ -265,17 +265,24 @@ try {
     records: [{ id, path: join(downloads, id), magnet: false, active: false, seed: true }],
   };
   await writeFile(join(user, 'transfers.json'), JSON.stringify(registry));
-  app = await open(legacy);
-  await wait(async () => (await find(id))?.state === 'Paused', 'migrated pause');
-  assert.equal((await find(id)).save_path, join(legacy, 'torrents', id));
-  assert.deepEqual(await readFile(join(legacy, 'torrents', id, file)), originals[0]);
-  assert.deepEqual(await json(join(user, 'previous/transfers.json')), registry);
-  await assert.rejects(stat(join(downloads, id)), { code: 'ENOENT' });
-  console.log('PASS legacy transfer migration preserves pause, registry and exact payload');
-  // Stop after the move itself but before updating the profile. A failed
-  // write to the previous-generation ledger must not recreate old sidecars.
-  const ledger = join(user, 'previous/movements.json');
-  const movedAgain = join(legacy, 'relocated');
+  await assert.rejects(open(legacy), /Unsupported.*storage format/);
+  assert.deepEqual(await json(join(user, 'transfers.json')), registry);
+  assert.deepEqual(await readFile(join(downloads, id, file)), originals[0]);
+  for (const name of ['previous', '.format-upgrade', 'format.json'])
+    await assert.rejects(stat(join(user, name)), { code: 'ENOENT' });
+  console.log('PASS old profiles stay untouched');
+
+  const current = join(root, 'current');
+  const profile = join(current, 'user');
+  await cp(torrents, join(current, 'torrents'), { recursive: true });
+  app = await open(current);
+  await app.command({ type: 'storage_recover', id });
+  await completed(id);
+  await app.command({ type: 'pause', id });
+  await wait(async () => (await find(id))?.state === 'Paused', 'paused before move');
+  // Block the registry commit after moving the files.
+  const ledger = join(profile, 'transfers.json');
+  const movedAgain = join(current, 'relocated');
   const savedLedger = ledger + '.saved';
   await rename(ledger, savedLedger);
   await mkdir(ledger);
@@ -284,33 +291,25 @@ try {
   await assert.rejects(app.command({ type: 'resume', id }), /restart/i);
   await app.stop();
   app = undefined;
-  assert.equal(
-    (await json(join(user, 'transfers.json'))).records[0].path,
-    toNamespacedPath(join(legacy, 'torrents', id)),
-  );
-  await stat(join(user, 'storage-change.json'));
+  await stat(join(profile, 'storage-change.json'));
   for (const suffix of ['', '.transfer.json', '.source']) {
-    await assert.rejects(stat(join(legacy, 'torrents', id + suffix)), { code: 'ENOENT' });
+    await assert.rejects(stat(join(current, 'torrents', id + suffix)), { code: 'ENOENT' });
   }
   await rmdir(ledger);
   await rename(savedLedger, ledger);
-  app = await open(legacy);
+  app = await open(current);
   const resumed = await wait(
     async () => (await find(id))?.state === 'Paused' && find(id),
     'resumed move',
   );
   assert.equal(resumed.save_path, join(movedAgain, id));
   assert.deepEqual(await readFile(join(movedAgain, id, file)), originals[0]);
-  assert.equal(
-    (await json(ledger)).filter((m) => m.id === id && m.to === toNamespacedPath(movedAgain)).length,
-    1,
-  );
-  assert.deepEqual(await json(join(user, 'previous/transfers.json')), registry);
+  assert.equal((await json(ledger)).records[0].path, toNamespacedPath(join(movedAgain, id)));
   for (const journal of ['storage-change.json', 'storage-moves.json']) {
-    await assert.rejects(stat(join(user, journal)), { code: 'ENOENT' });
+    await assert.rejects(stat(join(profile, journal)), { code: 'ENOENT' });
   }
   console.log(
-    'PASS interrupted move freezes writes and resumes exactly once with the paused transfer and recovery ledger',
+    'PASS interrupted move freezes writes and resumes exactly once with the paused transfer',
   );
 } finally {
   await cleanup(root, tr, source, app, other);

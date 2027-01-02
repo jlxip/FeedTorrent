@@ -266,7 +266,7 @@ export async function packageRelease() {
       /^#\s*define\s+(?:LIBRESSL_VERSION_TEXT|OPENSSL_VERSION_TEXT)\s+"([^"]+)"/m,
     )?.[1],
   };
-  assert.equal(native.libtorrent, '2.1.2', 'Unexpected libtorrent version');
+  assert.equal(native.libtorrent, '2.1.3', 'Unexpected libtorrent version');
   assert(/^webtorrent:BOOL=ON$/m.test(cache), 'Native package lacks WebRTC support');
   native.webtorrent = true;
   native.libdatachannel_commit = command('git', [

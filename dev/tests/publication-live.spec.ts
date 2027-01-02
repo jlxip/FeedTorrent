@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { join } from 'node:path';
-import { temporary, startApp, wait, cleanup } from './helpers.mjs';
-import { dhtNetwork } from './helpers.mjs';
+import { temporary, startApp, wait, cleanup, dhtNetwork } from './helpers.mjs';
+import { checkSignature } from './dht-fixture.mjs';
 test('real Publish acceptance opens the same page and confirmed DHT publication updates both tabs', async ({
   page,
   context,
@@ -9,7 +9,7 @@ test('real Publish acceptance opens the same page and confirmed DHT publication 
   const root = await temporary();
   let app: any, network: any;
   try {
-    network = await dhtNetwork();
+    network = await dhtNetwork({ verify: checkSignature });
     app = await startApp(join(root, 'app'), [
       '--dht-bootstrap',
       network.bootstrap.map((n) => `${n.host}:${n.port}`).join(','),
@@ -50,6 +50,8 @@ test('real Publish acceptance opens the same page and confirmed DHT publication 
       'live browser DHT ACK',
       90000,
     );
+    // A put event fires before signature verification. Check the stored revision.
+    expect(network.nodes.map((node: any) => node._values.peek(id)?.seq)).toContain(0);
     for (const tab of [page, second]) {
       await expect(tab.locator('#own-indicator')).toHaveAttribute('data-state', 'published');
       await tab.locator('#own-indicator').hover();

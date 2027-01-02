@@ -36,7 +36,8 @@ try {
   // The JS emitted for the client (platform, entry and store) is MIT under lib/client/LICENSE.
   const { manifest, inputs } = await buildWebTorrent(root, temp, {
     name: 'client',
-    entry: "import WebTorrent from 'webtorrent';export default WebTorrent;",
+    entry:
+      "import WebTorrent from 'webtorrent';export default WebTorrent;export {prepareOffers} from 'bittorrent-tracker/websocket-tracker';export {default as bencode} from 'bencode';",
     store: 'external-store',
     storeError: 'FeedTorrent requires an explicit piece store',
   });

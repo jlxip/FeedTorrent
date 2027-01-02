@@ -5,7 +5,7 @@ fn unix(root: &Path) -> pkg_config::Library {
     let extra = std::env::var("PKG_CONFIG_PATH").unwrap_or_default();
     std::env::set_var("PKG_CONFIG_PATH", format!("{}:{}", prefix.display(), extra));
     let mut lib = pkg_config::Config::new()
-        .atleast_version("2.1.2")
+        .atleast_version("2.1.3")
         .statik(true)
         .print_system_libs(true)
         .cargo_metadata(false)

@@ -83,6 +83,33 @@ export async function recoveryRegression() {
       }
     }
     assert(clients.size > 0);
+    // An uncorrelated failure and a late failure for an acknowledged torrent
+    // must not break the socket or hide the rejection of a new announce.
+    const rejected = '0f'.repeat(20);
+    const rejectAnnounce = function (data) {
+      const { info_hash } = JSON.parse(data.toString());
+      if (Buffer.from(info_hash || '', 'binary').toString('hex') !== rejected) return;
+      this.send(JSON.stringify({ 'failure reason': 'unrelated error' }));
+      this.send(
+        JSON.stringify({
+          info_hash: Buffer.from(fixtures[0].id, 'hex').toString('binary'),
+          'failure reason': 'late rejection',
+        }),
+      );
+      this.send(JSON.stringify({ info_hash, 'failure reason': 'fixture rejected announce' }));
+    };
+    for (const client of clients) client.prependListener('message', rejectAnnounce);
+    await app.command({ type: 'add_magnet', uri: 'magnet:?xt=urn:btih:' + rejected });
+    await wait(
+      async () =>
+        (await app.api()).transfers
+          .find((t) => t.id === rejected)
+          ?.warning?.includes('fixture rejected announce'),
+      'tracker failure reaches only the pending announce on a shared WSS socket',
+    );
+    for (const client of clients) client.off('message', rejectAnnounce);
+    const { transfers } = await app.api();
+    for (const ref of fixtures) assert(!transfers.find((t) => t.id === ref.id).warning);
     const lost = performance.now();
     for (const client of clients) client.terminate();
     await wait(
